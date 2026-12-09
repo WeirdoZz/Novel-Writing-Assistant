@@ -1,8 +1,12 @@
-import type { BookAnalysisSectionKey } from "./bookAnalysis";
-import type { BookContract } from "./novelWorkflow";
-import type { NovelWorkflowCheckpoint } from "./novelWorkflow";
-import type { NovelStoryMode } from "./storyMode";
-import type { TaskStatus, TaskTokenUsageSummary } from "./task";
+import type { BookAnalysisSectionKey } from "./bookAnalysis.js";
+import type { BookContract } from "./novelWorkflow.js";
+import type { NovelWorkflowCheckpoint } from "./novelWorkflow.js";
+import type { NovelStoryMode } from "./storyMode.js";
+import type { TaskStatus, TaskTokenUsageSummary, TaskPresentation } from "./task.js";
+import type { NarrativeForm } from "./creationStudio.js";
+import type { WritingPlatform } from "./writingPlatform.js";
+import type { DirectorRiskHistoryItem } from "./directorRisk.js";
+import type { ChapterQualityDebtDetails } from "./chapterQualityLoop.js";
 export type {
   BaseCharacter,
   Character,
@@ -33,20 +37,30 @@ export type {
   SupplementalCharacterGenerationResult,
   SupplementalCharacterRelation,
   SupplementalCharacterTargetCastRole,
-} from "./novelCharacter";
+} from "./novelCharacter.js";
 export type {
   NovelStoryMode,
   StoryModeConflictCeiling,
   StoryModeProfile,
-} from "./storyMode";
+} from "./storyMode.js";
 export type {
   ChapterSceneCard,
   ChapterScenePlan,
   LengthBudgetContract,
-} from "./chapterLengthControl";
+} from "./chapterLengthControl.js";
 export type NovelStatus = "draft" | "published";
+export const WRITING_LANGUAGES = ["zh-CN", "en"] as const;
+export type WritingLanguage = typeof WRITING_LANGUAGES[number];
+export const DEFAULT_WRITING_LANGUAGE: WritingLanguage = "zh-CN";
+
+/** Historical books and task snapshots predate the language field. */
+export function normalizeWritingLanguage(value: unknown): WritingLanguage {
+  return value === "en" ? "en" : DEFAULT_WRITING_LANGUAGE;
+}
+
 export type NovelWritingMode = "original" | "continuation";
 export type ProjectMode = "ai_led" | "co_pilot" | "draft_mode" | "auto_pipeline";
+export type CreationExperience = "simple" | "professional";
 export type NarrativePov = "first_person" | "third_person" | "mixed";
 export type PacePreference = "slow" | "balanced" | "fast";
 export type EmotionIntensity = "low" | "medium" | "high";
@@ -82,7 +96,7 @@ export type {
   CharacterResourceStatus,
   CharacterResourceType,
   CharacterResourceUpdatePayload,
-} from "./characterResource";
+} from "./characterResource.js";
 
 export type {
   PayoffLedgerItem,
@@ -91,7 +105,7 @@ export type {
   PayoffLedgerSourceRef,
   PayoffLedgerStatus,
   PayoffLedgerSummary,
-} from "./payoffLedger";
+} from "./payoffLedger.js";
 
 export type ChapterStatus =
   | "unplanned"
@@ -100,6 +114,87 @@ export type ChapterStatus =
   | "pending_review"
   | "needs_repair"
   | "completed";
+
+export type SimpleCreationShelfChapterStatus =
+  | "waiting_planning"
+  | "waiting_writing"
+  | "generating"
+  | "reviewing"
+  | "quality_debt"
+  | "replan_required"
+  | "completed"
+  | "error";
+
+export interface SimpleCreationShelfProjection {
+  bookCompletion?: import("./director/bookProgress.js").NovelBookCompletion | null;
+  novel: {
+    id: string;
+    title: string;
+    creationExperience: CreationExperience;
+    estimatedChapterCount: number | null;
+  };
+  progress: {
+    directorTaskId: string | null;
+    percent: number;
+    completedChapters: number;
+    totalChapters: number;
+    currentAction: string;
+    status: "queued" | "running" | "paused" | "failed" | "completed";
+    canRetry: boolean;
+    recoveryAction?: "replan_and_continue" | "continue";
+    safetyMessage?: string | null;
+    interruption?: {
+      kind: "replan" | "failed" | "waiting_confirmation" | "paused";
+      detail: string | null;
+    } | null;
+    latestRiskAssessment?: DirectorRiskHistoryItem | null;
+    riskHistory?: DirectorRiskHistoryItem[];
+  };
+  chapters: Array<{
+    id: string;
+    order: number;
+    title: string;
+    status: SimpleCreationShelfChapterStatus;
+    wordCount: number;
+    content: string | null;
+    updatedAt: string;
+    authorProvenance?: ChapterAuthorProvenance;
+    humanEditedAt?: string | null;
+    qualityDebt: ChapterQualityDebtDetails | null;
+  }>;
+  materials: {
+    description: string | null;
+    characterCount: number;
+    volumeCount: number;
+    openQualityDebtCount: number;
+    story: {
+      coreSellingPoint: string | null;
+      readingPromise: string | null;
+      first30ChapterPromise: string | null;
+      protagonistFantasy: string | null;
+    };
+    world: {
+      name: string;
+      summary: string | null;
+    } | null;
+    characters: Array<{
+      id: string;
+      name: string;
+      role: string;
+      storyFunction: string | null;
+      currentGoal: string | null;
+      personality: string | null;
+    }>;
+    volumes: Array<{
+      id: string;
+      order: number;
+      title: string;
+      summary: string | null;
+      mainPromise: string | null;
+      chapterCount: number;
+    }>;
+  };
+}
 
 export type PipelineRunMode = "fast" | "polish";
 export type ArtifactSyncMode = "adaptive" | "deferred" | "strict";
@@ -111,9 +206,11 @@ export type PipelineRepairMode =
   | "character_only"
   | "ending_only";
 
-export interface NovelAutoDirectorTaskSummary {
+export interface NovelAutoDirectorTaskSummary extends TaskPresentation {
   id: string;
   status: TaskStatus;
+  /** The production lane selected for this task; used to restore the correct workspace entry. */
+  productionExperience?: "simple" | "professional" | null;
   pendingManualRecovery?: boolean;
   progress: number;
   currentStage?: string | null;
@@ -143,8 +240,11 @@ export type ModelRouteTaskType =
   | "chat";
 
 export interface Novel {
+  directorVersion?: "v1" | "v2";
+  directorEpoch?: number;
   id: string;
   title: string;
+  penName?: string | null;
   description?: string | null;
   targetAudience?: string | null;
   bookSellingPoint?: string | null;
@@ -152,8 +252,15 @@ export interface Novel {
   first30ChapterPromise?: string | null;
   commercialTags: string[];
   status: NovelStatus;
+  writingLanguage: WritingLanguage;
   writingMode: NovelWritingMode;
   projectMode?: ProjectMode | null;
+  creationExperience: CreationExperience;
+  narrativeForm: NarrativeForm;
+  targetWordCount?: number | null;
+  derivedFromNovelId?: string | null;
+  writingPlatform?: WritingPlatform | null;
+  writingPlatformProfileVersion?: number | null;
   narrativePov?: NarrativePov | null;
   pacePreference?: PacePreference | null;
   styleTone?: string | null;
@@ -170,6 +277,10 @@ export interface Novel {
   sourceKnowledgeDocumentId?: string | null;
   continuationBookAnalysisId?: string | null;
   continuationBookAnalysisSections?: BookAnalysisSectionKey[] | null;
+  referenceBookAnalysisId?: string | null;
+  referenceBookAnalysisSections?: BookAnalysisSectionKey[] | null;
+  creativeCarryoverContractJson?: string | null;
+  creativeCarryoverContractSchemaVersion?: number | null;
   outline?: string | null;
   structuredOutline?: string | null;
   volumes?: VolumePlan[];
@@ -185,6 +296,8 @@ export interface Novel {
   updatedAt: string;
 }
 
+export type ChapterAuthorProvenance = "ai_generated" | "human_edited" | "human_locked";
+
 export interface Chapter {
   id: string;
   title: string;
@@ -192,6 +305,8 @@ export interface Chapter {
   order: number;
   generationState?: ChapterGenerationState;
   chapterStatus?: ChapterStatus | null;
+  authorProvenance?: ChapterAuthorProvenance;
+  humanEditedAt?: string | null;
   targetWordCount?: number | null;
   conflictLevel?: number | null;
   revealLevel?: number | null;
@@ -219,6 +334,13 @@ export type ChapterEditorOperation =
   | "emotion"
   | "conflict"
   | "custom";
+export type ChapterEditorCursorOperation =
+  | "continue"
+  | "transition"
+  | "dialogue"
+  | "description"
+  | "inner_thought"
+  | "conflict";
 export type ChapterEditorRevisionSource = "preset" | "freeform";
 export type ChapterEditorRevisionScope = "selection" | "chapter";
 
@@ -280,11 +402,18 @@ export interface ChapterEditorMacroContext {
   mustKeepConstraints: string[];
 }
 
-export interface ChapterEditorDiagnosticCard {
-  id: string;
+export interface ChapterEditorRepairBrief {
   title: string;
   problemSummary: string;
   whyItMatters: string;
+  repairGoal?: string;
+  repairApproach?: string;
+  mustPreserve?: string[];
+}
+
+export interface ChapterEditorDiagnosticCard extends ChapterEditorRepairBrief {
+  id: string;
+  sourceIssueId?: string | null;
   recommendedAction: ChapterEditorOperation;
   recommendedScope: ChapterEditorRevisionScope;
   anchorRange?: Pick<ChapterEditorTargetRange, "from" | "to"> | null;
@@ -335,11 +464,12 @@ export interface ChapterEditorAiRevisionRequest {
   scope: ChapterEditorRevisionScope;
   presetOperation?: ChapterEditorOperation;
   instruction?: string;
+  repairBrief?: ChapterEditorRepairBrief;
   contentSnapshot: string;
   selection?: ChapterEditorTargetRange;
   context?: ChapterEditorContextWindow;
   constraints: ChapterEditorRewriteConstraints;
-  provider?: import("./llm").LLMProvider;
+  provider?: import("./llm.js").LLMProvider;
   model?: string;
   temperature?: number;
 }
@@ -362,7 +492,7 @@ export interface ChapterEditorRewritePreviewRequest {
   context: ChapterEditorContextWindow;
   chapterContext: ChapterEditorContextSummary;
   constraints: ChapterEditorRewriteConstraints;
-  provider?: import("./llm").LLMProvider;
+  provider?: import("./llm.js").LLMProvider;
   model?: string;
   temperature?: number;
 }
@@ -371,6 +501,26 @@ export interface ChapterEditorRewritePreviewResponse {
   sessionId: string;
   operation: ChapterEditorOperation;
   targetRange: ChapterEditorTargetRange;
+  candidates: ChapterEditorCandidate[];
+  activeCandidateId: string | null;
+}
+
+export interface ChapterEditorCursorContinuationRequest {
+  operation: ChapterEditorCursorOperation;
+  contentSnapshot: string;
+  cursorOffset: number;
+  context: ChapterEditorContextWindow;
+  instruction?: string;
+  provider?: import("./llm.js").LLMProvider;
+  model?: string;
+  temperature?: number;
+}
+
+export interface ChapterEditorCursorContinuationResponse {
+  sessionId: string;
+  operation: ChapterEditorCursorOperation;
+  targetRange: ChapterEditorTargetRange;
+  macroAlignmentNote?: string | null;
   candidates: ChapterEditorCandidate[];
   activeCandidateId: string | null;
 }
@@ -649,6 +799,18 @@ export interface NovelSnapshot {
   createdAt: string;
 }
 
+export type NovelSnapshotListItem = Omit<NovelSnapshot, "snapshotData">;
+
+export interface NovelChapterSnapshotListItem extends NovelSnapshotListItem {
+  chapterId: string;
+  chapterOrder: number;
+  contentLength: number;
+}
+
+export interface NovelChapterSnapshot extends NovelChapterSnapshotListItem {
+  content: string;
+}
+
 export interface ChapterPlanScene {
   id: string;
   planId: string;
@@ -718,11 +880,14 @@ export interface VolumeChapterPlan {
   beatKey?: string | null;
   title: string;
   summary: string;
+  /** V2 split-stage schedule. Missing = unknown; [] = explicitly no on-scene cast. Owned by the version document. */
+  plannedCharacterIds?: string[];
   purpose?: string | null;
   exclusiveEvent?: string | null;
   endingState?: string | null;
   nextChapterEntryState?: string | null;
   conflictLevel?: number | null;
+  conflictLevelSource?: "ai" | "user" | null;
   revealLevel?: number | null;
   targetWordCount?: number | null;
   mustAvoid?: string | null;
@@ -758,10 +923,15 @@ export interface VolumeChapterTargetRange {
   max: number;
 }
 
+export type VolumeScaleProfile = "short" | "compact" | "standard" | "long" | "epic" | "mega";
+
 export interface VolumeCountGuidance {
   chapterBudget: number;
   targetChapterRange: VolumeChapterTargetRange;
   allowedVolumeCountRange: VolumeCountRange;
+  decisionVolumeCountRange: VolumeCountRange;
+  volumeScaleProfile: VolumeScaleProfile;
+  volumeCountRationale: string;
   recommendedVolumeCount: number;
   systemRecommendedVolumeCount: number;
   hardPlannedVolumeRange: VolumeCountRange;
@@ -798,7 +968,10 @@ export interface VolumeStrategyPlan {
 
 export interface VolumeBeat {
   key: string;
+  /** 稳定职能名，例如「开卷抓手」。 */
   label: string;
+  /** 本卷定制短标题，例如「夜市夺印」。 */
+  title?: string | null;
   summary: string;
   chapterSpanHint: string;
   mustDeliver: string[];
@@ -894,6 +1067,7 @@ export interface VolumePlanDocument {
   derivedStructuredOutline: string;
   source: "volume" | "legacy" | "empty";
   activeVersionId: string | null;
+  warnings?: string[];
 }
 
 export interface VolumePlanDiffVolume {
@@ -916,6 +1090,24 @@ export interface VolumePlanDiff {
   affectedChapterOrders: number[];
 }
 
+export type VolumeBeatImpactStatus =
+  | "pending"
+  | "stale"
+  | "locked_with_draft";
+
+export interface VolumeBeatImpactItem {
+  volumeId: string;
+  volumeOrder: number;
+  volumeTitle: string;
+  beatKey: string;
+  beatLabel: string;
+  beatTitle?: string | null;
+  chapterOrders: number[];
+  status: VolumeBeatImpactStatus;
+  reason: "ungenerated" | "generated_without_draft" | "locked_with_draft";
+  hasDraftContent: boolean;
+}
+
 export interface VolumeImpactResult {
   novelId: string;
   sourceVersion: number | null;
@@ -923,6 +1115,11 @@ export interface VolumeImpactResult {
   affectedVolumeCount: number;
   affectedChapterCount: number;
   affectedVolumes: VolumePlanDiffVolume[];
+  affectedBeats?: VolumeBeatImpactItem[];
+  staleBeatCount?: number;
+  lockedBeatCount?: number;
+  defaultImpactAction?: string;
+  advancedImpactActions?: string[];
   requiresChapterSync: boolean;
   requiresCharacterReview: boolean;
   recommendedActions: string[];
@@ -949,11 +1146,13 @@ export interface VolumeSyncPreview {
   clearContentCount: number;
   affectedVolumeCount: number;
   items: VolumeSyncPreviewItem[];
+  warnings?: string[];
 }
 
 export interface ReplanRecommendation {
   recommended: boolean;
   action?: "continue_with_warning" | "local_patch_plan" | "stop_for_replan";
+  scope?: "local_window" | "global_book";
   reason: string;
   blockingIssueIds: string[];
   blockingLedgerKeys?: string[];
@@ -1013,6 +1212,7 @@ export const MODEL_ROUTE_STRUCTURED_RESPONSE_FORMATS = [
   "auto",
   "json_schema",
   "json_object",
+  "tool_calling",
   "prompt_json",
 ] as const;
 
@@ -1022,7 +1222,7 @@ export type {
   ChapterRuntimePackage,
   ChapterRuntimeRequest,
   GenerationContextPackage,
-} from "./chapterRuntime";
+} from "./chapterRuntime.js";
 export type {
   StoryWorldSlice,
   StoryWorldSliceBuilderMode,
@@ -1034,4 +1234,4 @@ export type {
   StoryWorldSliceOverrides,
   StoryWorldSliceRule,
   StoryWorldSliceView,
-} from "./storyWorldSlice";
+} from "./storyWorldSlice.js";

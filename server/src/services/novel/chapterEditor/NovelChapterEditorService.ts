@@ -5,6 +5,9 @@ import type {
   ChapterEditorAiRevisionRequest,
   ChapterEditorAiRevisionResponse,
   ChapterEditorCandidate,
+  ChapterEditorCursorContinuationRequest,
+  ChapterEditorCursorContinuationResponse,
+  ChapterEditorCursorOperation,
   ChapterEditorOperation,
   ChapterEditorRewritePreviewRequest,
   ChapterEditorRewritePreviewResponse,
@@ -19,6 +22,10 @@ import {
   chapterEditorUserIntentPrompt,
   type ChapterEditorUserIntentPromptInput,
 } from "../../../prompting/prompts/novel/chapterEditor/userIntent.prompts";
+import {
+  chapterEditorContinuationPreviewPrompt,
+  type ChapterEditorContinuationPromptInput,
+} from "../../../prompting/prompts/novel/chapterEditor/continuePreview.prompts";
 import { buildChapterEditorDiffChunks } from "./chapterEditorDiff";
 import { ChapterEditorWorkspaceService } from "./ChapterEditorWorkspaceService";
 import {
@@ -30,7 +37,7 @@ import {
   createTargetRangeForWholeChapter,
   normalizeChapterContent,
   normalizeEditorText,
-} from "./chapterEditorShared";
+} from "./context";
 
 const FULL_CHAPTER_REVISION_LIMIT = 8000;
 
@@ -41,6 +48,15 @@ const OPERATION_LABELS: Record<ChapterEditorOperation, string> = {
   emotion: "强化情绪",
   conflict: "强化冲突",
   custom: "自定义指令改写",
+};
+
+const CURSOR_OPERATION_LABELS: Record<ChapterEditorCursorOperation, string> = {
+  continue: "继续写下一段",
+  transition: "生成过渡段",
+  dialogue: "增加对话",
+  description: "增加环境描写",
+  inner_thought: "增加心理描写",
+  conflict: "推进冲突",
 };
 
 function buildConstraintsText(input: ChapterEditorAiRevisionRequest["constraints"]): string {
@@ -81,7 +97,7 @@ function buildIntentSummary(intent: ChapterEditorAiRevisionIntent): string {
   ].join("\n");
 }
 
-function resolveSelectionTargetRange(content: string, targetRange?: ChapterEditorTargetRange): ChapterEditorTargetRange {
+function resolveSelectionTargetRange(content: string, targetRange?: ChapterEditorTargetRange, preserveExact=false): ChapterEditorTargetRange {
   if (!targetRange) {
     throw new Error("片段修正需要先选中正文内容。");
   }
@@ -98,7 +114,7 @@ function resolveSelectionTargetRange(content: string, targetRange?: ChapterEdito
   if (!selectedText.trim()) {
     throw new Error("选中文本不能为空。");
   }
-  if (normalizeEditorText(targetRange.text) !== selectedText) {
+  if ((preserveExact ? targetRange.text : normalizeEditorText(targetRange.text)) !== selectedText) {
     throw new Error("选中文本已发生变化，请重新选择后再试。");
   }
   return {
@@ -118,9 +134,11 @@ export class NovelChapterEditorService {
     novelId: string,
     chapterId: string,
     input: ChapterEditorAiRevisionRequest,
+    manuscriptContext?: import("@ai-novel/shared/types/manuscript").ManuscriptChapterRevisionContext,
   ): Promise<ChapterEditorAiRevisionResponse> {
     const context = await this.workspaceService.loadContext(novelId, chapterId);
-    const content = normalizeChapterContent(input.contentSnapshot || context.chapter.content || "");
+    const rawContent = input.contentSnapshot ?? context.chapter.content ?? "";
+    const content = manuscriptContext ? rawContent : normalizeChapterContent(rawContent);
     if (!content.trim()) {
       throw new Error("当前章节正文为空，无法发起 AI 修正。");
     }
@@ -130,10 +148,10 @@ export class NovelChapterEditorService {
     }
 
     const targetRange = input.scope === "chapter"
-      ? createTargetRangeForWholeChapter(content)
-      : resolveSelectionTargetRange(content, input.selection);
+      ? (manuscriptContext ? {from:0,to:content.length,text:content} : createTargetRangeForWholeChapter(content))
+      : resolveSelectionTargetRange(content, input.selection, !!manuscriptContext);
 
-    const resolvedIntent = await this.resolveRevisionIntent(input, context.macroContext, targetRange.text);
+    const resolvedIntent = manuscriptContext ? buildPresetIntent(input.presetOperation??"polish",["保留已发生事实、人物身份、因果、视角和原有结局；全书规划不等于本章事实。"],input.instruction) : await this.resolveRevisionIntent(input, context.macroContext, targetRange.text);
     const contextWindow = input.scope === "selection"
       ? input.context ?? buildParagraphWindow(content, targetRange)
       : { beforeParagraphs: [], afterParagraphs: [] };
@@ -141,24 +159,26 @@ export class NovelChapterEditorService {
     const result = await this.promptRunner({
       asset: chapterEditorRewriteCandidatesPrompt,
       promptInput: {
+        manuscriptContext,
         operation: input.presetOperation ?? (input.source === "freeform" ? "custom" : "polish"),
         operationLabel: input.presetOperation ? OPERATION_LABELS[input.presetOperation] : "按用户要求修正",
         scope: input.scope,
         customInstruction: input.instruction?.trim() || undefined,
+        repairBrief: input.repairBrief,
         selectedText: targetRange.text,
         beforeParagraphs: contextWindow.beforeParagraphs,
         afterParagraphs: contextWindow.afterParagraphs,
-        goalSummary: context.chapterPlan?.objective?.trim() || context.chapter.expectation?.trim() || null,
-        chapterSummary: context.chapterSummary,
+        goalSummary: manuscriptContext ? null : context.chapterPlan?.objective?.trim() || context.chapter.expectation?.trim() || null,
+        chapterSummary: manuscriptContext ? null : context.chapterSummary,
         styleSummary: context.styleSummary || null,
-        characterStateSummary: buildCharacterStateSummary(context.latestStateSnapshot),
-        worldConstraintSummary: context.macroContext.worldConstraintSummary,
-        macroContextSummary: buildMacroContextSummary(context.macroContext),
+        characterStateSummary: manuscriptContext ? null : buildCharacterStateSummary(context.latestStateSnapshot),
+        worldConstraintSummary: manuscriptContext ? null : context.macroContext.worldConstraintSummary,
+        macroContextSummary: manuscriptContext ? "全书约束与已发生前文按原稿专用上下文区分。" : buildMacroContextSummary(context.macroContext),
         resolvedIntentSummary: buildIntentSummary(resolvedIntent),
         constraintsText: buildConstraintsText(input.constraints),
       } satisfies ChapterEditorRewriteCandidatesPromptInput,
       options: {
-        provider: input.provider ?? "deepseek",
+        provider: input.provider,
         model: input.model,
         temperature: input.temperature ?? 0.45,
       },
@@ -220,17 +240,91 @@ export class NovelChapterEditorService {
     };
   }
 
+  async previewCursorContinuation(
+    novelId: string,
+    chapterId: string,
+    input: ChapterEditorCursorContinuationRequest,
+  ): Promise<ChapterEditorCursorContinuationResponse> {
+    const context = await this.workspaceService.loadContext(novelId, chapterId);
+    const content = normalizeChapterContent(input.contentSnapshot ?? context.chapter.content ?? "");
+    if (!content.trim()) {
+      throw new Error("当前章节正文为空，无法发起 AI 续写。请先写下至少一段正文。");
+    }
+    if (!Number.isInteger(input.cursorOffset) || input.cursorOffset < 0 || input.cursorOffset > content.length) {
+      throw new Error("正文光标位置已变化，请重新定位光标后再试。");
+    }
+
+    const result = await this.promptRunner({
+      asset: chapterEditorContinuationPreviewPrompt,
+      promptInput: {
+        operation: input.operation,
+        operationLabel: CURSOR_OPERATION_LABELS[input.operation],
+        instruction: input.instruction?.trim() || undefined,
+        beforeParagraphs: input.context.beforeParagraphs,
+        afterParagraphs: input.context.afterParagraphs,
+        goalSummary: context.chapterPlan?.objective?.trim() || context.chapter.expectation?.trim() || null,
+        chapterSummary: context.chapterSummary,
+        styleSummary: context.styleSummary || null,
+        characterStateSummary: buildCharacterStateSummary(context.latestStateSnapshot),
+        worldConstraintSummary: context.macroContext.worldConstraintSummary,
+        macroContextSummary: buildMacroContextSummary(context.macroContext),
+      } satisfies ChapterEditorContinuationPromptInput,
+      options: {
+        provider: input.provider,
+        model: input.model,
+        temperature: input.temperature ?? 0.55,
+      },
+    });
+
+    const targetRange: ChapterEditorTargetRange = {
+      from: input.cursorOffset,
+      to: input.cursorOffset,
+      text: "",
+    };
+    const candidates = dedupeCandidates(
+      result.output.candidates.slice(0, 3).map((candidate, index) => ({
+        id: randomUUID(),
+        label: candidate.label?.trim() || `续写方案 ${index + 1}`,
+        content: candidate.content.trim(),
+        summary: candidate.summary?.trim() || null,
+        rationale: candidate.rationale?.trim() || null,
+        riskNotes: candidate.riskNotes?.filter((item) => item.trim().length > 0) ?? [],
+        semanticTags: candidate.semanticTags?.filter((tag) => tag.trim().length > 0) ?? [],
+        diffChunks: buildChapterEditorDiffChunks("", candidate.content.trim()),
+      })),
+    );
+
+    if (candidates.length < 2) {
+      throw new Error("AI 未返回足够的续写候选版本，请重试。");
+    }
+
+    return {
+      sessionId: randomUUID(),
+      operation: input.operation,
+      targetRange,
+      macroAlignmentNote: result.output.macroAlignmentNote?.trim() || null,
+      candidates,
+      activeCandidateId: candidates[0]?.id ?? null,
+    };
+  }
+
   private async resolveRevisionIntent(
     input: ChapterEditorAiRevisionRequest,
     macroContext: ChapterEditorMacroContext,
     selectedText: string,
   ): Promise<ChapterEditorAiRevisionIntent> {
     if (input.source === "preset") {
-      return buildPresetIntent(
+      const intent = buildPresetIntent(
         input.presetOperation ?? "polish",
         macroContext.mustKeepConstraints,
         input.instruction,
       );
+      return input.repairBrief ? {
+        ...intent,
+        editGoal: input.repairBrief.repairGoal || input.repairBrief.problemSummary,
+        mustPreserve: Array.from(new Set([...intent.mustPreserve, ...(input.repairBrief.mustPreserve ?? [])])),
+        reasoningSummary: input.repairBrief.whyItMatters,
+      } : intent;
     }
 
     if (!input.instruction?.trim()) {
@@ -247,7 +341,7 @@ export class NovelChapterEditorService {
         mustKeepConstraints: macroContext.mustKeepConstraints,
       } satisfies ChapterEditorUserIntentPromptInput,
       options: {
-        provider: input.provider ?? "deepseek",
+        provider: input.provider,
         model: input.model,
         temperature: 0.2,
       },

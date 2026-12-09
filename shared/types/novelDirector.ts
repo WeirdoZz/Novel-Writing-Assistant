@@ -1,3 +1,4 @@
+import type { WritingLanguage } from "./novel.js";
 import type {
   AIFreedom,
   EmotionIntensity,
@@ -8,16 +9,29 @@ import type {
   ProjectMode,
   ProjectProgressStatus,
   StoryPlanLevel,
-} from "./novel";
-import type { LLMProvider } from "./llm";
-import type { ArtifactSyncMode } from "./novel";
-import type { BookAnalysisSectionKey } from "./bookAnalysis";
-import type { NovelWorkflowResumeTarget, NovelWorkflowStage } from "./novelWorkflow";
-import type { StoryMacroPlan } from "./storyMacro";
-import type { BookContract, BookContractDraft } from "./novelWorkflow";
-import type { TitleFactorySuggestion } from "./title";
-import type { StyleIntentSummary } from "./styleEngine";
-import type { DirectorAutoApprovalConfig } from "./autoDirectorApproval";
+} from "./novel.js";
+import type { LLMProvider } from "./llm.js";
+import type { ArtifactSyncMode } from "./novel.js";
+import type { BookAnalysisSectionKey } from "./bookAnalysis.js";
+import type {
+  CreativeCarryoverClosenessMode,
+  CreativeCarryoverContract,
+} from "./creativeCarryoverContract.js";
+import type { NovelWorkflowResumeTarget, NovelWorkflowStage } from "./novelWorkflow.js";
+import type { WritingPlatformPreference } from "./writingPlatform.js";
+import type {
+  NovelCreateResourceRecommendation,
+  PowerSystemPreference,
+} from "./novelResourceRecommendation.js";
+import type { StoryMacroPlan } from "./storyMacro.js";
+import type { BookContract, BookContractDraft } from "./novelWorkflow.js";
+import type { TitleFactorySuggestion } from "./title.js";
+import type { DirectorCompletionProfile } from "./directorCompletion.js";
+import type { StyleIntentSummary } from "./styleEngine.js";
+import type { DirectorAutoApprovalConfig } from "./autoDirectorApproval.js";
+import type { DirectorIssuePolicy } from "./directorIssue.js";
+import type { DirectorRiskAssessment } from "./directorRisk.js";
+import type {DirectorVersion} from "./director/version.js";
 
 export const DIRECTOR_CORRECTION_PRESETS = [
   {
@@ -234,6 +248,13 @@ export function isFullBookAutopilotRunMode(
   return runMode === DIRECTOR_FULL_BOOK_AUTOPILOT_RUN_MODE;
 }
 
+/** Frozen mode permission shared by scheduling and persisted resource authority. */
+export function canAutomaticallyReviewDirectorResources(
+  runMode: DirectorRunMode | string | null | undefined,
+): boolean {
+  return isFullBookAutopilotRunMode(runMode);
+}
+
 export function buildFullBookAutopilotExecutionPlan(): DirectorAutoExecutionPlan {
   return {
     ...DIRECTOR_FULL_BOOK_AUTOPILOT_CONTRACT.autoExecutionPlan,
@@ -241,6 +262,16 @@ export function buildFullBookAutopilotExecutionPlan(): DirectorAutoExecutionPlan
 }
 
 export type DirectorContinuationMode = "resume" | "auto_execute_range" | "skip_quality_repair";
+
+export const DIRECTOR_STEP_CALIBRATION_ACTIONS = ["validate", "improve", "regenerate"] as const;
+export type DirectorStepCalibrationAction = typeof DIRECTOR_STEP_CALIBRATION_ACTIONS[number];
+
+export interface DirectorStepCalibrationRequest {
+  stepId: string;
+  action: DirectorStepCalibrationAction;
+  instruction?: string | null;
+  targetId?: string | null;
+}
 
 export function normalizeDirectorContinuationMode(
   value: unknown,
@@ -253,9 +284,14 @@ export function normalizeDirectorContinuationMode(
 
 export interface DirectorAutoExecutionState extends DirectorAutoExecutionPlan {
   enabled: boolean;
+  latestRiskAssessment?: DirectorRiskAssessment | null;
+  completionProfile?: import("./directorCompletion.js").DirectorCompletionProfile;
+  closingExtensionCount?: number;
   scopeLabel?: string | null;
   volumeTitle?: string | null;
   preparedVolumeIds?: string[];
+  beatChapterListReady?: boolean;
+  volumeChapterListComplete?: boolean;
   skippedChapterIds?: string[];
   skippedChapterOrders?: number[];
   qualityDebtChapterIds?: string[];
@@ -298,6 +334,7 @@ export interface DirectorQualityRepairRisk {
 
 export const DIRECTOR_TAKEOVER_START_PHASES = [
   "story_macro",
+  "world_setup",
   "character_setup",
   "volume_strategy",
   "structured_outline",
@@ -308,6 +345,7 @@ export type DirectorTakeoverStartPhase = typeof DIRECTOR_TAKEOVER_START_PHASES[n
 export const DIRECTOR_TAKEOVER_ENTRY_STEPS = [
   "basic",
   "story_macro",
+  "world",
   "character",
   "outline",
   "structured",
@@ -327,6 +365,7 @@ export type DirectorTakeoverStrategy = typeof DIRECTOR_TAKEOVER_STRATEGIES[numbe
 export const DIRECTOR_LOCK_SCOPES = [
   "basic",
   "story_macro",
+  "world",
   "character",
   "outline",
   "structured",
@@ -343,6 +382,7 @@ export interface DirectorSessionState {
   phase:
     | "candidate_selection"
     | "story_macro"
+    | "world_setup"
     | "character_setup"
     | "volume_strategy"
     | "structured_outline"
@@ -360,10 +400,14 @@ export interface BookSpec {
   hookStrategy: string;
   progressionLoop: string;
   targetChapterCount: number;
+  completionProfile?: DirectorCompletionProfile;
 }
 
 export interface DirectorCandidate {
   id: string;
+  reviewRevision?: number;
+  /** The short direction chosen for this candidate when its round was planned. */
+  plannedDirection?: string;
   workingTitle: string;
   titleOptions?: TitleFactorySuggestion[];
   logline: string;
@@ -375,9 +419,32 @@ export interface DirectorCandidate {
   hookStrategy: string;
   progressionLoop: string;
   whyItFits: string;
+  recommendedWritingPlatform?: "fanqie_free" | "qidian_male" | "jinjiang_female";
+  writingPlatformReason?: string;
   toneKeywords: string[];
   targetChapterCount: number;
+  productionFoundation?: NovelCreateResourceRecommendation;
 }
+
+export interface DirectorStartupPreparation {
+  strategy: "fast_start";
+  routeWindow: {
+    min: 3;
+    target: 5;
+    detailAhead: 1;
+  };
+  backgroundEnrichment: "after_first_draft";
+}
+
+export const DEFAULT_DIRECTOR_STARTUP_PREPARATION: DirectorStartupPreparation = {
+  strategy: "fast_start",
+  routeWindow: {
+    min: 3,
+    target: 5,
+    detailAhead: 1,
+  },
+  backgroundEnrichment: "after_first_draft",
+};
 
 export interface DirectorCandidateBatch {
   id: string;
@@ -403,8 +470,12 @@ export interface DirectorTaskNotice {
 }
 
 export interface DirectorTaskSeedPayloadSnapshot {
+  writingLanguage?: WritingLanguage;
   idea?: string;
   batches?: DirectorCandidateBatch[];
+  productionFoundation?: NovelCreateResourceRecommendation;
+  startupPreparation?: DirectorStartupPreparation;
+  completionProfile?: DirectorCompletionProfile;
   directorCommandResults?: Record<string, unknown>;
   worldId?: string | null;
   worldSetupMode?: "auto_generate" | "skip" | null;
@@ -412,12 +483,23 @@ export interface DirectorTaskSeedPayloadSnapshot {
   autoExecutionPlan?: DirectorAutoExecutionPlan;
   autoApproval?: DirectorAutoApprovalConfig | null;
   styleProfileId?: string | null;
+  issuePolicy?: DirectorIssuePolicy;
   styleIntentSummary?: StyleIntentSummary | null;
   postGenerationStyleReviewEnabled?: boolean | null;
   taskNotice?: DirectorTaskNotice | null;
+  stepReview?: {
+    stepId: string;
+    nodeKey: string;
+    label: string;
+    targetType: string;
+    targetId?: string | null;
+    completedAt: string;
+  } | null;
+  creativeCarryoverContract?: CreativeCarryoverContract | null;
 }
 
 export interface DirectorLLMOptions {
+  directorVersion?: DirectorVersion;
   provider?: LLMProvider;
   model?: string;
   temperature?: number;
@@ -469,7 +551,7 @@ export interface DirectorTakeoverPipelineJobSnapshot {
 }
 
 export interface DirectorTakeoverCheckpointSnapshot {
-  checkpointType: "chapter_batch_ready" | "replan_required" | null;
+  checkpointType: "chapter_batch_ready" | "step_review_required" | "replan_required" | null;
   checkpointSummary?: string | null;
   chapterId?: string | null;
   chapterOrder?: number | null;
@@ -492,8 +574,11 @@ export interface DirectorTakeoverReadinessResponse {
   snapshot: {
     hasStoryMacroPlan: boolean;
     hasBookContract: boolean;
+    hasWorldSetupPrepared: boolean;
     characterCount: number;
     chapterCount: number;
+    /** Long-term book target; the currently generated chapter window may be shorter. */
+    plannedChapterCount?: number | null;
     volumeCount: number;
     firstVolumeId?: string | null;
     firstVolumeChapterCount: number;
@@ -508,6 +593,8 @@ export interface DirectorTakeoverReadinessResponse {
     generatedChapterCount?: number;
     approvedChapterCount?: number;
     pendingRepairChapterCount?: number;
+    hasUnpreparedChaptersInRange?: boolean;
+    missingExecutionContractOrders?: number[];
   };
   stages: DirectorTakeoverStageReadiness[];
   entrySteps: DirectorTakeoverEntryReadiness[];
@@ -539,6 +626,9 @@ export interface DirectorTakeoverResponse {
 }
 
 export interface DirectorProjectContextInput {
+  marketBriefId?: string;
+  /** 服务端根据 marketBriefId 解析，不接受客户端直接注入。 */
+  marketBriefPrompt?: string;
   title?: string;
   description?: string;
   targetAudience?: string;
@@ -549,11 +639,15 @@ export interface DirectorProjectContextInput {
   genreId?: string;
   primaryStoryModeId?: string;
   secondaryStoryModeId?: string;
+  productionFoundationPrompt?: string;
   worldId?: string;
   worldSetupMode?: "auto_generate" | "skip";
+  writingLanguage?: WritingLanguage;
   writingMode?: "original" | "continuation";
   projectMode?: ProjectMode;
   readerChannelPreference?: "ai_judge" | "male_oriented" | "female_oriented" | "general";
+  powerSystemPreference?: PowerSystemPreference;
+  writingPlatformPreference?: WritingPlatformPreference;
   narrativePov?: NarrativePov;
   pacePreference?: PacePreference;
   styleTone?: string;
@@ -564,6 +658,7 @@ export interface DirectorProjectContextInput {
   postGenerationStyleReviewEnabled?: boolean;
   defaultChapterLength?: number;
   estimatedChapterCount?: number;
+  userPreferredVolumeCount?: number;
   projectStatus?: ProjectProgressStatus;
   storylineStatus?: ProjectProgressStatus;
   outlineStatus?: ProjectProgressStatus;
@@ -572,6 +667,10 @@ export interface DirectorProjectContextInput {
   sourceKnowledgeDocumentId?: string;
   continuationBookAnalysisId?: string;
   continuationBookAnalysisSections?: BookAnalysisSectionKey[];
+  referenceBookAnalysisId?: string;
+  referenceBookAnalysisSections?: BookAnalysisSectionKey[];
+  referenceClosenessMode?: CreativeCarryoverClosenessMode;
+  creativeCarryoverContract?: CreativeCarryoverContract | null;
 }
 
 export type DirectorWorldSetupMode = NonNullable<DirectorProjectContextInput["worldSetupMode"]>;
@@ -581,13 +680,18 @@ export interface DirectorCandidatesRequest extends DirectorProjectContextInput, 
   workflowTaskId?: string;
 }
 
-export interface DirectorIdeaInspirationRequest extends DirectorProjectContextInput, DirectorLLMOptions {
+export interface DirectorIdeaContextRequest extends DirectorProjectContextInput, DirectorLLMOptions {
   currentIdea?: string;
   genreLabel?: string;
+  genreDescription?: string;
   primaryStoryModeLabel?: string;
+  primaryStoryModeDescription?: string;
   secondaryStoryModeLabel?: string;
+  secondaryStoryModeDescription?: string;
   worldName?: string;
 }
+
+export interface DirectorIdeaInspirationRequest extends DirectorIdeaContextRequest {}
 
 export interface DirectorIdeaInspiration {
   angle: string;
@@ -597,6 +701,48 @@ export interface DirectorIdeaInspiration {
 
 export interface DirectorIdeaInspirationsResponse {
   ideas: DirectorIdeaInspiration[];
+}
+
+export const DIRECTOR_IDEA_CONSTELLATION_CATEGORIES = [
+  "protagonist",
+  "setting",
+  "advantage",
+  "opening_crisis",
+  "core_goal",
+  "story_variable",
+  "relationship",
+] as const;
+
+export type DirectorIdeaConstellationCategory = typeof DIRECTOR_IDEA_CONSTELLATION_CATEGORIES[number];
+export type DirectorIdeaConstellationRelevance = "high" | "medium" | "low";
+
+export interface DirectorIdeaConstellationOption {
+  id: string;
+  category: DirectorIdeaConstellationCategory;
+  label: string;
+  hint: string;
+  relevance: DirectorIdeaConstellationRelevance;
+}
+
+export interface DirectorIdeaConstellationOptionsRequest extends DirectorIdeaContextRequest {}
+
+export interface DirectorIdeaConstellationOptionsResponse {
+  options: DirectorIdeaConstellationOption[];
+}
+
+export interface DirectorIdeaConstellationSelection {
+  id: string;
+  category: DirectorIdeaConstellationCategory;
+  label: string;
+  hint: string;
+}
+
+export interface DirectorIdeaConstellationComposeRequest extends DirectorIdeaContextRequest {
+  selectedOptions: DirectorIdeaConstellationSelection[];
+}
+
+export interface DirectorIdeaConstellationComposeResponse {
+  idea: string;
 }
 
 export interface DirectorRefinementRequest extends DirectorProjectContextInput, DirectorLLMOptions {
@@ -634,6 +780,13 @@ export interface DirectorConfirmRequest extends DirectorProjectContextInput, Dir
   workflowTaskId?: string;
   autoExecutionPlan?: DirectorAutoExecutionPlan;
   autoApproval?: DirectorAutoApprovalConfig;
+  startupPreparation?: DirectorStartupPreparation;
+  stepCalibrationInstruction?: string | null;
+  issueGovernanceVersion?: 1;
+  issuePolicy?: DirectorIssuePolicy;
+  issuePolicySource?: "global" | "novel";
+  completionProfile?: DirectorCompletionProfile;
+  creativeCarryoverContract?: CreativeCarryoverContract | null;
 }
 
 export interface DirectorPlanScene {
@@ -775,7 +928,20 @@ export function mergeDirectorCandidateBatches(
   }
   const existingIds = new Set(currentBatches.map((batch) => batch.id));
   const missingBatches = incomingBatches.filter((batch) => !existingIds.has(batch.id));
-  return missingBatches.length > 0
-    ? [...currentBatches, ...missingBatches]
-    : currentBatches;
+  let changed = missingBatches.length > 0;
+  const merged = currentBatches.map(batch => {
+    const incoming = incomingBatches.find(item => item.id === batch.id);
+    if (!incoming) return batch;
+    const candidates = batch.candidates.map(candidate => {
+      const saved = incoming.candidates.find(item => item.id === candidate.id);
+      if (!saved || (saved.reviewRevision ?? 0) <= (candidate.reviewRevision ?? 0)) return candidate;
+      // The author can select an alternative title locally before confirming the book.
+      return saved.titleOptions?.some(option => option.title === candidate.workingTitle)
+        ? { ...saved, workingTitle: candidate.workingTitle } : saved;
+    });
+    if (candidates.every((item, index) => item === batch.candidates[index])) return batch;
+    changed = true;
+    return { ...incoming, candidates };
+  });
+  return changed ? [...merged, ...missingBatches] : currentBatches;
 }

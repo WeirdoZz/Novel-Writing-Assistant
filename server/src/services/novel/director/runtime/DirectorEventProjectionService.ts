@@ -1,3 +1,4 @@
+import type { UiMessage } from "@ai-novel/shared/types/api";
 import type {
   DirectorArtifactType,
   DirectorAutopilotRecoveryDecision,
@@ -19,6 +20,17 @@ import type {
 } from "@ai-novel/shared/types/novelDirector";
 import { classifyChapterQualityLoopRisk } from "@ai-novel/shared/types/chapterQualityLoop";
 import { resolveDirectorQualityLoopBudgetNextAction } from "./DirectorQualityLoopBudgetLedgerService";
+import {
+  directorIssueOccurrenceSchema,
+  directorIssueDecisionSchema,
+} from "@ai-novel/shared/types/directorIssue";
+
+export function parseDirectorIssueEventMetadata(metadata: Record<string, unknown> | null | undefined) {
+  const occurrence = directorIssueOccurrenceSchema.safeParse(metadata?.occurrence);
+  if (!occurrence.success) return null;
+  const decision = directorIssueDecisionSchema.safeParse(metadata?.decision);
+  return { occurrence: occurrence.data, decision: decision.success ? decision.data : null };
+}
 
 function timestampOf(value?: string | null): number {
   if (!value) {
@@ -169,9 +181,9 @@ function buildProgressSummary(
   snapshot: DirectorRuntimeSnapshot,
   inventory: DirectorWorkspaceInventory | null | undefined,
   factSummary?: DirectorTaskFactSummary | null,
-): string {
+): Pick<DirectorRuntimeProjection, "progressSummary" | "progressSummaryParts"> {
   const completedSteps = factSummary?.completedStepCount ?? snapshot.steps.filter((step) => step.status === "succeeded").length;
-  const totalSteps = factSummary?.totalStepCount ?? snapshot.steps.length;
+  const totalSteps = snapshot.steps.length;
   const waitingSteps = snapshot.steps.filter((step) => step.status === "waiting_approval" || step.status === "blocked_scope").length;
   const failedSteps = snapshot.steps.filter((step) => step.status === "failed").length;
   const protectedCount = inventory?.protectedUserContentArtifacts.length
@@ -180,26 +192,37 @@ function buildProgressSummary(
     ?? snapshot.artifacts.filter((artifact) => artifact.status === "stale").length;
   const repairCount = inventory?.needsRepairArtifacts.length
     ?? snapshot.artifacts.filter((artifact) => artifact.artifactType === "repair_ticket" && artifact.status !== "rejected").length;
-  const parts = [
-    `${completedSteps}/${snapshot.steps.length} 个步骤完成`,
-    `${snapshot.artifacts.length} 个产物记录`,
+  const parts: UiMessage[] = [
+    {
+      key: "autoDirector:cockpit.progress.steps",
+      params: { completed: completedSteps, total: totalSteps },
+      fallback: `${completedSteps}/${totalSteps} 个步骤完成`,
+    },
+    {
+      key: "autoDirector:cockpit.progress.artifacts",
+      params: { count: snapshot.artifacts.length },
+      fallback: `${snapshot.artifacts.length} 个产物记录`,
+    },
   ];
   if (waitingSteps > 0) {
-    parts.push(`${waitingSteps} 个步骤待确认`);
+    parts.push({ key: "autoDirector:cockpit.progress.waiting", params: { count: waitingSteps }, fallback: `${waitingSteps} 个步骤待确认` });
   }
   if (failedSteps > 0) {
-    parts.push(`${failedSteps} 个步骤失败`);
+    parts.push({ key: "autoDirector:cockpit.progress.failed", params: { count: failedSteps }, fallback: `${failedSteps} 个步骤失败` });
   }
   if (protectedCount > 0) {
-    parts.push(`${protectedCount} 个用户内容受保护`);
+    parts.push({ key: "autoDirector:cockpit.progress.protected", params: { count: protectedCount }, fallback: `${protectedCount} 个用户内容受保护` });
   }
   if (staleCount > 0) {
-    parts.push(`${staleCount} 个产物需确认`);
+    parts.push({ key: "autoDirector:cockpit.progress.stale", params: { count: staleCount }, fallback: `${staleCount} 个产物需确认` });
   }
   if (repairCount > 0) {
-    parts.push(`${repairCount} 个修复任务`);
+    parts.push({ key: "autoDirector:cockpit.progress.repairs", params: { count: repairCount }, fallback: `${repairCount} 个修复任务` });
   }
-  return `进展：${parts.join("，")}。`;
+  return {
+    progressSummary: `进展：${parts.map(part => part.fallback).join("，")}。`,
+    progressSummaryParts: parts,
+  };
 }
 
 const PLANNING_ARTIFACT_TYPES: DirectorArtifactType[] = [
@@ -394,6 +417,17 @@ function buildProgressBreakdown(
     : 0;
   const totalChapters = inventory?.chapterCount ?? 0;
   const pendingRepairChapters = inventory?.pendingRepairChapterCount ?? 0;
+  const explanation: UiMessage & { fallback: string } = totalChapters > 0
+    ? {
+      key: "autoDirector:cockpit.progress.chapterBreakdown",
+      params: { continuableChapters, totalChapters, planningPercent, qualityRepairPercent, totalPercent },
+      fallback: `章节进度 ${continuableChapters}/${totalChapters}，规划 ${planningPercent}%，质量修复 ${qualityRepairPercent}%，综合进度 ${totalPercent}%。`,
+    }
+    : {
+      key: "autoDirector:cockpit.progress.phaseBreakdown",
+      params: { planningPercent, chapterExecutionPercent, qualityRepairPercent, totalPercent },
+      fallback: `规划 ${planningPercent}%，章节执行 ${chapterExecutionPercent}%，质量修复 ${qualityRepairPercent}%，综合进度 ${totalPercent}%。`,
+    };
   return {
     planningProgress: planningPercent,
     chapterProgress: chapterExecutionPercent,
@@ -409,9 +443,8 @@ function buildProgressBreakdown(
     continuableChapters,
     totalChapters,
     pendingRepairChapters,
-    explanation: totalChapters > 0
-      ? `章节进度 ${continuableChapters}/${totalChapters}，规划 ${planningPercent}%，质量修复 ${qualityRepairPercent}%，综合进度 ${totalPercent}%。`
-      : `规划 ${planningPercent}%，章节执行 ${chapterExecutionPercent}%，质量修复 ${qualityRepairPercent}%，综合进度 ${totalPercent}%。`,
+    explanation: explanation.fallback,
+    explanationUiMessage: explanation,
   };
 }
 
@@ -512,13 +545,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
-function isQualityBudgetNextAction(value: unknown): value is DirectorQualityLoopBudgetNextAction {
-  return value === "auto_patch_repair"
-    || value === "auto_rewrite_chapter"
-    || value === "auto_replan_window"
-    || value === "defer_and_continue";
-}
-
 function readFiniteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
@@ -601,8 +627,8 @@ function buildQualityDebtSummary(
 function formatQualityBudgetNextAction(action: DirectorQualityLoopBudgetNextAction): string {
   const labels: Record<DirectorQualityLoopBudgetNextAction, string> = {
     auto_patch_repair: "先尝试局部修复",
-    auto_rewrite_chapter: "改用整章重写",
-    auto_replan_window: "重规划受影响章节",
+    auto_rewrite_chapter: "登记为质量待回收并等待明确处理",
+    auto_replan_window: "按明确的重规划结论处理",
     defer_and_continue: "登记为质量待回收并继续后续章节",
   };
   return labels[action];
@@ -620,16 +646,10 @@ function buildQualityBudgetSummary(
       return {
         event,
         entry,
-        nextAction: isQualityBudgetNextAction(event.metadata?.qualityBudgetNextAction)
-          ? event.metadata.qualityBudgetNextAction
-          : resolveDirectorQualityLoopBudgetNextAction(entry),
+        nextAction: resolveDirectorQualityLoopBudgetNextAction(entry),
       };
     })
-    .filter((item): item is {
-      event: DirectorEvent;
-      entry: DirectorQualityLoopBudgetEntry;
-      nextAction: DirectorQualityLoopBudgetNextAction;
-    } => Boolean(item))
+    .filter((item): item is NonNullable<typeof item> => item !== null)
     .sort((left, right) => timestampOf(right.event.occurredAt) - timestampOf(left.event.occurredAt));
   const latest = budgetEvents[0];
   if (!latest) {
@@ -637,6 +657,7 @@ function buildQualityBudgetSummary(
   }
   const { entry, nextAction } = latest;
   const nextActionLabel = formatQualityBudgetNextAction(nextAction);
+  const automaticRepairUsed = Math.min(1, entry.patchRepairCount + entry.chapterRewriteCount);
   const currentChapterOrder = entry.lastChapterOrder
     ?? readFiniteNumber(latest.event.metadata?.chapterOrder)
     ?? (entry.affectedChapterWindow.chapterOrders ?? [])[0]
@@ -653,7 +674,7 @@ function buildQualityBudgetSummary(
     deferredCount: entry.deferredCount,
     nextAction,
     nextActionLabel,
-    explanation: `质量预算：局部修复 ${entry.patchRepairCount}/1，整章重写 ${entry.chapterRewriteCount}/1，窗口重规划 ${entry.windowReplanCount}/1；同类问题下一步会${nextActionLabel}。`,
+    explanation: `自动处理：本章修复 ${automaticRepairUsed}/1，窗口重规划 ${Math.min(1, entry.windowReplanCount)}/1；同类问题下一步会${nextActionLabel}。`,
   };
 }
 
@@ -730,15 +751,28 @@ export class DirectorEventProjectionService {
     const recentEvents = [...snapshot.events]
       .sort((left, right) => timestampOf(right.occurredAt) - timestampOf(left.occurredAt))
       .slice(0, 8)
-      .map((item) => ({
-        eventId: item.eventId,
-        type: item.type,
-        summary: item.summary,
-        nodeKey: item.nodeKey,
-        artifactType: item.artifactType,
-        severity: item.severity,
-        occurredAt: item.occurredAt,
-      }));
+      .map((item) => {
+        const issue = parseDirectorIssueEventMetadata(item.metadata);
+        return {
+          eventId: item.eventId,
+          type: item.type,
+          summary: item.summary,
+          nodeKey: item.nodeKey,
+          artifactType: item.artifactType,
+          severity: item.severity,
+          occurredAt: item.occurredAt,
+          issue: issue?.occurrence ?? null,
+          issueDecision: issue?.decision ?? null,
+        };
+      });
+    const recentIssues = [...snapshot.events]
+      .sort((left, right) => timestampOf(right.occurredAt) - timestampOf(left.occurredAt))
+      .flatMap((item) => {
+        const issue = parseDirectorIssueEventMetadata(item.metadata);
+        return issue ? [issue] : [];
+      })
+      .filter((item, index, items) => items.findIndex((candidate) => candidate.occurrence.fingerprint === item.occurrence.fingerprint) === index)
+      .slice(0, 12);
 
     return {
       runId: snapshot.runId,
@@ -761,7 +795,7 @@ export class DirectorEventProjectionService {
       recoveryDecision,
       isAutopilotRecoverable,
       scopeSummary: buildScopeSummary(inventory),
-      progressSummary: buildProgressSummary(snapshot, inventory, options?.factSummary ?? null),
+      ...buildProgressSummary(snapshot, inventory, options?.factSummary ?? null),
       progressBreakdown,
       chapterExecutionProgress: options?.chapterProgress ?? null,
       visibleRiskBadges,
@@ -772,6 +806,7 @@ export class DirectorEventProjectionService {
       policyMode: snapshot.policy.mode,
       updatedAt: snapshot.updatedAt,
       recentEvents,
+      recentIssues,
     };
   }
 }

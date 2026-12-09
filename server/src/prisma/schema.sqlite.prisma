@@ -71,6 +71,11 @@ enum KnowledgeDocumentStatus {
   archived
 }
 
+enum KnowledgeDocumentKind {
+  user_upload
+  analysis_published
+}
+
 enum KnowledgeIndexStatus {
   idle
   queued
@@ -105,6 +110,7 @@ enum ImageSceneType {
   character
   novel_cover
   chapter_illustration
+  book_analysis_character
 }
 
 enum ProjectMode {
@@ -112,6 +118,11 @@ enum ProjectMode {
   co_pilot
   draft_mode
   auto_pipeline
+}
+
+enum CreationExperience {
+  simple
+  professional
 }
 
 enum NarrativePov {
@@ -193,6 +204,12 @@ enum AgentRunStatus {
 enum NovelWorkflowLane {
   manual_create
   auto_director
+  creation_studio
+}
+
+enum NarrativeForm {
+  short_story
+  long_novel
 }
 
 enum NovelWorkflowTaskStatus {
@@ -305,8 +322,19 @@ enum CharacterGender {
 }
 
 model Novel {
+  characterRenames CharacterRenameOperation[]
+  finalReviewApproval DirectorFinalApproval?
+  manuscriptProject ManuscriptProject?
+  outlineBookBinding OutlineBookBinding?
+  shortStoryReferenceJson String?
+  structuredDiagnostics StructuredInvocationDiagnostic[]
+  shortStoryRevisionJobs ShortStoryRevisionJob[]
   id                String      @id @default(cuid())
+  productionUnitRuns ProductionUnitRun[]
+  directorVersion   String?
+  directorEpoch     Int         @default(0)
   title             String
+  penName           String?
   description       String?
   targetAudience    String?
   bookSellingPoint  String?
@@ -314,8 +342,17 @@ model Novel {
   first30ChapterPromise String?
   commercialTagsJson String?
   status            String      @default("draft")
+  writingLanguage   String      @default("zh-CN")
   writingMode       String      @default("original")
   projectMode       ProjectMode?
+  creationExperience CreationExperience @default(professional)
+  narrativeForm     NarrativeForm @default(long_novel)
+  targetWordCount   Int?
+  derivedFromNovelId String?
+  writingPlatform    String?
+  writingPlatformProfileVersion Int?
+  writingPlatformSnapshotJson String?
+  directorIssuePolicyOverridesJson String?
   narrativePov      NarrativePov?
   pacePreference    PacePreference?
   styleTone         String?
@@ -332,6 +369,10 @@ model Novel {
   sourceKnowledgeDocumentId String?
   continuationBookAnalysisId String?
   continuationBookAnalysisSections String?
+  referenceBookAnalysisId String?
+  referenceBookAnalysisSections String?
+  creativeCarryoverContractJson String?
+  creativeCarryoverContractSchemaVersion Int?
   outline           String?
   structuredOutline String?
   storyWorldSliceJson String?
@@ -347,8 +388,11 @@ model Novel {
   world             World?      @relation(fields: [worldId], references: [id], onDelete: SetNull)
   sourceNovel       Novel?      @relation("NovelContinuation", fields: [sourceNovelId], references: [id], onDelete: SetNull)
   continuationNovels Novel[]    @relation("NovelContinuation")
+  derivedFromNovel  Novel?      @relation("NovelDerivation", fields: [derivedFromNovelId], references: [id], onDelete: SetNull)
+  derivedNovels     Novel[]     @relation("NovelDerivation")
   sourceKnowledgeDocument KnowledgeDocument? @relation("NovelKnowledgeContinuation", fields: [sourceKnowledgeDocumentId], references: [id], onDelete: SetNull)
   continuationBookAnalysis BookAnalysis? @relation("NovelContinuationBookAnalysis", fields: [continuationBookAnalysisId], references: [id], onDelete: SetNull)
+  referenceBookAnalysis BookAnalysis? @relation("NovelReferenceBookAnalysis", fields: [referenceBookAnalysisId], references: [id], onDelete: SetNull)
   chapters          Chapter[]
   characters        Character[]
   characterLibraryLinks CharacterLibraryLink[]
@@ -360,6 +404,11 @@ model Novel {
   characterVolumeAssignments CharacterVolumeAssignment[]
   characterFactionTracks CharacterFactionTrack[]
   characterRelationStages CharacterRelationStage[]
+  characterMindSnapshots CharacterMindSnapshot[]
+  characterInfluenceProposals CharacterInfluenceProposal[]
+  characterDialogueSessions CharacterDialogueSession[]
+  characterDialogueInfluences CharacterDialogueInfluence[]
+  characterForwardAdjustments CharacterForwardAdjustment[]
   characterResourceItems CharacterResourceLedgerItem[]
   characterResourceEvents CharacterResourceEvent[]
   bible             NovelBible?
@@ -393,11 +442,17 @@ model Novel {
   directorArtifacts  DirectorArtifact[]
   directorLlmUsageRecords DirectorLlmUsageRecord[]
   promptAddendums    PromptAddendum[]
+  promptSlotOverrides PromptSlotOverride[]
+  promptTemplateOverrides PromptTemplateOverride[]
   imageTasks         ImageGenerationTask[]
   imageAssets        ImageAsset[]
   sideEffectJobs     NovelSideEffectJob[]
   novelWorld         NovelWorld?
   factEntries        NovelFactEntry[]
+  intentVersions     NovelIntentVersion[]
+  shortStoryPlan     ShortStoryPlan?
+  shortStorySegments ShortStorySegment[]
+  creationStudioConfirmations CreationStudioConfirmation[]
   createdAt          DateTime    @default(now())
   updatedAt         DateTime    @updatedAt
 
@@ -407,8 +462,100 @@ model Novel {
   @@index([worldId])
   @@index([writingMode])
   @@index([sourceNovelId])
+  @@index([derivedFromNovelId])
+  @@index([narrativeForm])
+  @@index([writingPlatform])
   @@index([sourceKnowledgeDocumentId])
   @@index([continuationBookAnalysisId])
+  @@index([referenceBookAnalysisId])
+}
+
+model NovelIntentVersion {
+  shortStoryRevisionJob ShortStoryRevisionJob?
+  id                    String   @id @default(cuid())
+  novelId               String?
+  workflowTaskId        String
+  previousVersionId     String?
+  version               Int
+  status                String   @default("proposed")
+  source                String   @default("initial")
+  originalExpression    String
+  structuredIntentJson  String
+  impactScopeJson       String?
+  schemaVersion         Int      @default(1)
+  novel                 Novel?   @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  workflowTask          NovelWorkflowTask @relation(fields: [workflowTaskId], references: [id], onDelete: Cascade)
+  previousVersion       NovelIntentVersion? @relation("NovelIntentVersionHistory", fields: [previousVersionId], references: [id], onDelete: SetNull)
+  nextVersions          NovelIntentVersion[] @relation("NovelIntentVersionHistory")
+  shortStoryPlans       ShortStoryPlan[]
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@unique([workflowTaskId, version])
+  @@index([novelId, status, version])
+  @@index([previousVersionId])
+}
+
+model CreationStudioConfirmation {
+  id                String   @id @default(cuid())
+  workflowTaskId    String   @unique
+  idempotencyKey    String
+  narrativeForm     NarrativeForm
+  novelId           String?
+  productionTaskId  String?
+  status            String   @default("claimed")
+  workflowTask      NovelWorkflowTask @relation(fields: [workflowTaskId], references: [id], onDelete: Cascade)
+  novel             Novel?   @relation(fields: [novelId], references: [id], onDelete: SetNull)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@unique([workflowTaskId, idempotencyKey])
+  @@index([novelId])
+  @@index([productionTaskId])
+}
+
+model ShortStoryPlan {
+  id                String   @id @default(cuid())
+  novelId           String   @unique
+  intentVersionId   String?
+  status            String   @default("planning")
+  targetWordCount   Int
+  endingPromise     String
+  structureJson     String
+  qualityDebtJson   String?
+  auditResultJson   String?
+  schemaVersion     Int      @default(1)
+  novel             Novel    @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  intentVersion     NovelIntentVersion? @relation(fields: [intentVersionId], references: [id], onDelete: Restrict)
+  segments          ShortStorySegment[]
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@index([intentVersionId])
+  @@index([status, updatedAt])
+}
+
+model ShortStorySegment {
+  id                String   @id @default(cuid())
+  planId            String
+  novelId           String
+  order             Int
+  targetWordCount   Int
+  content           String   @default("")
+  status            String   @default("pending")
+  version           Int      @default(1)
+  qualityResultJson String?
+  humanSnapshotJson String?
+  userEditedAt      DateTime?
+  generatedAt       DateTime?
+  plan              ShortStoryPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+  novel             Novel    @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@unique([planId, order])
+  @@index([novelId, order])
+  @@index([status, updatedAt])
 }
 
 model PromptAddendum {
@@ -426,6 +573,80 @@ model PromptAddendum {
   @@index([scope, promptId, enabled])
   @@index([novelId, promptId, enabled])
   @@index([updatedAt])
+}
+
+model PromptSlotOverride {
+  id          String   @id @default(cuid())
+  scope       String
+  novelId     String?
+  promptId    String
+  baseVersion String
+  slots       String   @default("{}")
+  novel       Novel?   @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([scope, novelId, promptId])
+  @@index([promptId])
+  @@index([novelId, promptId])
+}
+
+model PromptTemplateOverride {
+  id                String                  @id @default(cuid())
+  scope             String                  @default("novel")
+  novelId           String
+  promptId          String
+  basePromptVersion String
+  mode              String                  @default("official")
+  activeVersionId   String?
+  versions          PromptTemplateVersion[]
+  novel             Novel                   @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  createdAt         DateTime                @default(now())
+  updatedAt         DateTime                @updatedAt
+
+  @@unique([scope, novelId, promptId])
+  @@index([promptId])
+  @@index([novelId, promptId])
+  @@index([activeVersionId])
+}
+
+model PromptTemplateVersion {
+  id              String                 @id @default(cuid())
+  overrideId      String
+  versionNo       Int
+  templateJson    String
+  contextRefsJson String                 @default("{}")
+  compiledHash    String
+  notes           String?
+  override        PromptTemplateOverride @relation(fields: [overrideId], references: [id], onDelete: Cascade)
+  createdAt       DateTime               @default(now())
+
+  @@unique([overrideId, versionNo])
+  @@index([overrideId, createdAt])
+}
+
+model WritingPlatformProfileOverride {
+  id              String   @id @default(cuid())
+  platform        String   @unique
+  activeVersionId String?
+  versions        WritingPlatformProfileVersion[]
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([activeVersionId])
+}
+
+model WritingPlatformProfileVersion {
+  id          String   @id @default(cuid())
+  overrideId  String
+  versionNo   Int
+  profileJson String
+  notes       String?
+  override    WritingPlatformProfileOverride @relation(fields: [overrideId], references: [id], onDelete: Cascade)
+  createdAt   DateTime @default(now())
+
+  @@unique([overrideId, versionNo])
+  @@index([overrideId, createdAt])
 }
 
 model CreativeDecision {
@@ -457,8 +678,119 @@ model NovelSnapshot {
   @@index([novelId, createdAt])
 }
 
+model ManuscriptProject {
+  id String @id @default(cuid())
+  novelId String? @unique
+  narrativeForm String @default("long_novel")
+  activeSourceId String?
+  baselineOutlineRevisionId String?
+  workingOutlineProjectId String?
+  structureVersion Int @default(0)
+  status String @default("importing")
+  novel Novel? @relation(fields: [novelId], references: [id], onDelete: SetNull)
+  sources ManuscriptSource[]
+  sessions ManuscriptImportSession[]
+  units ManuscriptUnit[]
+  proposals ManuscriptRevisionProposal[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([status, updatedAt])
+}
+
+model ManuscriptSource {
+  id String @id @default(cuid())
+  projectId String
+  version Int
+  rawBytes Bytes
+  originalFileName String?
+  mediaType String @default("text/plain")
+  encoding String
+  sourceText String
+  sourceHash String
+  rawHash String
+  charCount Int
+  project ManuscriptProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  sessions ManuscriptImportSession[]
+  units ManuscriptUnit[]
+  createdAt DateTime @default(now())
+  @@unique([projectId, version])
+  @@index([sourceHash])
+}
+
+model ManuscriptImportSession {
+  id String @id @default(cuid())
+  projectId String
+  sourceId String
+  version Int @default(1)
+  status String @default("uploaded")
+  splitDocumentJson String?
+  coverageHash String?
+  importRequestKey String? @unique
+  taskId String?
+  promptReceiptJson String?
+  confirmedRequestKey String? @unique
+  confirmedPayloadHash String?
+  createdNovelId String?
+  errorCode String?
+  project ManuscriptProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  source ManuscriptSource @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([projectId, status])
+}
+
+model ManuscriptUnit {
+  id String @id @default(cuid())
+  projectId String
+  sourceId String?
+  sourceRangesJson String @default("[]")
+  originalTitle String
+  sourceOrdinal Int?
+  workTargetType String @default("chapter")
+  chapterId String?
+  segmentId String?
+  displayOrder Int
+  status String @default("active")
+  workingRevision Int @default(0)
+  contentHash String?
+  project ManuscriptProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  source ManuscriptSource? @relation(fields: [sourceId], references: [id], onDelete: SetNull)
+  proposals ManuscriptRevisionProposal[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([projectId, status, displayOrder])
+  @@index([chapterId])
+}
+
+model ManuscriptRevisionProposal {
+  id String @id @default(cuid())
+  projectId String
+  unitId String?
+  kind String
+  status String @default("generating")
+  baseStructureVersion Int
+  baseUnitRevision Int?
+  baseContentHash String?
+  baselineOutlineRevisionId String?
+  baseWorkingOutlineRevisionId String?
+  dependenciesJson String @default("{}")
+  operationsJson String @default("[]")
+  promptId String?
+  promptVersion String?
+  requestKey String @unique
+  payloadHash String
+  appliedReceiptJson String?
+  project ManuscriptProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  unit ManuscriptUnit? @relation(fields: [unitId], references: [id], onDelete: SetNull)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([projectId, status, createdAt])
+}
+
 model Chapter {
+  finalReviewChecks DirectorFinalChapterCheck[]
   id              String                 @id @default(cuid())
+  productionUnitRuns ProductionUnitRun[]
   title           String
   content         String?                @default("")
   order           Int
@@ -478,6 +810,8 @@ model Chapter {
   riskFlags       String?
   hook            String?
   expectation     String?
+  authorProvenance String                @default("ai_generated")
+  humanEditedAt    DateTime?
   novelId         String
   novel           Novel                  @relation(fields: [novelId], references: [id], onDelete: Cascade)
   chapterSummary  ChapterSummary?
@@ -485,6 +819,9 @@ model Chapter {
   characterCandidates CharacterCandidate[] @relation("CharacterCandidateSourceChapter")
   characterFactionTracks CharacterFactionTrack[]
   characterRelationStages CharacterRelationStage[] @relation("CharacterRelationStageChapter")
+  characterMindSnapshots CharacterMindSnapshot[]
+  resolvedCharacterInfluenceProposals CharacterInfluenceProposal[] @relation("CharacterInfluenceResolvedChapter")
+  resolvedCharacterDialogueInfluences CharacterDialogueInfluence[] @relation("CharacterDialogueInfluenceResolvedChapter")
   facts           ConsistencyFact[]
   qualityReports  QualityReport[]
   storyStateSnapshots StoryStateSnapshot[]
@@ -533,6 +870,7 @@ model ChapterArtifactSyncCheckpoint {
 model Character {
   id              String   @id @default(cuid())
   name            String
+  aliasesJson     String   @default("[]")
   role            String
   gender          CharacterGender @default(unknown)
   castRole        String?
@@ -580,6 +918,11 @@ model Character {
   factionTracks CharacterFactionTrack[]
   outgoingRelationStages CharacterRelationStage[] @relation("CharacterRelationStageSource")
   incomingRelationStages CharacterRelationStage[] @relation("CharacterRelationStageTarget")
+  mindSnapshots   CharacterMindSnapshot[]
+  influenceProposals CharacterInfluenceProposal[]
+  dialogueSessions CharacterDialogueSession[]
+  dialogueInfluences CharacterDialogueInfluence[]
+  forwardAdjustments CharacterForwardAdjustment[]
   stateEntries    CharacterState[]
   outgoingRelations RelationState[] @relation("RelationStateSource")
   incomingRelations RelationState[] @relation("RelationStateTarget")
@@ -596,6 +939,230 @@ model Character {
 
   @@index([novelId])
   @@index([baseCharacterId])
+}
+
+model CharacterRenameOperation {
+  novel                     Novel @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  id                        String   @id
+  novelId                   String
+  characterId               String
+  activeNovelId             String?  @unique
+  requestId                 String
+  requestHash               String
+  sourceFingerprint         String?
+  mode                      String
+  oldName                   String
+  newName                   String
+  oldAliasesJson            String
+  oldCharacterUpdatedAt     DateTime
+  metadataAppliedAt         DateTime?
+  effectiveFromChapterOrder Int?
+  status                    String   @default("preview")
+  selectionJson             String   @default("{}")
+  warningsJson              String   @default("[]")
+  warningUiMessagesJson     String?
+  leaseOwner                String?
+  leaseExpiresAt            DateTime?
+  error                     String?
+  errorUiMessageJson        String?
+  createdAt                 DateTime @default(now())
+  updatedAt                 DateTime @updatedAt
+  items                     CharacterRenameItem[]
+
+  @@unique([novelId, requestId])
+  @@index([novelId, characterId, createdAt])
+}
+
+model CharacterRenameItem {
+  id                String   @id
+  operationId       String
+  operation         CharacterRenameOperation @relation(fields: [operationId], references: [id], onDelete: Cascade)
+  model             String
+  entityId          String
+  field             String
+  category          String
+  title             String
+  titleUiMessageJson String?
+  chapterId         String?
+  chapterOrder      Int?
+  beforeText        String
+  afterText         String?
+  appliedEntityId   String?
+  expectedUpdatedAt DateTime?
+  occurrencesJson   String
+  status            String   @default("pending")
+  error             String?
+  errorUiMessageJson String?
+  updatedAt         DateTime @updatedAt
+
+  @@unique([operationId, model, entityId, field])
+  @@index([operationId, status, id])
+}
+
+model CharacterMindSnapshot {
+  id                    String   @id @default(cuid())
+  novelId               String
+  characterId           String
+  sourceChapterId       String?
+  sourceType            String
+  currentInterpretation String
+  privateIntent         String?
+  activePlan            String?
+  emotionalStance       String?
+  actionTendency        String?
+  decisionTrigger       String?
+  beliefsJson           String   @default("[]")
+  misbeliefsJson        String   @default("[]")
+  evidenceJson          String   @default("[]")
+  confidence            Float?
+  isCurrent             Boolean  @default(true)
+  novel                 Novel    @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  character             Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  sourceChapter         Chapter? @relation(fields: [sourceChapterId], references: [id], onDelete: SetNull)
+  influenceProposals    CharacterInfluenceProposal[] @relation("CharacterInfluenceSourceMind")
+  dialogueSessions      CharacterDialogueSession[] @relation("CharacterDialogueSourceMind")
+  dialogueInfluences    CharacterDialogueInfluence[] @relation("CharacterDialogueInfluenceSourceMind")
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@index([novelId, characterId, isCurrent, updatedAt])
+  @@index([sourceChapterId])
+}
+
+model CharacterInfluenceProposal {
+  id                      String   @id @default(cuid())
+  novelId                 String
+  characterId             String
+  proposalSetId           String
+  sourceMindSnapshotId    String?
+  title                   String
+  directionSummary        String
+  recommendationReason    String
+  isRecommended           Boolean  @default(false)
+  behaviorGuidance        String
+  emotionalGuidance       String?
+  relationTension         String?
+  readerPayoff            String
+  risk                    String
+  observableSignalsJson   String   @default("[]")
+  evidenceJson            String   @default("[]")
+  confidence              Float?
+  authorIntent            String?
+  targetStartChapterOrder Int
+  targetEndChapterOrder   Int
+  status                  String   @default("draft")
+  acceptedAt              DateTime?
+  appliedAt               DateTime?
+  resolvedChapterId       String?
+  resolutionEvidenceJson  String   @default("[]")
+  novel                   Novel    @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  character               Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  sourceMindSnapshot      CharacterMindSnapshot? @relation("CharacterInfluenceSourceMind", fields: [sourceMindSnapshotId], references: [id], onDelete: SetNull)
+  resolvedChapter         Chapter? @relation("CharacterInfluenceResolvedChapter", fields: [resolvedChapterId], references: [id], onDelete: SetNull)
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
+
+  @@index([novelId, characterId, status, targetStartChapterOrder, targetEndChapterOrder])
+  @@index([proposalSetId])
+  @@index([resolvedChapterId])
+}
+
+model CharacterDialogueSession {
+  id                   String   @id @default(cuid())
+  novelId              String
+  characterId          String
+  sourceMindSnapshotId String?
+  status               String   @default("active")
+  novel                Novel    @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  character            Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  sourceMindSnapshot   CharacterMindSnapshot? @relation("CharacterDialogueSourceMind", fields: [sourceMindSnapshotId], references: [id], onDelete: SetNull)
+  turns                CharacterDialogueTurn[]
+  influences           CharacterDialogueInfluence[]
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  @@index([novelId, characterId, status, updatedAt])
+  @@index([sourceMindSnapshotId])
+}
+
+model CharacterDialogueTurn {
+  id        String   @id @default(cuid())
+  sessionId String
+  role      String
+  content   String
+  session   CharacterDialogueSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@index([sessionId, createdAt])
+}
+
+model CharacterDialogueInfluence {
+  id                      String   @id @default(cuid())
+  novelId                 String
+  characterId             String
+  sessionId               String?
+  conversationSessionId   String?
+  sourceMindSnapshotId    String?
+  summary                 String
+  behaviorGuidance        String
+  emotionalGuidance       String?
+  relationTension         String?
+  evidenceJson            String   @default("[]")
+  confidence              Float?
+  targetStartChapterOrder Int
+  targetEndChapterOrder   Int
+  status                  String   @default("draft")
+  activatedAt             DateTime?
+  appliedAt               DateTime?
+  resolvedChapterId       String?
+  resolutionEvidenceJson  String   @default("[]")
+  novel                   Novel    @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  character               Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  session                 CharacterDialogueSession? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  conversationSession     CharacterConversationSession? @relation(fields: [conversationSessionId], references: [id], onDelete: SetNull)
+  sourceMindSnapshot      CharacterMindSnapshot? @relation("CharacterDialogueInfluenceSourceMind", fields: [sourceMindSnapshotId], references: [id], onDelete: SetNull)
+  resolvedChapter         Chapter? @relation("CharacterDialogueInfluenceResolvedChapter", fields: [resolvedChapterId], references: [id], onDelete: SetNull)
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
+
+  @@index([novelId, characterId, status, targetStartChapterOrder, targetEndChapterOrder])
+  @@index([sessionId, createdAt])
+  @@index([conversationSessionId, createdAt])
+  @@index([resolvedChapterId])
+}
+
+model CharacterConversationSession {
+  id                      String   @id @default(cuid())
+  subjectKind             String
+  subjectId               String
+  scopeKind               String
+  scopeId                 String?
+  interactionPolicy       String
+  chapterAnchor           Int?
+  sourceSnapshotJson      String   @default("{}")
+  evidenceBoundaryJson    String   @default("[]")
+  legacyDialogueSessionId String?  @unique
+  status                  String   @default("active")
+  turns                   CharacterConversationTurn[]
+  influences              CharacterDialogueInfluence[]
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
+
+  @@index([subjectKind, subjectId, scopeKind, scopeId, status, updatedAt])
+  @@index([scopeKind, scopeId, updatedAt])
+}
+
+model CharacterConversationTurn {
+  id              String   @id @default(cuid())
+  sessionId       String
+  role            String
+  content         String
+  evidenceJson    String   @default("[]")
+  uncertainty     String?
+  session         CharacterConversationSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  createdAt       DateTime @default(now())
+
+  @@index([sessionId, createdAt])
 }
 
 model CharacterRelation {
@@ -699,6 +1266,23 @@ model CharacterCastOptionRelation {
   updatedAt       DateTime @updatedAt
 
   @@index([optionId, sortOrder])
+}
+
+model CharacterForwardAdjustment {
+  id                        String    @id @default(cuid())
+  novelId                   String
+  characterId               String
+  revision                  Int
+  effectiveFromChapterOrder Int
+  beforeJson                String
+  afterJson                 String
+  runId                     String?
+  createdAt                 DateTime  @default(now())
+  novel                     Novel     @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  character                 Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+
+  @@unique([characterId, revision], map: "CharacterForwardAdjustment_character_revision_key")
+  @@index([novelId, effectiveFromChapterOrder], map: "CharacterForwardAdjustment_novel_chapter_idx")
 }
 
 model CharacterTimeline {
@@ -833,6 +1417,8 @@ model BaseCharacter {
   keyEvents   String?
   tags        String   @default("")
   category    String
+  sourceType  String   @default("manual")
+  sourceRefId String?
   revisions   BaseCharacterRevision[]
   libraryLinks CharacterLibraryLink[]
   syncProposals CharacterSyncProposal[]
@@ -840,6 +1426,8 @@ model BaseCharacter {
   imageAssets ImageAsset[]
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+
+  @@index([sourceType, sourceRefId])
 }
 
 model BaseCharacterRevision {
@@ -916,11 +1504,13 @@ model ImageGenerationTask {
   sceneType       ImageSceneType    @default(character)
   baseCharacterId String?
   novelId         String?
+  bookAnalysisCharacterId String?
   provider        String
   model           String
   prompt          String
   negativePrompt  String?
   stylePreset     String?
+  referenceImageAssetIdsJson String?
   size            String            @default("1024x1024")
   imageCount      Int               @default(1)
   seed            Int?
@@ -939,13 +1529,16 @@ model ImageGenerationTask {
   finishedAt      DateTime?
   baseCharacter   BaseCharacter?    @relation(fields: [baseCharacterId], references: [id], onDelete: Cascade)
   novel           Novel?            @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  bookAnalysisCharacter BookAnalysisCharacter? @relation(fields: [bookAnalysisCharacterId], references: [id], onDelete: Cascade)
   assets          ImageAsset[]
+  bookAnalysisAppearanceImages BookAnalysisCharacterAppearanceImage[]
   createdAt       DateTime          @default(now())
   updatedAt       DateTime          @updatedAt
 
   @@index([sceneType, status])
   @@index([baseCharacterId, createdAt])
   @@index([novelId, createdAt])
+  @@index([bookAnalysisCharacterId, createdAt])
 }
 
 model StyleExtractionTask {
@@ -998,6 +1591,7 @@ model ImageAsset {
   sceneType       ImageSceneType    @default(character)
   baseCharacterId String?
   novelId         String?
+  bookAnalysisCharacterId String?
   provider        String
   model           String
   url             String
@@ -1012,6 +1606,8 @@ model ImageAsset {
   task            ImageGenerationTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
   baseCharacter   BaseCharacter?    @relation(fields: [baseCharacterId], references: [id], onDelete: Cascade)
   novel           Novel?            @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  bookAnalysisCharacter BookAnalysisCharacter? @relation(fields: [bookAnalysisCharacterId], references: [id], onDelete: Cascade)
+  bookAnalysisAppearanceImages BookAnalysisCharacterAppearanceImage[]
   createdAt       DateTime          @default(now())
   updatedAt       DateTime          @updatedAt
 
@@ -1019,6 +1615,42 @@ model ImageAsset {
   @@index([sceneType, createdAt])
   @@index([baseCharacterId, isPrimary, createdAt])
   @@index([novelId, isPrimary, createdAt])
+  @@index([bookAnalysisCharacterId, isPrimary, createdAt])
+}
+
+// 项目级视觉资源索引。它只保存可展示、筛选与选择所需的投影，
+// 原始业务事实与文件继续由 ImageAsset / Comic / Drama 等来源拥有。
+model VisualAssetProjection {
+  id                String   @id @default(cuid())
+  sourceDomain      String
+  sourceType        String
+  sourceId          String
+  sourceVersion     String   @default("current")
+  sourceLabel       String
+  scopeKind         String   @default("global")
+  scopeId           String?
+  scopeLabel        String?
+  kind              String
+  origin            String   @default("generated")
+  url               String
+  thumbnailUrl      String?
+  mimeType          String?
+  width             Int?
+  height            Int?
+  prompt            String?
+  provider          String?
+  model             String?
+  isPrimary         Boolean  @default(false)
+  metadata          String?
+  sourceCreatedAt   DateTime
+  lastSeenAt        DateTime @default(now())
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@unique([sourceDomain, sourceType, sourceId, sourceVersion])
+  @@index([scopeKind, scopeId, sourceCreatedAt])
+  @@index([kind, sourceCreatedAt])
+  @@index([sourceDomain, sourceCreatedAt])
 }
 
 model NovelGenre {
@@ -1370,8 +2002,12 @@ model APIKey {
   key       String?
   model     String?
   baseURL   String?
+  authMode String @default("bearer")
   isActive  Boolean  @default(true)
   reasoningEnabled Boolean @default(true)
+  reasoningEffort String?
+  hiddenModels String @default("[]")
+  availableModels String @default("[]")
   concurrencyLimit Int @default(0)
   requestIntervalMs Int @default(0)
   createdAt DateTime @default(now())
@@ -1467,6 +2103,7 @@ model ConsistencyFact {
 }
 
 model GenerationJob {
+  automaticAttempts ChapterAutomaticAttempt[]
   id             String            @id @default(cuid())
   novelId        String
   startOrder     Int
@@ -1485,6 +2122,8 @@ model GenerationJob {
   maxRetries     Int               @default(2)
   pendingManualRecovery Boolean    @default(false)
   heartbeatAt    DateTime?
+  executionOwner String?
+  executionLeaseExpiresAt DateTime?
   currentStage   String?
   currentItemKey String?
   currentItemLabel String?
@@ -1505,6 +2144,18 @@ model GenerationJob {
 
   @@index([novelId])
   @@index([novelId, status])
+  @@index([status, executionLeaseExpiresAt])
+}
+
+model ChapterAutomaticAttempt {
+  id        String   @id @default(cuid())
+  jobId     String
+  chapterId String
+  kind      String
+  createdAt DateTime @default(now())
+  job       GenerationJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@unique([jobId, chapterId])
 }
 
 model AgentRun {
@@ -1651,6 +2302,83 @@ model VolumePlanVersion {
   @@index([novelId, status, version])
 }
 
+model OutlineProject {
+  bookBinding OutlineBookBinding?
+  id                String   @id @default(cuid())
+  title             String
+  summary           String?
+  status            String   @default("active")
+  currentVersion    Int      @default(0)
+  currentRevisionId String?
+  boundNovelId      String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  revisions         OutlineRevision[]
+  proposals         OutlineProposal[]
+  @@index([updatedAt])
+}
+
+model OutlineRevision {
+  id               String   @id @default(cuid())
+  projectId        String
+  version          Int
+  parentRevisionId String?
+  documentJson     String
+  sourceType       String
+  sourceProposalId String?
+  diffSummary      String?
+  createdAt        DateTime @default(now())
+  project          OutlineProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  @@unique([projectId, version])
+  @@index([projectId, createdAt])
+}
+
+model AgentConversationTurn {
+  resultPayloadJson String?
+  openingCandidateProposal OpeningCandidateProposal?
+  id             String   @id
+  scopeKey       String
+  activeSlot     String?
+  contextVersion String
+  parentResultId String?
+  requestText    String
+  status         String
+  replyText      String?
+  resultId       String?
+  createdAt      DateTime @default(now())
+  @@unique([scopeKey, resultId])
+  @@unique([scopeKey, activeSlot])
+  @@index([scopeKey, createdAt])
+}
+
+model OpeningCandidateProposal {
+  id                String @id
+  turn              AgentConversationTurn @relation(fields: [id], references: [id], onDelete: Cascade)
+  status            String
+  changesJson       String
+  appliedFieldsJson String?
+}
+
+model OutlineProposal {
+  id            String   @id @default(cuid())
+  projectId     String
+  baseVersion   Int
+  kind          String
+  characterNodeId String?
+  status        String
+  requestText   String?
+  proposalJson  String
+  sourceText    String?
+  promptId      String?
+  promptVersion String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  project       OutlineProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  @@index([projectId, status, createdAt])
+  @@index([projectId, kind, characterNodeId])
+  @@index([projectId, baseVersion])
+}
+
 model VolumePlan {
   id                String             @id @default(cuid())
   novelId           String
@@ -1689,6 +2417,7 @@ model VolumeChapterPlan {
   summary         String
   purpose         String?
   conflictLevel   Int?
+  conflictLevelSource String?
   revealLevel     Int?
   targetWordCount Int?
   mustAvoid       String?
@@ -1759,7 +2488,12 @@ model BookContract {
 }
 
 model NovelWorkflowTask {
+  structuredDiagnostics StructuredInvocationDiagnostic[]
+  shortStoryOperationId String?
+  shortStoryRevisionJobs ShortStoryRevisionJob[]
   id                 String                  @id @default(cuid())
+  directorVersion    String?
+  directorEpoch      Int?
   novelId            String?
   lane               NovelWorkflowLane
   title              String
@@ -1794,6 +2528,8 @@ model NovelWorkflowTask {
   directorEvents     DirectorEvent[]
   directorArtifacts  DirectorArtifact[]
   directorLlmUsageRecords DirectorLlmUsageRecord[]
+  intentVersions     NovelIntentVersion[]
+  creationStudioConfirmation CreationStudioConfirmation?
   createdAt          DateTime                @default(now())
   updatedAt          DateTime                @updatedAt
 
@@ -2036,6 +2772,11 @@ model DirectorLlmUsageRecord {
   status               String             @default("recorded")
   attributionStatus    String             @default("unattributed")
   durationMs           Int?
+  firstTokenMs Int?
+  attemptNumber Int @default(1)
+  chainId String?
+  parentInvocationId String?
+  structuredMode String?
   promptTokens         Int                @default(0)
   completionTokens     Int                @default(0)
   totalTokens          Int                @default(0)
@@ -2587,6 +3328,8 @@ model KnowledgeDocument {
   id                     String                   @id @default(cuid())
   title                  String
   fileName               String
+  kind                   KnowledgeDocumentKind    @default(user_upload)
+  sourceAnalysisId       String?                  @unique
   status                 KnowledgeDocumentStatus  @default(enabled)
   activeVersionId        String?
   activeVersionNumber    Int                      @default(0)
@@ -2602,6 +3345,7 @@ model KnowledgeDocument {
   updatedAt              DateTime                 @updatedAt
 
   @@index([status, updatedAt])
+  @@index([kind, updatedAt])
   @@index([title])
 }
 
@@ -2614,6 +3358,7 @@ model KnowledgeDocumentVersion {
   charCount          Int
   document           KnowledgeDocument    @relation("KnowledgeDocumentVersions", fields: [documentId], references: [id], onDelete: Cascade)
   activeForDocuments KnowledgeDocument[]  @relation("KnowledgeDocumentActiveVersion")
+  chapters           DocumentChapter[]
   bookAnalyses       BookAnalysis[]
   sourceCaches       BookAnalysisSourceCache[]
   createdAt          DateTime             @default(now())
@@ -2623,17 +3368,37 @@ model KnowledgeDocumentVersion {
   @@index([contentHash])
 }
 
+model DocumentChapter {
+  id                String                   @id @default(cuid())
+  documentVersionId String
+  chapterIndex      Int
+  title             String
+  startOffset       Int
+  endOffset         Int
+  charCount         Int
+  summary           String?
+  splitter          String                   @default("rule")
+  documentVersion   KnowledgeDocumentVersion @relation(fields: [documentVersionId], references: [id], onDelete: Cascade)
+  createdAt         DateTime                 @default(now())
+  updatedAt         DateTime                 @updatedAt
+
+  @@unique([documentVersionId, chapterIndex])
+  @@index([documentVersionId, startOffset])
+}
+
 model KnowledgeBinding {
-  id         String                     @id @default(cuid())
-  targetType KnowledgeBindingTargetType
-  targetId   String
-  documentId String
-  document   KnowledgeDocument          @relation(fields: [documentId], references: [id], onDelete: Cascade)
-  createdAt  DateTime                   @default(now())
+  id               String                     @id @default(cuid())
+  targetType       KnowledgeBindingTargetType
+  targetId         String
+  documentId       String
+  sourceAnalysisId String?
+  document         KnowledgeDocument          @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  createdAt        DateTime                   @default(now())
 
   @@unique([targetType, targetId, documentId])
   @@index([targetType, targetId])
   @@index([documentId])
+  @@index([sourceAnalysisId])
 }
 
 model BookAnalysis {
@@ -2647,6 +3412,14 @@ model BookAnalysis {
   model                       String?
   temperature                 Float?
   maxTokens                   Int?
+  budgetTokens                Int?
+  usedTokens                  Int?      @default(0)
+  userFocusInstruction        String?
+  sourceStartChapterIndex     Int?
+  sourceEndChapterIndex       Int?
+  sourceStartOffset           Int?
+  sourceEndOffset             Int?
+  sourceScopeLabel            String?
   progress                    Float              @default(0)
   pendingManualRecovery       Boolean            @default(false)
   heartbeatAt                 DateTime?
@@ -2663,7 +3436,9 @@ model BookAnalysis {
   documentVersion             KnowledgeDocumentVersion @relation(fields: [documentVersionId], references: [id], onDelete: NoAction)
   publishedDocument           KnowledgeDocument?  @relation("BookAnalysisPublishedDocument", fields: [publishedDocumentId], references: [id], onDelete: SetNull)
   continuationNovels          Novel[]             @relation("NovelContinuationBookAnalysis")
+  referenceNovels             Novel[]             @relation("NovelReferenceBookAnalysis")
   sections                    BookAnalysisSection[]
+  characters                  BookAnalysisCharacter[]
   createdAt                   DateTime           @default(now())
   updatedAt                   DateTime           @updatedAt
 
@@ -2679,6 +3454,7 @@ model BookAnalysisSourceCache {
   model             String
   temperature       Float
   notesMaxTokens    Int
+  sourceScopeKey    String                   @default("full")
   segmentVersion    Int                      @default(1)
   segmentCount      Int
   notesJson         String
@@ -2686,7 +3462,7 @@ model BookAnalysisSourceCache {
   createdAt         DateTime                 @default(now())
   updatedAt         DateTime                 @updatedAt
 
-  @@unique([documentVersionId, provider, model, temperature, notesMaxTokens, segmentVersion])
+  @@unique([documentVersionId, sourceScopeKey, provider, model, temperature, notesMaxTokens, segmentVersion])
   @@index([documentVersionId, updatedAt])
 }
 
@@ -2699,7 +3475,9 @@ model BookAnalysisSection {
   aiContent          String?
   editedContent      String?
   notes              String?
+  focusInstruction   String?
   structuredDataJson String?
+  normalizationWarningsJson String?
   evidenceJson       String?
   frozen             Boolean                   @default(false)
   sortOrder          Int
@@ -2708,6 +3486,149 @@ model BookAnalysisSection {
 
   @@unique([analysisId, sectionKey])
   @@index([analysisId, sortOrder])
+}
+
+model BookAnalysisCharacter {
+  id                     String                     @id @default(cuid())
+  analysisId             String
+  name                   String
+  role                   String
+  status                 String                     @default("candidate")
+  briefDescription       String?
+  importance             String?
+  occurringChaptersJson  String?
+  lastGenerationError    String?
+  generationDepth        String                     @default("standard")
+  selectedDimensionsJson String?
+  profileJson            String?
+  depthMetadataJson      String?
+  profileSectionsJson    String?
+  evidenceJson           String?
+  sortOrder              Int                        @default(0)
+  analysis               BookAnalysis               @relation(fields: [analysisId], references: [id], onDelete: Cascade)
+  arcs                   BookAnalysisCharacterArc[]
+  scenes                 BookAnalysisCharacterScene[]
+  appearance             BookAnalysisCharacterAppearance?
+  appearanceSnapshots    BookAnalysisCharacterAppearanceSnapshot[]
+  appearanceTerms        BookAnalysisCharacterAppearanceTerm[]
+  imageTasks             ImageGenerationTask[]
+  imageAssets            ImageAsset[]
+  createdAt              DateTime                   @default(now())
+  updatedAt              DateTime                   @updatedAt
+
+  @@index([analysisId, sortOrder])
+  @@index([analysisId, name])
+  @@index([analysisId, status])
+}
+
+model BookAnalysisCharacterAppearance {
+  id                         String                     @id @default(cuid())
+  characterId                String                     @unique
+  coveragePercent            Int                        @default(0)
+  consolidatedAppearanceJson String?
+  variantPolicyJson          String?
+  lastIndexedChapterIndex    Int?
+  character                  BookAnalysisCharacter      @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  snapshots                  BookAnalysisCharacterAppearanceSnapshot[]
+  createdAt                  DateTime                   @default(now())
+  updatedAt                  DateTime                   @updatedAt
+
+  @@index([coveragePercent])
+}
+
+model BookAnalysisCharacterAppearanceSnapshot {
+  id                   String                     @id @default(cuid())
+  appearanceId         String
+  characterId          String
+  chapterIndex         Int
+  chapterTitle         String?
+  appearanceJson       String?
+  evidenceJson         String?
+  summaryCaption       String?
+  contextSceneRefsJson String?
+  manuallyEdited       Boolean                    @default(false)
+  appearance           BookAnalysisCharacterAppearance @relation(fields: [appearanceId], references: [id], onDelete: Cascade)
+  character            BookAnalysisCharacter      @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  images               BookAnalysisCharacterAppearanceImage[]
+  terms                BookAnalysisCharacterAppearanceTerm[]
+  createdAt            DateTime                   @default(now())
+  updatedAt            DateTime                   @updatedAt
+
+  @@unique([characterId, chapterIndex])
+  @@index([appearanceId, chapterIndex])
+  @@index([characterId, chapterIndex])
+  @@index([chapterIndex])
+}
+
+model BookAnalysisCharacterAppearanceTerm {
+  id           String                            @id @default(cuid())
+  characterId  String
+  snapshotId   String
+  chapterIndex Int
+  text         String
+  category     String?
+  confidence   Float?
+  stability    String?
+  evidenceJson String?
+  status       String                            @default("pending")
+  character    BookAnalysisCharacter             @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  snapshot     BookAnalysisCharacterAppearanceSnapshot @relation(fields: [snapshotId], references: [id], onDelete: Cascade)
+  createdAt    DateTime                          @default(now())
+  updatedAt    DateTime                          @updatedAt
+
+  @@unique([snapshotId, text])
+  @@index([characterId, status, updatedAt])
+  @@index([snapshotId])
+  @@index([chapterIndex])
+}
+
+model BookAnalysisCharacterAppearanceImage {
+  id                    String                                  @id @default(cuid())
+  snapshotId            String
+  generationTaskId      String?
+  imageAssetId          String?
+  imagePromptJson       String?
+  referenceAssetIdsJson String?
+  snapshot              BookAnalysisCharacterAppearanceSnapshot @relation(fields: [snapshotId], references: [id], onDelete: Cascade)
+  generationTask        ImageGenerationTask?                    @relation(fields: [generationTaskId], references: [id], onDelete: SetNull)
+  imageAsset            ImageAsset?                             @relation(fields: [imageAssetId], references: [id], onDelete: Cascade)
+  createdAt             DateTime                                @default(now())
+  updatedAt             DateTime                                @updatedAt
+
+  @@unique([imageAssetId])
+  @@index([generationTaskId])
+  @@index([snapshotId])
+}
+
+model BookAnalysisCharacterArc {
+  id                String                @id @default(cuid())
+  characterId       String
+  chapterIndex      Int?
+  stageLabel        String
+  stateSnapshotJson String?
+  evidenceJson      String?
+  sortOrder         Int                   @default(0)
+  character         BookAnalysisCharacter @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  createdAt         DateTime              @default(now())
+  updatedAt         DateTime              @updatedAt
+
+  @@index([characterId, sortOrder])
+  @@index([chapterIndex])
+}
+
+model BookAnalysisCharacterScene {
+  id              String                @id @default(cuid())
+  characterId     String
+  sceneLabel      String
+  sceneType       String?
+  performanceJson String?
+  evidenceJson    String?
+  sortOrder       Int                   @default(0)
+  character       BookAnalysisCharacter @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  createdAt       DateTime              @default(now())
+  updatedAt       DateTime              @updatedAt
+
+  @@index([characterId, sortOrder])
 }
 
 model KnowledgeChunk {
@@ -2724,6 +3645,8 @@ model KnowledgeChunk {
   tokenEstimate Int          @default(0)
   language      String       @default("zh")
   metadataJson  String?
+  facetKeys     String?
+  chapterAnchor String?
   embedProvider String
   embedModel    String
   embedVersion  Int          @default(1)
@@ -2734,6 +3657,8 @@ model KnowledgeChunk {
   @@index([tenantId, ownerType, ownerId])
   @@index([tenantId, novelId])
   @@index([tenantId, worldId])
+  @@index([facetKeys])
+  @@index([chapterAnchor])
   @@index([chunkHash])
 }
 
@@ -2754,6 +3679,26 @@ model RagIndexJob {
 
   @@index([status, runAfter])
   @@index([tenantId, ownerType, ownerId])
+}
+
+model RagRetrievalTrace {
+  id                String   @id @default(cuid())
+  tenantId          String   @default("default")
+  novelId           String?
+  worldId           String?
+  queryDigest       String
+  queryPreview      String?
+  scopeJson         String?
+  candidateCounts   String   @default("{}")
+  hitsJson          String   @default("[]")
+  timingsJson       String   @default("{}")
+  fallbackTriggered Boolean  @default(false)
+  rerankerUsed      Boolean  @default(false)
+  createdAt         DateTime @default(now())
+
+  @@index([tenantId, createdAt])
+  @@index([tenantId, novelId, createdAt])
+  @@index([queryDigest])
 }
 
 model NovelSideEffectJob {
@@ -2912,4 +3857,816 @@ model NovelFactEntry {
 
   @@index([novelId, chapterOrder])
   @@index([novelId, category])
+}
+
+// ============================================================
+// 短剧创作模块（Drama）—— 独立 bounded context
+// 所有 Drama* 表自成一套，不与 Novel 建外键关系（仅软引用 sourceRef）。
+// 与小说模块的唯一接触点是 services/drama/source/NovelSourceAdapter（只读）。
+// 分类字段统一用 String + 注释（不用 enum），降低双 schema 维护成本。
+// ============================================================
+
+model DramaProject {
+  id             String   @id @default(cuid())
+  title          String
+  source         String   @default("original")
+  sourceRef      String?
+  sourceInput    String?
+  track          String?
+  theme          String?
+  orientation    String   @default("vertical_paid")
+  targetEpisodes Int      @default(80)
+  strategy       String?
+  status         String   @default("draft")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  sourceBundle   DramaSourceBundle?
+  characters     DramaCharacter[]
+  episodes       DramaEpisode[]
+  facts          DramaFact[]
+  characterLibraryItems DramaCharacterLibrary[]
+  storyboards    DramaStoryboard[]
+  videoPrompts   DramaVideoPrompt[]
+  batchJobs      DramaBatchJob[]
+
+  @@index([source])
+  @@index([status])
+}
+
+model DramaSourceBundle {
+  id         String   @id @default(cuid())
+  projectId  String   @unique
+  synopsis   String?
+  beats      String?
+  worldNotes String?
+  hardFacts  String?
+  rawText    String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  project    DramaProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+}
+
+model DramaCharacter {
+  id                 String   @id @default(cuid())
+  projectId          String
+  name               String
+  archetype          String?
+  persona            String?
+  speechStyle        String?
+  visualAnchor       String?
+  voiceProfile       String?
+  relations          String?
+  sourceCharacterRef String?
+  // 角色形象图 JSON: { status:"idle"|"generating"|"done"|"error", url?:string, prompt?:string, generatedAt?:string }
+  portraitData       String?
+  // 三视图 JSON: [{ view:"front"|"side"|"back", url?:string, status:string, ... }, ...]
+  threeViewData      String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  project            DramaProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId])
+}
+
+model DramaEpisode {
+  id           String   @id @default(cuid())
+  projectId    String
+  order        Int
+  title        String
+  content      String?  @default("")
+  hookOpening  String?
+  cliffhanger  String?
+  hookType     String?
+  isPaywall    Boolean  @default(false)
+  emotionNet   Int?
+  beatSheet    String?
+  sourceMap    String?
+  durationSec  Int?
+  status       String   @default("planned")
+  qualityFlags String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  project      DramaProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  storyboards  DramaStoryboard[]
+  videoPrompts DramaVideoPrompt[]
+  batchJobs    DramaBatchJob[]
+
+  @@unique([projectId, order])
+  @@index([projectId, status])
+}
+
+model DramaFact {
+  id           String   @id @default(cuid())
+  projectId    String
+  episodeOrder Int
+  text         String
+  category     String   @default("completed")
+  source       String   @default("auto")
+  createdAt    DateTime @default(now())
+
+  project      DramaProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, episodeOrder])
+  @@index([projectId, category])
+}
+
+model DramaCharacterLibrary {
+  id           String   @id @default(cuid())
+  projectId    String?
+  name         String
+  archetype    String?
+  persona      String?
+  speechStyle  String?
+  visualAnchor String?
+  voiceProfile String?
+  relations    String?
+  tags         String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  project      DramaProject? @relation(fields: [projectId], references: [id], onDelete: SetNull)
+
+  @@index([projectId])
+  @@index([name])
+}
+
+model DramaStoryboard {
+  id        String   @id @default(cuid())
+  projectId String
+  episodeId String
+  version   Int      @default(1)
+  status    String   @default("draft")
+  summary   String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  project   DramaProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  episode   DramaEpisode @relation(fields: [episodeId], references: [id], onDelete: Cascade)
+  shots     DramaShot[]
+
+  @@index([projectId])
+  @@index([episodeId])
+}
+
+model DramaShot {
+  id            String   @id @default(cuid())
+  storyboardId  String
+  order         Int
+  shotSize      String?
+  cameraMove    String?
+  durationSec   Int?
+  location      String?
+  action        String
+  dialogue      String?
+  characterRefs String?
+  visualPrompt  String?
+  keyframeData  String?
+  dialogueAudioData String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  storyboard    DramaStoryboard @relation(fields: [storyboardId], references: [id], onDelete: Cascade)
+
+  @@unique([storyboardId, order])
+  @@index([storyboardId])
+}
+
+model DramaVideoPrompt {
+  id             String   @id @default(cuid())
+  projectId      String
+  episodeId      String?
+  shotId         String?
+  provider       String   @default("mock")
+  prompt         String
+  negativePrompt String?
+  aspectRatio    String   @default("9:16")
+  durationSec    Int?
+  status         String   @default("prompted")
+  version        Int      @default(1)
+  supersededById String?
+  providerTaskId String?
+  resultUrl      String?
+  failureReason  String?
+  providerResult String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  project        DramaProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  episode        DramaEpisode? @relation(fields: [episodeId], references: [id], onDelete: SetNull)
+
+  @@index([projectId])
+  @@index([episodeId])
+  @@index([projectId, shotId, version])
+  @@index([provider, status])
+}
+
+model DramaBatchJob {
+  id        String   @id @default(cuid())
+  projectId String
+  episodeId String?
+  type      String
+  status    String   @default("pending")
+  progress  String   @default("{}")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  project   DramaProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  episode   DramaEpisode? @relation(fields: [episodeId], references: [id], onDelete: SetNull)
+
+  @@index([projectId, createdAt])
+  @@index([episodeId, status])
+  @@index([type, status])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Comic（AI 漫画）模块
+// 低耦合要点：所有外键对 Novel 零引用，sourceRef 为软引用（不建外键，保证可拆分）
+// ─────────────────────────────────────────────────────────────────────────────
+
+model ComicProject {
+  id          String   @id @default(cuid())
+  title       String
+  sourceType  String   @default("original")
+  sourceRef   String?
+  sourceInput String?
+  trackId     String?
+  stylePreset String?
+  status      String   @default("draft")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  sourceBundle    ComicSourceBundle?
+  characters      ComicCharacter[]
+  characterAssets ComicCharacterAsset[]
+  scenes          ComicScene[]
+  episodes        ComicEpisode[]
+  facts           ComicFact[]
+  uploadAssets    ComicUploadAsset[]
+  exportJobs      ComicExportJob[]
+  batchJobs       ComicBatchJob[]
+
+  @@index([sourceType])
+  @@index([status])
+}
+
+model ComicSourceBundle {
+  id         String   @id @default(cuid())
+  projectId  String   @unique
+  bundleJson String
+  importedAt DateTime @default(now())
+
+  project ComicProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+}
+
+model ComicCharacter {
+  id                 String   @id @default(cuid())
+  projectId          String
+  name               String
+  gender             String   @default("unknown")
+  persona            String?
+  visualAnchor       String?
+  sheetData          String?
+  sourceCharacterRef String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  project ComicProject           @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  assets  ComicCharacterAsset[]
+
+  @@index([projectId])
+}
+
+model ComicCharacterAsset {
+  id          String   @id @default(cuid())
+  characterId String
+  projectId   String
+  assetType   String
+  name        String
+  description String?
+  imageData   String?
+  sortOrder   Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  character ComicCharacter @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  project   ComicProject   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([characterId])
+  @@index([projectId])
+}
+
+model ComicScene {
+  id          String   @id @default(cuid())
+  projectId   String
+  name        String
+  sceneType   String   @default("interior")
+  bible       String?
+  sheetData   String?
+  sortOrder   Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  project ComicProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId])
+}
+
+model ComicEpisode {
+  id          String   @id @default(cuid())
+  projectId   String
+  order       Int
+  title       String?
+  hookType    String?
+  cliffhanger String?
+  isPaywalled Boolean  @default(false)
+  outline     String?
+  sourceText  String?
+  status      String   @default("draft")
+  scriptConfig String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  project   ComicProject  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  panels    ComicPanel[]
+  batchJobs ComicBatchJob[]
+
+  @@unique([projectId, order])
+  @@index([projectId, status])
+}
+
+model ComicPanel {
+  id            String   @id @default(cuid())
+  episodeId     String
+  order         Int
+  panelType     String?
+  action        String
+  dialogues     String?
+  characterRefs String?
+  sceneRef      String?
+  visualPrompt  String?
+  densityLevel  String?
+  focus         String?
+  layoutData    String?
+  imageData     String?
+  letteredData  String?
+  motionData    String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  episode ComicEpisode @relation(fields: [episodeId], references: [id], onDelete: Cascade)
+
+  @@unique([episodeId, order])
+  @@index([episodeId])
+}
+
+model ComicFact {
+  id           String   @id @default(cuid())
+  projectId    String
+  text         String
+  category     String   @default("completed")
+  episodeOrder Int?
+  createdAt    DateTime @default(now())
+
+  project ComicProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId])
+}
+
+model ComicUploadAsset {
+  id        String   @id @default(cuid())
+  projectId String
+  kind      String
+  filePath  String
+  refId     String?
+  metadata  String?
+  createdAt DateTime @default(now())
+
+  project ComicProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, kind])
+}
+
+model ComicExportJob {
+  id        String   @id @default(cuid())
+  projectId String
+  episodeId String?
+  format    String
+  spec      String?
+  status    String   @default("pending")
+  artifacts String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  project ComicProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, createdAt])
+  @@index([format, status])
+}
+
+model ComicBatchJob {
+  id        String   @id @default(cuid())
+  projectId String
+  episodeId String?
+  type      String
+  status    String   @default("pending")
+  progress  String   @default("{}")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  project ComicProject  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  episode ComicEpisode? @relation(fields: [episodeId], references: [id], onDelete: SetNull)
+
+  @@index([projectId, createdAt])
+  @@index([episodeId, status])
+  @@index([type, status])
+}
+
+model MarketScanRun {
+  id                 String                  @id @default(cuid())
+  status             String                  @default("queued")
+  progress           Float                   @default(0)
+  requestedPlatformsJson String
+  provider           String?
+  model              String?
+  lastError          String?
+  startedAt          DateTime?
+  finishedAt         DateTime?
+  createdAt          DateTime                @default(now())
+  updatedAt          DateTime                @updatedAt
+  snapshots          MarketRankingSnapshot[]
+  reports            MarketTrendReport[]
+
+  @@index([status, createdAt])
+  @@index([createdAt])
+}
+
+model MarketRankingSnapshot {
+  id           String              @id @default(cuid())
+  runId        String
+  platform     String
+  listKey      String
+  listLabel    String
+  channel      String
+  sourceUrl    String
+  status       String              @default("succeeded")
+  error        String?
+  capturedAt   DateTime            @default(now())
+  run          MarketScanRun       @relation(fields: [runId], references: [id], onDelete: Cascade)
+  items        MarketRankingItem[]
+
+  @@index([runId, platform])
+  @@index([platform, listKey, capturedAt])
+}
+
+model MarketRankingItem {
+  id           String                @id @default(cuid())
+  snapshotId   String
+  rank         Int
+  title        String
+  author       String?
+  category     String?
+  tagsJson     String?
+  synopsis     String?
+  heatLabel    String?
+  serialStatus String?
+  sourceUrl    String
+  snapshot     MarketRankingSnapshot @relation(fields: [snapshotId], references: [id], onDelete: Cascade)
+
+  @@index([snapshotId, rank])
+  @@index([title, author])
+}
+
+model MarketTrendReport {
+  id                 String                @id @default(cuid())
+  runId              String
+  summary            String
+  structuredDataJson String
+  createdAt          DateTime              @default(now())
+  run                MarketScanRun         @relation(fields: [runId], references: [id], onDelete: Cascade)
+  briefs             MarketCreativeBrief[]
+  savedTopics        MarketSavedTopic[]
+
+  @@index([runId, createdAt])
+  @@index([createdAt])
+}
+
+model MarketSavedTopic {
+  id         String            @id @default(cuid())
+  reportId   String
+  signalId   String            @default("")
+  kind       String            @default("genre")
+  label      String            @default("")
+  summary    String            @default("")
+  direction  String            @default("current")
+  heat       Int               @default(0)
+  crowding   Int               @default(0)
+  name       String?
+  reason     String?
+  existingId String?
+  createdAt  DateTime          @default(now())
+  report     MarketTrendReport @relation(fields: [reportId], references: [id], onDelete: Cascade)
+
+  @@unique([reportId, signalId])
+  @@index([createdAt])
+}
+
+model MarketCreativeBrief {
+  id                  String            @id @default(cuid())
+  reportId            String
+  influenceMode       String
+  selectedSignalsJson String
+  summary             String
+  promptBlock         String
+  createdAt           DateTime          @default(now())
+  report              MarketTrendReport @relation(fields: [reportId], references: [id], onDelete: Cascade)
+
+  @@index([reportId, createdAt])
+}
+
+
+model DirectorNextRun {
+  id               String                     @id
+  novelId          String
+  driver           String
+  planVersion      String
+  contractJson     String
+  createdAt        DateTime                   @default(now())
+  control          DirectorNextRunControl?
+  artifacts        DirectorNextArtifact[]      @relation("DirectorNextRunProducedArtifacts")
+  qualityDebts     DirectorNextQualityDebt[]
+  events           DirectorNextEvent[]
+  commands         DirectorNextCommand[]
+
+  @@index([novelId, createdAt])
+}
+
+model DirectorNextRunControl {
+  runId          String         @id
+  novelId        String
+  version        Int            @default(0)
+  status         String
+  pauseJson      String?
+  gateJson       String?
+  cursorStepId   String?
+  failureReason  String?
+  leaseOwner     String?
+  leaseExpiresAt DateTime?
+  heartbeatAt    DateTime?
+  updatedAt      DateTime       @updatedAt
+  run            DirectorNextRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([novelId, status])
+}
+
+model DirectorFinalChapterCheck {
+  chapterId    String
+  sourceHash   String
+  findingsJson String
+  chapter      Chapter @relation(fields: [chapterId], references: [id], onDelete: Cascade)
+
+  @@id([chapterId, sourceHash])
+}
+
+model DirectorFinalApproval {
+  novelId          String @id
+  confirmedVersion String
+  requestHash      String
+  novel            Novel @relation(fields: [novelId], references: [id], onDelete: Cascade)
+}
+
+model DirectorNextArtifact {
+  id                String          @id
+  novelId           String
+  type              String
+  scope             String
+  version           Int
+  status            String
+  protectedUserContent Boolean
+  contentRef        String
+  contentHash       String?
+  producedByRunId   String?
+  createdAt         DateTime        @default(now())
+  producedByRun     DirectorNextRun? @relation("DirectorNextRunProducedArtifacts", fields: [producedByRunId], references: [id], onDelete: SetNull)
+
+  @@unique([novelId, type, scope, version])
+  @@index([novelId, type, scope, status])
+}
+
+model DirectorNextQualityDebt {
+  id           String          @id
+  novelId      String
+  runId        String
+  chapterOrder Int
+  code         String
+  action       String
+  createdAt    DateTime        @default(now())
+  run          DirectorNextRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([novelId, chapterOrder, createdAt])
+  @@index([runId, createdAt])
+}
+
+model DirectorNextEvent {
+  id            String          @id
+  runId         String
+  seq           Int
+  type          String
+  payloadJson   String
+  promptVersion String?
+  model         String?
+  createdAt     DateTime        @default(now())
+  run           DirectorNextRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, seq])
+  @@index([runId, createdAt])
+}
+
+model DirectorNextCommand {
+  idempotencyKey String          @id
+  id             String          @unique
+  runId          String
+  type           String
+  payloadJson    String
+  resultJson     String?
+  createdAt      DateTime        @default(now())
+  run            DirectorNextRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([runId, createdAt])
+}
+
+
+model LlmInvocationUsageRecord {
+  id String @id
+  durationMs Int?
+  firstTokenMs Int?
+  attemptNumber Int @default(1)
+  chainId String?
+  parentInvocationId String?
+  structuredMode String?
+  budgetTraceJson String?
+  finishReason String?
+  structureStatus String?
+  payload LlmInvocationPayload?
+  runId String?
+  generationJobId String?
+  workflowTaskId String?
+  novelId String?
+  chapterId String?
+  stage String?
+  provider String?
+  model String?
+  requestProtocol String
+  promptId String?
+  promptVersion String?
+  status String
+  startedAt DateTime
+  finishedAt DateTime
+  promptTokens Int?
+  completionTokens Int?
+  totalTokens Int?
+  cacheHitTokens Int?
+  cacheMissTokens Int?
+  cacheWriteTokens Int?
+  cacheUsageStatus String
+  cacheDiagnostic String?
+  @@index([chainId, attemptNumber])
+  @@index([runId, startedAt, id])
+  @@index([generationJobId, startedAt, id])
+  @@index([novelId, chapterId, startedAt, id])
+}
+
+model ProductionUnitRun {
+  id                     String   @id @default(cuid())
+  ownerKey               String
+  novelId                String
+  chapterId              String
+  profileSnapshotJson    String
+  policySnapshotJson     String
+  modelSnapshotJson      String
+  progressJson           String
+  stageArtifactsJson     String
+  activeStage            String?
+  activeRequestKey       String?
+  version                Int      @default(1)
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+  novel                  Novel    @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  chapter                Chapter  @relation(fields: [chapterId], references: [id], onDelete: Cascade)
+
+  @@unique([ownerKey, chapterId])
+  @@index([novelId, chapterId])
+}
+model ShortStoryRevisionJob {
+  id                    String   @id @default(cuid())
+  workflowTaskId        String
+  novelId               String
+  intentVersionId       String   @unique
+  strategy              String
+  status                String   @default("queued")
+  baselineJson          String
+  candidatePlanJson     String?
+  qualityDebtJson       String?
+  lastError             String?
+  leaseToken            String?
+  leaseExpiresAt        DateTime?
+  workflowTask          NovelWorkflowTask @relation(fields: [workflowTaskId], references: [id], onDelete: Cascade)
+  novel                 Novel @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  intentVersion         NovelIntentVersion @relation(fields: [intentVersionId], references: [id], onDelete: Restrict)
+  candidates            ShortStoryRevisionCandidate[]
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@index([workflowTaskId, status])
+  @@index([novelId, createdAt])
+}
+
+model ShortStoryRevisionCandidate {
+  id                    String   @id @default(cuid())
+  jobId                 String
+  segmentId             String
+  order                 Int
+  content               String
+  targetWordCount       Int
+  continuitySummary     String?
+  job                   ShortStoryRevisionJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  createdAt             DateTime @default(now())
+
+  @@unique([jobId, segmentId])
+  @@unique([jobId, order])
+}
+
+model StructuredInvocationDiagnostic {
+  id              String @id @default(cuid())
+  invocationId    String
+  attempt         Int
+  taskId          String?
+  novelId         String?
+  promptId        String
+  stage           String?
+  kind            String
+  provider        String?
+  model           String?
+  requestProtocol String?
+  strategy        String
+  status          String @default("running")
+  detailsJson     String
+  task            NovelWorkflowTask? @relation(fields: [taskId], references: [id], onDelete: SetNull)
+  novel           Novel? @relation(fields: [novelId], references: [id], onDelete: SetNull)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([taskId, createdAt])
+  @@index([invocationId, attempt])
+}
+
+model LlmInvocationPayload {
+  usageRecordId String @id
+  compressed Bytes
+  compressedBytes Int
+  createdAt DateTime @default(now())
+  usageRecord LlmInvocationUsageRecord @relation(fields: [usageRecordId], references: [id], onDelete: Cascade)
+
+  @@index([createdAt, usageRecordId])
+}
+
+model OutlineBookBinding {
+  id                   String @id
+  projectId            String @unique
+  revisionId           String
+  revisionVersion      Int
+  sourceDocumentHash   String
+  novelId              String @unique
+  requestKey           String @unique
+  requestHash          String
+  mappingSchemaVersion Int @default(1)
+  mappingJson          String
+  policyVersion        Int @default(1)
+  policyJson           String
+  postCreateStateJson  String
+  feedbackSettingsJson String @default("{}")
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+  project OutlineProject @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  novel Novel @relation(fields: [novelId], references: [id], onDelete: Restrict)
+}
+
+model OutlineFeedbackRun {
+  id String @id
+  projectId String
+  novelId String
+  chapterId String
+  chapterOrder Int
+  requestKey String @unique
+  status String @default("pending")
+  attempt Int @default(0)
+  inputJson String
+  itemsJson String @default("[]")
+  error String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([projectId, createdAt])
 }

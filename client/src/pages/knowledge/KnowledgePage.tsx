@@ -1,9 +1,10 @@
+import { i18n as uiI18n, useTranslation as useUiTranslation, toUiText as uiTextValue } from "@/i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ApiResponse } from "@ai-novel/shared/types/api";
 import type { KnowledgeDocumentStatus, KnowledgeRecallTestResult } from "@ai-novel/shared/types/knowledge";
 import { useSearchParams } from "react-router-dom";
-import OpenInCreativeHubButton from "@/components/creativeHub/OpenInCreativeHubButton";
+import { toast } from "@/components/ui/toast";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { queryKeys } from "@/api/queryKeys";
 import {
@@ -27,6 +28,7 @@ import { isTxtFile, readTextFile } from "@/lib/textFile";
 import KnowledgeDocumentDetailDialog from "./components/KnowledgeDocumentDetailDialog";
 import KnowledgeDocumentsTab from "./components/KnowledgeDocumentsTab";
 import KnowledgeEmbeddingSettingsCard, { type KnowledgeEmbeddingSettingsFormState } from "./components/KnowledgeEmbeddingSettingsCard";
+import KnowledgeLibraryOverview from "./components/KnowledgeLibraryOverview";
 import KnowledgeOpsTab from "./components/KnowledgeOpsTab";
 
 const TAB_VALUES = new Set(["documents", "ops", "settings"]);
@@ -39,12 +41,14 @@ function normalizeTab(raw: string | null): "documents" | "ops" | "settings" {
 }
 
 export default function KnowledgePage() {
+  useUiTranslation("knowledge");
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const [keyword, setKeyword] = useState("");
   const [status, setStatus] = useState<KnowledgeDocumentStatus | "">("");
   const [selectedDocumentId, setSelectedDocumentId] = useState("");
   const [uploadTitle, setUploadTitle] = useState("");
+  const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
   const [uploadBusy, setUploadBusy] = useState(false);
   const [versionBusy, setVersionBusy] = useState(false);
   const [recallQuery, setRecallQuery] = useState("");
@@ -53,6 +57,8 @@ export default function KnowledgePage() {
   const [ragForm, setRagForm] = useState<KnowledgeEmbeddingSettingsFormState>({
     embeddingProvider: "openai",
     embeddingModel: "text-embedding-3-small",
+    embeddingApiKey: "",
+    embeddingBaseURL: "",
     collectionVersion: 1,
     collectionMode: "auto",
     collectionName: "ai_novel_chunks_v1",
@@ -62,6 +68,7 @@ export default function KnowledgePage() {
     embeddingTimeoutMs: 30000,
     embeddingMaxRetries: 2,
     embeddingRetryBaseMs: 500,
+    embeddingConcurrency: 4,
     enabled: true,
     qdrantUrl: "http://127.0.0.1:6333",
     qdrantApiKey: "",
@@ -69,6 +76,7 @@ export default function KnowledgePage() {
     clearQdrantApiKey: false,
     qdrantTimeoutMs: 30000,
     qdrantUpsertMaxBytes: 24 * 1024 * 1024,
+    qdrantUpsertConcurrency: 3,
     chunkSize: 800,
     chunkOverlap: 120,
     vectorCandidates: 40,
@@ -138,6 +146,8 @@ export default function KnowledgePage() {
     setRagForm({
       embeddingProvider: data.embeddingProvider,
       embeddingModel: data.embeddingModel,
+      embeddingApiKey: "",
+      embeddingBaseURL: "",
       collectionVersion: data.collectionVersion,
       collectionMode: data.collectionMode,
       collectionName: data.collectionName,
@@ -147,6 +157,7 @@ export default function KnowledgePage() {
       embeddingTimeoutMs: data.embeddingTimeoutMs,
       embeddingMaxRetries: data.embeddingMaxRetries,
       embeddingRetryBaseMs: data.embeddingRetryBaseMs,
+      embeddingConcurrency: data.embeddingConcurrency,
       enabled: data.enabled,
       qdrantUrl: data.qdrantUrl,
       qdrantApiKey: "",
@@ -154,6 +165,7 @@ export default function KnowledgePage() {
       clearQdrantApiKey: false,
       qdrantTimeoutMs: data.qdrantTimeoutMs,
       qdrantUpsertMaxBytes: data.qdrantUpsertMaxBytes,
+      qdrantUpsertConcurrency: data.qdrantUpsertConcurrency,
       chunkSize: data.chunkSize,
       chunkOverlap: data.chunkOverlap,
       vectorCandidates: data.vectorCandidates,
@@ -199,6 +211,8 @@ export default function KnowledgePage() {
           ...prev,
           embeddingProvider: data.embeddingProvider,
           embeddingModel: data.embeddingModel,
+          embeddingApiKey: "",
+          embeddingBaseURL: "",
           collectionVersion: data.collectionVersion,
           collectionMode: data.collectionMode,
           collectionName: data.collectionName,
@@ -208,6 +222,7 @@ export default function KnowledgePage() {
           embeddingTimeoutMs: data.embeddingTimeoutMs,
           embeddingMaxRetries: data.embeddingMaxRetries,
           embeddingRetryBaseMs: data.embeddingRetryBaseMs,
+          embeddingConcurrency: data.embeddingConcurrency,
           enabled: data.enabled,
           qdrantUrl: data.qdrantUrl,
           qdrantApiKey: "",
@@ -215,6 +230,7 @@ export default function KnowledgePage() {
           clearQdrantApiKey: false,
           qdrantTimeoutMs: data.qdrantTimeoutMs,
           qdrantUpsertMaxBytes: data.qdrantUpsertMaxBytes,
+          qdrantUpsertConcurrency: data.qdrantUpsertConcurrency,
           chunkSize: data.chunkSize,
           chunkOverlap: data.chunkOverlap,
           vectorCandidates: data.vectorCandidates,
@@ -234,13 +250,17 @@ export default function KnowledgePage() {
 
   const reindexMutation = useMutation({
     mutationFn: (id: string) => reindexKnowledgeDocument(id),
-    onSuccess: async () => {
+    onSuccess: async (response) => {
       setRecallResult(null);
+      toast.success(response.message ?? "资料已加入切片与索引队列。");
       await queryClient.invalidateQueries({ queryKey: documentListQueryKey });
       await queryClient.invalidateQueries({ queryKey: ragJobsQueryKey });
       if (selectedDocumentId) {
         await queryClient.invalidateQueries({ queryKey: queryKeys.knowledge.detail(selectedDocumentId) });
       }
+    },
+    onError: (error) => {
+      toast.error(error instanceof Error ? error.message : "重建索引失败，请检查检索设置后重试。");
     },
   });
 
@@ -330,16 +350,46 @@ export default function KnowledgePage() {
     () => visibleDocuments.filter((item) => item.status === "disabled").length,
     [visibleDocuments],
   );
+  const searchableDocumentCount = useMemo(
+    () => visibleDocuments.filter((item) => item.status === "enabled" && item.latestIndexStatus === "succeeded").length,
+    [visibleDocuments],
+  );
+  const failedIndexDocumentCount = useMemo(
+    () => visibleDocuments.filter((item) => item.status !== "archived" && item.latestIndexStatus === "failed").length,
+    [visibleDocuments],
+  );
+  const failedKnowledgeJobCount = useMemo(
+    () => Array.from(latestKnowledgeDocumentJobs.values()).filter((item) => item.status === "failed").length,
+    [latestKnowledgeDocumentJobs],
+  );
   const failedJobs = (ragJobsQuery.data?.data ?? []).filter((item) => item.status === "failed").slice(0, 5);
   const selectedDocument = detailQuery.data?.data;
   const ragHealthNotice = ragHealthQuery.isError
     ? (ragHealthQuery.error instanceof Error ? ragHealthQuery.error.message : "加载 RAG 健康状态失败。")
     : (ragHealthQuery.data?.message && ragHealthQuery.data.message !== "RAG health check passed."
-      ? ragHealthQuery.data.message
+      ? (ragHealthQuery.data.message === "RAG health check failed."
+        ? "资料检索连接检查未通过。"
+        : ragHealthQuery.data.message)
       : undefined);
   const recallErrorMessage = recallTestMutation.isError
     ? (recallTestMutation.error instanceof Error ? recallTestMutation.error.message : "召回测试失败。")
     : null;
+  const documentListErrorMessage = documentsQuery.isError
+    ? (documentsQuery.error instanceof Error ? documentsQuery.error.message : "知识资料加载失败。")
+    : undefined;
+  const hasDocumentFilters = Boolean(keyword.trim() || status);
+
+  const openDocumentsSection = () => {
+    setSearchParams({ tab: "documents" });
+    window.requestAnimationFrame(() => {
+      document.getElementById("knowledge-documents")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  };
+
+  const openUploadDialog = () => {
+    setSearchParams({ tab: "documents" });
+    setUploadDialogOpen(true);
+  };
 
   useEffect(() => {
     if (previousActiveKnowledgeJobCount.current > 0 && activeKnowledgeJobCount === 0) {
@@ -411,6 +461,8 @@ export default function KnowledgePage() {
     saveRagMutation.mutate({
       embeddingProvider: ragForm.embeddingProvider,
       embeddingModel: ragForm.embeddingModel.trim(),
+      embeddingApiKey: ragForm.embeddingApiKey.trim() || undefined,
+      embeddingBaseURL: ragForm.embeddingBaseURL.trim() || undefined,
       collectionMode: ragForm.collectionMode,
       collectionName: ragForm.collectionName.trim(),
       collectionTag: ragForm.collectionTag.trim(),
@@ -419,12 +471,14 @@ export default function KnowledgePage() {
       embeddingTimeoutMs: ragForm.embeddingTimeoutMs,
       embeddingMaxRetries: ragForm.embeddingMaxRetries,
       embeddingRetryBaseMs: ragForm.embeddingRetryBaseMs,
+      embeddingConcurrency: ragForm.embeddingConcurrency,
       enabled: ragForm.enabled,
       qdrantUrl: ragForm.qdrantUrl.trim(),
       qdrantApiKey: ragForm.qdrantApiKey.trim() || undefined,
       clearQdrantApiKey: ragForm.clearQdrantApiKey,
       qdrantTimeoutMs: ragForm.qdrantTimeoutMs,
       qdrantUpsertMaxBytes: ragForm.qdrantUpsertMaxBytes,
+      qdrantUpsertConcurrency: ragForm.qdrantUpsertConcurrency,
       chunkSize: ragForm.chunkSize,
       chunkOverlap: ragForm.chunkOverlap,
       vectorCandidates: ragForm.vectorCandidates,
@@ -463,29 +517,45 @@ export default function KnowledgePage() {
   };
 
   return (
-    <div className="space-y-4">
-      <div className="flex justify-end">
-        <OpenInCreativeHubButton
-          bindings={{ knowledgeDocumentIds: selectedDocumentId ? [selectedDocumentId] : [] }}
-          label="发送到创作中枢"
-        />
-      </div>
+    <div className="space-y-5">
+      <KnowledgeLibraryOverview
+        activeJobCount={activeKnowledgeJobCount}
+        enabledCount={enabledCount}
+        failedIndexDocumentCount={failedIndexDocumentCount}
+        failedJobCount={failedKnowledgeJobCount}
+        hasFilters={hasDocumentFilters}
+        isError={documentsQuery.isError}
+        isLoading={documentsQuery.isLoading}
+        searchableDocumentCount={searchableDocumentCount}
+        selectedDocumentId={selectedDocumentId}
+        visibleDocumentCount={visibleDocuments.length}
+        onClearFilters={() => {
+          setKeyword("");
+          setStatus("");
+        }}
+        onOpenDocuments={openDocumentsSection}
+        onOpenOps={() => setSearchParams({ tab: "ops" })}
+        onRetry={() => void documentsQuery.refetch()}
+        onUpload={openUploadDialog}
+      />
 
       <Tabs
         value={activeTab}
         onValueChange={(value) => setSearchParams({ tab: value })}
         className="space-y-4"
       >
-        <TabsList>
-          <TabsTrigger value="documents">文档</TabsTrigger>
-          <TabsTrigger value="ops">运行状态</TabsTrigger>
-          <TabsTrigger value="settings">检索设置</TabsTrigger>
+        <TabsList className="h-11 w-full justify-start gap-1 overflow-x-auto rounded-full bg-muted/30 p-1">
+          <TabsTrigger value="documents" className="rounded-full px-5">{uiI18n.t("creativeMaterials", {ns: "knowledge"})}</TabsTrigger>
+          <TabsTrigger value="ops" className="rounded-full px-5">{uiI18n.t("indexAndJobs", {ns: "knowledge"})}</TabsTrigger>
+          <TabsTrigger value="settings" className="rounded-full px-5">{uiI18n.t("retrievalSettings", {ns: "knowledge"})}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="documents">
           <KnowledgeDocumentsTab
             uploadTitle={uploadTitle}
             onUploadTitleChange={setUploadTitle}
+            uploadDialogOpen={uploadDialogOpen}
+            onUploadDialogOpenChange={setUploadDialogOpen}
             uploadBusy={uploadBusy}
             onUploadFile={handleUploadFile}
             keyword={keyword}
@@ -493,8 +563,21 @@ export default function KnowledgePage() {
             status={status}
             onStatusChange={setStatus}
             documents={visibleDocuments}
+            isLoading={documentsQuery.isLoading}
+            errorMessage={documentListErrorMessage}
+            onRetry={() => void documentsQuery.refetch()}
+            onClearFilters={() => {
+              setKeyword("");
+              setStatus("");
+            }}
             latestKnowledgeDocumentJobs={latestKnowledgeDocumentJobs}
+            reindexingDocumentId={reindexMutation.isPending ? reindexMutation.variables : undefined}
             onSelectDocument={setSelectedDocumentId}
+            onOpenRecallTest={(id) => {
+              setRecallQuery("");
+              setRecallResult(null);
+              setSelectedDocumentId(id);
+            }}
             onReindexDocument={(id) => reindexMutation.mutate(id)}
             onUpdateStatus={(id, nextStatus) => updateStatusMutation.mutate({ id, status: nextStatus })}
           />
@@ -514,6 +597,7 @@ export default function KnowledgePage() {
             deletingJobId={deleteRagJobMutation.isPending ? deleteRagJobMutation.variables : undefined}
             onClearFinishedJobs={handleClearFinishedRagJobs}
             onDeleteJob={handleDeleteRagJob}
+            onOpenSettings={() => setSearchParams({ tab: "settings" })}
           />
         </TabsContent>
 

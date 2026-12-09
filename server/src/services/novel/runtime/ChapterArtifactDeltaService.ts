@@ -1,11 +1,19 @@
-import type { StateChangeProposal } from "@ai-novel/shared/types/canonicalState";
-import { createHash } from "node:crypto";
+import { createCharacterNameIndex } from "@ai-novel/shared/characters";
+import type {
+  ContentProvenance,
+  StateChangeProposal,
+} from "@ai-novel/shared/types/canonicalState";
 import { prisma } from "../../../db/prisma";
+import {characterAppearanceService} from "../characters/appearances";
+import { readChapterCharacterAdjustments } from "../characters/forwardAdjustments/chapterFields";
 import { runStructuredPrompt } from "../../../prompting/core/promptRunner";
 import {
   chapterArtifactDeltaPrompt,
+  chapterArtifactDeltaOutputSchema,
   type ChapterArtifactDeltaOutput,
 } from "../../../prompting/prompts/novel/chapterArtifactDelta.prompts";
+import { ragServices } from "../../rag";
+import type { RagOwnerType } from "../../rag/types";
 import type { SnapshotExtractionOutput } from "../../state/stateSnapshotExtraction";
 import {
   resolveSnapshotChapterReference,
@@ -17,11 +25,23 @@ import {
   serializeLedgerJson,
 } from "../../payoff/payoffLedgerShared";
 import { characterResourceLedgerService } from "../characterResource/CharacterResourceLedgerService";
+import { characterMindService } from "../characterMind/CharacterMindService";
+import { characterResourceStaleScanService } from "../characterResource/CharacterResourceStaleScanService";
 import {
   compactText,
   normalizeResourceKey,
 } from "../characterResource/characterResourceShared";
+import { ChapterArtifactFactWriter } from "./artifactSync/facts";
 import { stateCommitService } from "../state/StateCommitService";
+import {
+  attachProposalSourceQuality,
+  normalizeContentProvenance,
+} from "../state/stateProposalSourceQuality";
+import { ChapterArtifactContentVersionError } from "./artifactSync/ChapterArtifactSyncResult";
+import { buildChapterArtifactContentHash } from "./artifactSync/ChapterArtifactContentVersion";
+import { buildChapterArtifactLedgerContext } from "./artifactSync/context";
+import { prepareArtifactTimelineInput } from "./artifactSync/timelineFromArtifactDelta";
+import { characterLocationService, formatCharacterLocationContext } from "../characters/locations";
 
 const ARTIFACT_DELTA_SOURCE_TYPE = "chapter_artifact_delta";
 const ARTIFACT_DELTA_SOURCE_STAGE = "chapter_execution";
@@ -29,6 +49,7 @@ const ARTIFACT_DELTA_SOURCE_STAGE = "chapter_execution";
 type CharacterLookupItem = {
   id: string;
   name: string;
+  aliasesJson?: string;
   role: string;
   castRole: string | null;
   currentGoal: string | null;
@@ -43,6 +64,20 @@ type ChapterReference = {
 
 type ChapterArtifactDeltaResourceUpdate = ChapterArtifactDeltaOutput["characterResourceDeltas"][number];
 type ChapterArtifactPayoffDelta = ChapterArtifactDeltaOutput["payoffDeltas"][number];
+type ChapterArtifactKnowledgeState = ChapterArtifactDeltaOutput["characterKnowledgeStates"][number];
+type ChapterArtifactDialogueInfluenceResolution = ChapterArtifactDeltaOutput["characterDialogueInfluenceResolutions"][number];
+
+type ActiveCharacterDialogueInfluence = {
+  id: string;
+  characterId: string;
+  characterName: string;
+  summary: string;
+  behaviorGuidance: string;
+  emotionalGuidance: string | null;
+  relationTension: string | null;
+  targetStartChapterOrder: number;
+  targetEndChapterOrder: number;
+};
 
 export interface ChapterArtifactDeltaSyncInput {
   novelId: string;
@@ -53,6 +88,12 @@ export interface ChapterArtifactDeltaSyncInput {
   provider?: string;
   model?: string;
   temperature?: number;
+  contentProvenance?: ContentProvenance;
+  artifactSyncPolicy?: "director_v2";
+  checkpointScope?: string;
+  manualRevision?: string;
+  revisionGuard?: {id: string; metadataJson: string | null; novel?: {directorEpoch: number; directorVersion: string | null}};
+  directorRunId?: string;
 }
 
 export interface ChapterArtifactDeltaSyncResult {
@@ -61,14 +102,55 @@ export interface ChapterArtifactDeltaSyncResult {
   stateSnapshotId: string | null;
   characterResourceProposalCount: number;
   characterDynamicsCount: number;
+  characterKnowledgeStateCount: number;
+  characterMindSnapshotCount: number;
+  characterDialogueInfluenceAppliedCount: number;
+  characterDialogueInfluenceExpiredCount: number;
   payoffDeltaCount: number;
   canonicalCommittedCount: number;
+  concreteFactCount: number;
+  staleMarkedCount: number;
   requiresFullReconcile: boolean;
 }
 
-function buildContentHash(content: string): string {
-  return createHash("sha256").update(content).digest("hex").slice(0, 24);
+export const CHAPTER_ARTIFACT_CONSUMERS = [
+  "summary_facts",
+  "state_snapshot",
+  "character_resources",
+  "payoff",
+  "character_dynamics",
+  "knowledge",
+  "mind",
+  "dialogue_influence",
+] as const;
+
+export type ChapterArtifactConsumer = typeof CHAPTER_ARTIFACT_CONSUMERS[number] | "character_locations" | "character_appearances";
+
+export function getChapterArtifactConsumers(input: Pick<ChapterArtifactDeltaSyncInput, "artifactSyncPolicy">): readonly ChapterArtifactConsumer[] {
+  return input.artifactSyncPolicy === "director_v2"
+    ? [...CHAPTER_ARTIFACT_CONSUMERS, "character_locations", "character_appearances"] : CHAPTER_ARTIFACT_CONSUMERS;
 }
+
+export interface ChapterArtifactExtractionResult {
+  contentHash: string;
+  output: ChapterArtifactDeltaOutput;
+}
+
+export interface ChapterArtifactConsumerResult {
+  stateSnapshotId?: string | null;
+  characterResourceProposalCount?: number;
+  characterDynamicsCount?: number;
+  characterKnowledgeStateCount?: number;
+  characterMindSnapshotCount?: number;
+  characterDialogueInfluenceAppliedCount?: number;
+  characterDialogueInfluenceExpiredCount?: number;
+  payoffDeltaCount?: number;
+  canonicalCommittedCount?: number;
+  concreteFactCount?: number;
+  staleMarkedCount?: number;
+}
+
+export const buildContentHash = buildChapterArtifactContentHash;
 
 function normalizeName(value: string | null | undefined): string {
   return compactText(value).replace(/\s+/g, "").toLowerCase();
@@ -90,22 +172,53 @@ function clampConfidence(value: number | null | undefined): number | null {
 }
 
 function resolveCharacter(
-  characters: Array<{ id: string; name: string }>,
+  characters: Array<{ id: string; name: string; aliasesJson?: string }>,
   name: string | null | undefined,
-): { id: string; name: string } | null {
-  const normalized = normalizeName(name);
-  if (!normalized) {
+): { id: string; name: string; aliasesJson?: string } | null {
+  return createCharacterNameIndex(characters).get(name) ?? null;
+}
+
+function uniqueTextItems(items: string[] | null | undefined, maxItems: number): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items ?? []) {
+    const normalized = compactText(item);
+    if (!normalized || seen.has(normalized)) {
+      continue;
+    }
+    seen.add(normalized);
+    result.push(normalized);
+    if (result.length >= maxItems) {
+      break;
+    }
+  }
+  return result;
+}
+
+function buildKnowledgeBoundaryLine(state: ChapterArtifactKnowledgeState): string | null {
+  const knownFacts = uniqueTextItems(state.knownFacts, 5);
+  const hiddenFacts = uniqueTextItems(state.hiddenFacts, 5);
+  if (knownFacts.length === 0 && hiddenFacts.length === 0) {
     return null;
   }
-  const exact = characters.find((item) => normalizeName(item.name) === normalized);
-  if (exact) {
-    return exact;
-  }
-  const fuzzy = characters.find((item) => {
-    const itemName = normalizeName(item.name);
-    return itemName && (normalized.includes(itemName) || itemName.includes(normalized));
-  });
-  return fuzzy ?? null;
+  return [
+    "【信息边界】",
+    knownFacts.length > 0 ? `已知：${knownFacts.join("；")}` : "已知：无新增",
+    hiddenFacts.length > 0 ? `未知/不应超前知情：${hiddenFacts.join("；")}` : "未知/不应超前知情：无",
+  ].join("");
+}
+
+export function mergeKnowledgeBoundaryState(
+  currentState: string | null | undefined,
+  boundaryLine: string,
+): string {
+  const base = String(currentState ?? "")
+    .replace(/\n?【信息边界】[^\n]*/g, "")
+    .trim();
+  const cappedBoundary = boundaryLine.slice(0, 1200);
+  const baseBudget = Math.max(0, 1200 - cappedBoundary.length - (base ? 1 : 0));
+  const cappedBase = base.slice(0, baseBudget).trim();
+  return [cappedBase, cappedBoundary].filter(Boolean).join("\n");
 }
 
 function normalizeLedgerKey(title: string, fallback: string): string {
@@ -117,33 +230,15 @@ function normalizeLedgerKey(title: string, fallback: string): string {
   return base || fallback;
 }
 
-function stringifyChapterResourceText(items: Awaited<ReturnType<typeof characterResourceLedgerService.listResources>>): string {
-  return items.slice(0, 20).map((item) => [
-    `- ${item.name}`,
-    `holder=${item.holderCharacterName ?? "未知"}`,
-    `status=${item.status}`,
-    `function=${item.narrativeFunction}`,
-    item.summary,
-  ].filter(Boolean).join(" | ")).join("\n");
-}
-
-function stringifyPayoffText(items: Array<{
-  ledgerKey: string;
-  title: string;
-  currentStatus: string;
-  summary: string;
-  targetStartChapterOrder: number | null;
-  targetEndChapterOrder: number | null;
-  lastTouchedChapterOrder: number | null;
-}>): string {
-  return items.slice(0, 20).map((item) => [
-    `- ${item.ledgerKey} | ${item.title}`,
-    `status=${item.currentStatus}`,
-    item.targetStartChapterOrder || item.targetEndChapterOrder
-      ? `target=${item.targetStartChapterOrder ?? "?"}-${item.targetEndChapterOrder ?? "?"}`
-      : "",
-    item.lastTouchedChapterOrder ? `lastTouched=${item.lastTouchedChapterOrder}` : "",
-    item.summary,
+function stringifyActiveCharacterDialogueInfluenceText(items: ActiveCharacterDialogueInfluence[]): string {
+  return items.slice(0, 8).map((item) => [
+    `- influenceId=${item.id}`,
+    `角色=${item.characterName}`,
+    `对话沉淀=${item.summary}`,
+    `窗口=${item.targetStartChapterOrder}-${item.targetEndChapterOrder}`,
+    `行动倾向=${item.behaviorGuidance}`,
+    item.emotionalGuidance ? `情绪倾向=${item.emotionalGuidance}` : "",
+    item.relationTension ? `关系张力=${item.relationTension}` : "",
   ].filter(Boolean).join(" | ")).join("\n");
 }
 
@@ -176,12 +271,27 @@ function stringifyPreviousState(snapshot: Awaited<ReturnType<typeof stateService
 
 export class ChapterArtifactDeltaService {
   async syncChapterArtifacts(input: ChapterArtifactDeltaSyncInput): Promise<ChapterArtifactDeltaSyncResult> {
+    const extraction = await this.extractChapterArtifacts(input);
+    const aggregate: ChapterArtifactConsumerResult = {};
+    for (const consumer of getChapterArtifactConsumers(input)) {
+      Object.assign(aggregate, await this.applyChapterArtifactConsumer({
+        ...input,
+        contentHash: extraction.contentHash,
+        output: extraction.output,
+        consumer,
+        stateSnapshotId: aggregate.stateSnapshotId ?? null,
+      }));
+    }
+    return this.toSyncResult(extraction, aggregate);
+  }
+
+  async extractChapterArtifacts(input: ChapterArtifactDeltaSyncInput): Promise<ChapterArtifactExtractionResult> {
     const content = compactText(input.content);
     if (!content) {
       throw new Error("章节正文为空，无法提取资产 delta。");
     }
 
-    const [novel, chapter, chapters, characters, existingResources, payoffRows] = await Promise.all([
+    const [novel, chapter, rawCharacters, existingResources, payoffRows] = await Promise.all([
       prisma.novel.findUnique({
         where: { id: input.novelId },
         select: { title: true },
@@ -190,24 +300,24 @@ export class ChapterArtifactDeltaService {
         where: { id: input.chapterId, novelId: input.novelId },
         select: { id: true, order: true, title: true, expectation: true, taskSheet: true },
       }),
-      prisma.chapter.findMany({
-        where: { novelId: input.novelId },
-        select: { id: true, order: true, title: true },
-        orderBy: { order: "asc" },
-      }),
       prisma.character.findMany({
         where: { novelId: input.novelId },
         orderBy: { createdAt: "asc" },
         select: {
           id: true,
           name: true,
+          aliasesJson: true,
           role: true,
           castRole: true,
           currentGoal: true,
           currentState: true,
+          currentLocation: true,
         },
       }),
-      characterResourceLedgerService.listResources(input.novelId).catch(() => []),
+      characterResourceLedgerService.listResources(input.novelId).catch((error) => {
+        if (input.artifactSyncPolicy === "director_v2") throw error;
+        return [];
+      }),
       prisma.payoffLedgerItem.findMany({
         where: { novelId: input.novelId },
         orderBy: [{ updatedAt: "desc" }, { createdAt: "desc" }],
@@ -227,9 +337,34 @@ export class ChapterArtifactDeltaService {
     if (!novel || !chapter) {
       throw new Error("小说或章节不存在，无法提取资产 delta。");
     }
+    const adjustments = input.artifactSyncPolicy === "director_v2"
+      ? await readChapterCharacterAdjustments(prisma, input.novelId, chapter.order) : null;
+    const characters = rawCharacters.map(character => ({ ...character, ...adjustments?.get(character.id), name: adjustments?.get(character.id)?.name ?? character.name }));
+
+    const activeCharacterDialogueInfluences = await this.listActiveCharacterDialogueInfluences({
+      novelId: input.novelId,
+      chapterOrder: chapter.order,
+    }).catch((error) => {
+      if (input.artifactSyncPolicy === "director_v2") throw error;
+      return [];
+    });
 
     const previousSnapshot = await stateService.getLatestSnapshotBeforeChapter(input.novelId, chapter.order);
     const contentHash = buildContentHash(content);
+    const ledgerContext = buildChapterArtifactLedgerContext({
+      characters,
+      resources: existingResources,
+      payoffs: payoffRows,
+      chapterOrder: chapter.order,
+    });
+    const locationStates = input.artifactSyncPolicy === "director_v2"
+      ? await characterLocationService.readBeforeChapter({novelId: input.novelId, chapterOrder: chapter.order, characters}) : null;
+    const timelineInput = await prepareArtifactTimelineInput({
+      novelId: input.novelId,
+      chapterId: input.chapterId,
+      chapterOrder: chapter.order,
+      content,
+    });
     const result = await runStructuredPrompt({
       asset: chapterArtifactDeltaPrompt,
       promptInput: {
@@ -237,104 +372,403 @@ export class ChapterArtifactDeltaService {
         chapterOrder: chapter.order,
         chapterTitle: chapter.title,
         chapterGoal: chapter.taskSheet?.trim() || chapter.expectation?.trim() || "无明确章节目标",
-        characterRosterText: this.buildCharacterRosterText(characters),
-        previousStateText: stringifyPreviousState(previousSnapshot),
-        existingResourceText: stringifyChapterResourceText(existingResources),
-        existingPayoffText: stringifyPayoffText(payoffRows),
-        chapterContent: content,
+        ...ledgerContext,
+        locationTrackingEnabled: Boolean(locationStates),
+        characterCandidateResolutionEnabled: input.artifactSyncPolicy === "director_v2" && !!input.directorRunId,
+        characterLocationText: locationStates ? formatCharacterLocationContext(characters, locationStates) : "",
+        ...timelineInput,
+        previousStateText: stringifyPreviousState(previousSnapshot).slice(0, 2400),
+        activeCharacterDialogueInfluenceText: stringifyActiveCharacterDialogueInfluenceText(activeCharacterDialogueInfluences).slice(0, 1800),
+        chapterContent: content.slice(0, 26000),
       },
       options: {
         provider: input.provider,
         model: input.model,
         temperature: Math.min(input.temperature ?? 0.2, 0.4),
+        // Inherit the fact-extraction route's configured output limit. The JSON
+        // repair path must have the same room to preserve all extracted facts.
         novelId: input.novelId,
         chapterId: input.chapterId,
         stage: "chapter_artifact_delta",
       },
     });
 
-    const output = result.output;
+    return {
+      contentHash,
+      output: chapterArtifactDeltaOutputSchema.parse(result.output),
+    };
+  }
+
+  async applyChapterArtifactConsumer(input: ChapterArtifactDeltaSyncInput & {
+    contentHash: string;
+    output: ChapterArtifactDeltaOutput;
+    consumer: ChapterArtifactConsumer;
+    stateSnapshotId?: string | null;
+  }): Promise<ChapterArtifactConsumerResult> {
+    const chapter = await this.assertCurrentContentVersion(input.novelId, input.chapterId, input.contentHash);
     const sourceType = input.sourceType?.trim() || ARTIFACT_DELTA_SOURCE_TYPE;
     const sourceStage = input.sourceStage ?? ARTIFACT_DELTA_SOURCE_STAGE;
-    const stateSnapshotId = output.syncPlan.stateSnapshot === "skip"
-      ? null
-      : await this.persistStateSnapshot({
+    const sourceQuality = normalizeContentProvenance(input.contentProvenance);
+    if (input.consumer === "character_appearances") {
+      if (input.artifactSyncPolicy !== "director_v2") throw new Error("角色出场回填需要导演 V2 授权。");
+      await characterAppearanceService.applyFinalChapter({...input, appearances: input.output.characterAppearances});
+      return {};
+    }
+    if (input.consumer === "character_locations") {
+      if (input.artifactSyncPolicy !== "director_v2") throw new Error("角色位置回填需要导演 V2 授权。");
+      await characterLocationService.applyFinalChapter({...input, deltas: input.output.characterLocationDeltas});
+      return {};
+    }
+    if (input.consumer === "summary_facts") {
+      return { concreteFactCount: await this.persistChapterSummaryAndFacts({
         novelId: input.novelId,
         chapterId: input.chapterId,
-        output,
-      });
-
-    const resourceProposals = output.syncPlan.characterResources === "skip"
-      ? []
-      : this.toCharacterResourceProposals({
+        chapterOrder: chapter.order,
+        // Keep the exact persisted text for the content-version fence. The
+        // summary/fact extraction helper normalizes whitespace where needed.
+        content: input.content,
+        output: input.output,
+        expectedContentHash: input.contentHash,
+        artifactSyncPolicy: input.artifactSyncPolicy,
+      }) };
+    }
+    if (input.consumer === "state_snapshot") {
+      return {
+        stateSnapshotId: input.output.syncPlan.stateSnapshot === "skip"
+          ? null
+          : await this.persistStateSnapshot({
+            novelId: input.novelId,
+            chapterId: input.chapterId,
+            content: input.content,
+            output: input.output,
+          }),
+      };
+    }
+    if (input.consumer === "character_resources") {
+      if (input.output.syncPlan.characterResources === "skip") {
+        return { characterResourceProposalCount: 0, canonicalCommittedCount: 0, staleMarkedCount: 0 };
+      }
+      const characters = await this.listCharacterLookupItems(input.novelId);
+      const proposals = this.toCharacterResourceProposals({
         novelId: input.novelId,
         chapterId: input.chapterId,
         chapterOrder: chapter.order,
         sourceType,
         sourceStage,
-        contentHash,
+        contentHash: input.contentHash,
+        sourceQuality,
         characters,
-        updates: output.characterResourceDeltas,
+        updates: input.output.characterResourceDeltas,
       });
-
-    const stateCommitResult = await stateCommitService.proposeAndCommit({
+      const committed = await stateCommitService.proposeAndCommit({
+        novelId: input.novelId,
+        chapterId: input.chapterId,
+        chapterOrder: chapter.order,
+        sourceType,
+        sourceStage,
+        contentProvenance: sourceQuality,
+        skipFactExtraction: true,
+        expectedChapterContent: input.content,
+        ...(input.artifactSyncPolicy === "director_v2" ? {artifactResourceReview: {
+          approvedResourceKeys: proposals.filter((_, index) => input.output.characterResourceDeltas[index].reviewDecision === "commit").map(p => String(p.payload.resourceKey)),
+          pendingResourceKeys: proposals.filter((_, index) => input.output.characterResourceDeltas[index].reviewDecision !== "commit").map(p => String(p.payload.resourceKey)),
+        }} : {}),
+        proposals: await this.filterPreviouslyAppliedResourceProposals(proposals),
+      });
+      const staleMarkedCount = await characterResourceStaleScanService.scanAfterChapter({
+        novelId: input.novelId,
+        chapterId: input.chapterId,
+        chapterOrder: chapter.order,
+      }).catch(() => 0);
+      return {
+        characterResourceProposalCount: proposals.length,
+        canonicalCommittedCount: committed.committed.length,
+        staleMarkedCount,
+      };
+    }
+    if (input.consumer === "payoff") {
+      if (input.output.syncPlan.payoffLedger === "skip") {
+        return { payoffDeltaCount: 0 };
+      }
+      const chapters = await prisma.chapter.findMany({
+        where: { novelId: input.novelId },
+        select: { id: true, order: true, title: true },
+        orderBy: { order: "asc" },
+      });
+      return { payoffDeltaCount: await this.applyPayoffDeltas({
+        novelId: input.novelId,
+        chapterId: input.chapterId,
+        chapterOrder: chapter.order,
+        chapterTitle: chapter.title,
+        chapters,
+        output: input.output,
+        stateSnapshotId: input.stateSnapshotId ?? null,
+        expectedChapterContent: input.content,
+      }) };
+    }
+    if (input.consumer === "character_dynamics") {
+      if (input.output.syncPlan.characterDynamics === "skip") {
+        return { characterDynamicsCount: 0 };
+      }
+      return { characterDynamicsCount: await this.applyCharacterDynamics({
+        skipCandidates: input.artifactSyncPolicy === "director_v2",
+        novelId: input.novelId,
+        chapterId: input.chapterId,
+        chapterOrder: chapter.order,
+        characters: await this.listCharacterLookupItems(input.novelId),
+        output: input.output,
+        expectedChapterContent: input.content,
+      }) };
+    }
+    if (input.consumer === "knowledge") {
+      return { characterKnowledgeStateCount: input.output.characterKnowledgeStates.length === 0
+        ? 0
+        : await this.applyKnowledgeStates({
+          novelId: input.novelId,
+          chapterId: input.chapterId,
+          expectedChapterContent: input.content,
+          characters: await this.listCharacterLookupItems(input.novelId),
+          output: input.output,
+        }) };
+    }
+    if (input.consumer === "mind") {
+      return { characterMindSnapshotCount: input.output.characterMindDeltas.length === 0
+        ? 0
+        : await characterMindService.applyChapterMindDeltas({
+          novelId: input.novelId,
+          chapterId: input.chapterId,
+          expectedChapterContent: input.content,
+          deltas: input.output.characterMindDeltas,
+        }) };
+    }
+    const expired = await this.expirePastCharacterDialogueInfluences({
       novelId: input.novelId,
       chapterId: input.chapterId,
+      expectedChapterContent: input.content,
       chapterOrder: chapter.order,
-      sourceType,
-      sourceStage,
-      proposals: resourceProposals,
+    }).catch((error) => {
+      if (error instanceof ChapterArtifactContentVersionError) {
+        throw error;
+      }
+      return 0;
     });
-
-    const [payoffDeltaCount, characterDynamicsCount] = await Promise.all([
-      output.syncPlan.payoffLedger === "skip"
-        ? Promise.resolve(0)
-        : this.applyPayoffDeltas({
-          novelId: input.novelId,
-          chapterId: input.chapterId,
-          chapterOrder: chapter.order,
-          chapterTitle: chapter.title,
-          chapters,
-          output,
-          stateSnapshotId,
-        }),
-      output.syncPlan.characterDynamics === "skip"
-        ? Promise.resolve(0)
-        : this.applyCharacterDynamics({
-          novelId: input.novelId,
-          chapterId: input.chapterId,
-          chapterOrder: chapter.order,
-          characters,
-          output,
-        }),
-    ]);
-
+    const active = await this.listActiveCharacterDialogueInfluences({
+      novelId: input.novelId,
+      chapterOrder: chapter.order,
+    }).catch(() => []);
+    const applied = input.output.characterDialogueInfluenceResolutions.length === 0
+      ? 0
+      : await this.applyCharacterDialogueInfluenceResolutions({
+        novelId: input.novelId,
+        chapterId: input.chapterId,
+        expectedChapterContent: input.content,
+        chapterOrder: chapter.order,
+        activeInfluences: active,
+        resolutions: input.output.characterDialogueInfluenceResolutions,
+      });
     return {
-      contentHash,
-      output,
-      stateSnapshotId,
-      characterResourceProposalCount: resourceProposals.length,
-      characterDynamicsCount,
-      payoffDeltaCount,
-      canonicalCommittedCount: stateCommitResult.committed.length,
-      requiresFullReconcile: output.requiresFullReconcile || output.syncPlan.payoffLedger === "full_reconcile",
+      characterDialogueInfluenceExpiredCount: expired,
+      characterDialogueInfluenceAppliedCount: applied,
     };
   }
 
-  private buildCharacterRosterText(characters: CharacterLookupItem[]): string {
-    return characters.map((character) => [
-      `- ${character.id}`,
-      character.name,
-      character.role,
-      character.castRole ? `cast=${character.castRole}` : "",
-      character.currentGoal ? `goal=${character.currentGoal}` : "",
-      character.currentState ? `state=${character.currentState}` : "",
-    ].filter(Boolean).join(" | ")).join("\n");
+  toSyncResult(
+    extraction: ChapterArtifactExtractionResult,
+    aggregate: ChapterArtifactConsumerResult,
+  ): ChapterArtifactDeltaSyncResult {
+    return {
+      contentHash: extraction.contentHash,
+      output: extraction.output,
+      stateSnapshotId: aggregate.stateSnapshotId ?? null,
+      characterResourceProposalCount: aggregate.characterResourceProposalCount ?? 0,
+      characterDynamicsCount: aggregate.characterDynamicsCount ?? 0,
+      characterKnowledgeStateCount: aggregate.characterKnowledgeStateCount ?? 0,
+      characterMindSnapshotCount: aggregate.characterMindSnapshotCount ?? 0,
+      characterDialogueInfluenceAppliedCount: aggregate.characterDialogueInfluenceAppliedCount ?? 0,
+      characterDialogueInfluenceExpiredCount: aggregate.characterDialogueInfluenceExpiredCount ?? 0,
+      payoffDeltaCount: aggregate.payoffDeltaCount ?? 0,
+      canonicalCommittedCount: aggregate.canonicalCommittedCount ?? 0,
+      concreteFactCount: aggregate.concreteFactCount ?? 0,
+      staleMarkedCount: aggregate.staleMarkedCount ?? 0,
+      requiresFullReconcile: extraction.output.requiresFullReconcile
+        || extraction.output.syncPlan.payoffLedger === "full_reconcile",
+    };
+  }
+
+  private async assertCurrentContentVersion(novelId: string, chapterId: string, expectedHash: string) {
+    const chapter = await prisma.chapter.findFirst({
+      where: { id: chapterId, novelId },
+      select: { id: true, order: true, title: true, content: true },
+    });
+    if (!chapter || buildContentHash(chapter.content ?? "") !== expectedHash) {
+      throw new ChapterArtifactContentVersionError("章节正文版本已变化，已拒绝应用过期资产结果。");
+    }
+    return chapter;
+  }
+
+  private listCharacterLookupItems(novelId: string): Promise<CharacterLookupItem[]> {
+    return prisma.character.findMany({
+      where: { novelId },
+      orderBy: { createdAt: "asc" },
+      select: {
+        id: true,
+        name: true,
+        aliasesJson: true,
+        role: true,
+        castRole: true,
+        currentGoal: true,
+        currentState: true,
+      },
+    });
+  }
+
+  private async filterPreviouslyAppliedResourceProposals(proposals: StateChangeProposal[]): Promise<StateChangeProposal[]> {
+    if (proposals.length === 0) {
+      return proposals;
+    }
+    const first = proposals[0];
+    const existing = await prisma.stateChangeProposal.findMany({
+      where: {
+        novelId: first.novelId,
+        chapterId: first.chapterId ?? null,
+        sourceType: first.sourceType,
+        proposalType: "character_resource_update",
+      },
+      select: { payloadJson: true },
+    });
+    const payloads = new Set(existing.map((item) => item.payloadJson));
+    return proposals.filter((proposal) => !payloads.has(JSON.stringify(proposal.payload)));
+  }
+
+  private async expirePastCharacterDialogueInfluences(input: {
+    novelId: string;
+    chapterId: string;
+    expectedChapterContent?: string;
+    chapterOrder: number;
+  }): Promise<number> {
+    return prisma.$transaction(async (tx) => {
+      if (input.expectedChapterContent !== undefined) {
+        await this.assertExpectedChapterContentInTransaction(tx, input as {
+          novelId: string;
+          chapterId: string;
+          expectedChapterContent: string;
+        });
+      }
+      const result = await tx.characterDialogueInfluence.updateMany({
+        where: {
+          novelId: input.novelId,
+          status: "active",
+          targetEndChapterOrder: { lt: input.chapterOrder },
+        },
+        data: { status: "expired" },
+      });
+      return result.count;
+    });
+  }
+
+  private async listActiveCharacterDialogueInfluences(input: {
+    novelId: string;
+    chapterOrder: number;
+  }): Promise<ActiveCharacterDialogueInfluence[]> {
+    const rows = await prisma.characterDialogueInfluence.findMany({
+      where: {
+        novelId: input.novelId,
+        status: "active",
+        targetStartChapterOrder: { lte: input.chapterOrder },
+        targetEndChapterOrder: { gte: input.chapterOrder },
+      },
+      select: {
+        id: true,
+        characterId: true,
+        summary: true,
+        behaviorGuidance: true,
+        emotionalGuidance: true,
+        relationTension: true,
+        targetStartChapterOrder: true,
+        targetEndChapterOrder: true,
+        character: { select: { name: true } },
+      },
+      orderBy: [{ activatedAt: "desc" }, { updatedAt: "desc" }],
+      take: 8,
+    });
+    return rows.map((row) => ({
+      id: row.id,
+      characterId: row.characterId,
+      characterName: row.character.name,
+      summary: row.summary,
+      behaviorGuidance: row.behaviorGuidance,
+      emotionalGuidance: row.emotionalGuidance,
+      relationTension: row.relationTension,
+      targetStartChapterOrder: row.targetStartChapterOrder,
+      targetEndChapterOrder: row.targetEndChapterOrder,
+    }));
+  }
+
+  private async applyCharacterDialogueInfluenceResolutions(input: {
+    novelId: string;
+    chapterId: string;
+    expectedChapterContent?: string;
+    chapterOrder: number;
+    activeInfluences: ActiveCharacterDialogueInfluence[];
+    resolutions: ChapterArtifactDialogueInfluenceResolution[];
+  }): Promise<number> {
+    const activeInfluenceIds = new Set(input.activeInfluences.map((influence) => influence.id));
+    const appliedResolutions = input.resolutions.filter((resolution) => (
+      resolution.status === "applied"
+      && resolution.evidence.length > 0
+      && activeInfluenceIds.has(resolution.influenceId)
+    ));
+    if (appliedResolutions.length === 0) {
+      return 0;
+    }
+
+    const resolvedAt = new Date();
+    const results = await prisma.$transaction(async (tx) => {
+      if (input.expectedChapterContent !== undefined) {
+        await this.assertExpectedChapterContentInTransaction(tx, input as {
+          novelId: string;
+          chapterId: string;
+          expectedChapterContent: string;
+        });
+      }
+      return Promise.all(appliedResolutions.map((resolution) => (
+        tx.characterDialogueInfluence.updateMany({
+        where: {
+          id: resolution.influenceId,
+          novelId: input.novelId,
+          status: "active",
+          targetStartChapterOrder: { lte: input.chapterOrder },
+          targetEndChapterOrder: { gte: input.chapterOrder },
+        },
+        data: {
+          status: "applied",
+          appliedAt: resolvedAt,
+          resolvedChapterId: input.chapterId,
+          resolutionEvidenceJson: JSON.stringify(uniqueTextItems(resolution.evidence, 3)),
+        },
+        })
+      )));
+    });
+    return results.reduce((count, result) => count + result.count, 0);
+  }
+
+  private async persistChapterSummaryAndFacts(input: {
+    novelId: string;
+    chapterId: string;
+    chapterOrder: number;
+    content: string;
+    output: ChapterArtifactDeltaOutput;
+    expectedContentHash: string;
+    artifactSyncPolicy?: "director_v2";
+  directorRunId?: string;
+  }): Promise<number> {
+    return new ChapterArtifactFactWriter((type, id) => this.queueRagUpsert(type, id)).persist(input);
   }
 
   private async persistStateSnapshot(input: {
     novelId: string;
     chapterId: string;
+    content: string;
     output: ChapterArtifactDeltaOutput;
   }): Promise<string | null> {
     const state = input.output.stateDeltas;
@@ -383,6 +817,7 @@ export class ChapterArtifactDeltaService {
       chapterId: input.chapterId,
       extracted,
       skipPayoffLedgerSync: true,
+      expectedChapterContent: input.content,
     });
     return snapshot?.id ?? null;
   }
@@ -394,6 +829,7 @@ export class ChapterArtifactDeltaService {
     sourceType: string;
     sourceStage: string | null;
     contentHash: string;
+    sourceQuality: ContentProvenance;
     characters: CharacterLookupItem[];
     updates: ChapterArtifactDeltaResourceUpdate[];
   }): StateChangeProposal[] {
@@ -411,7 +847,7 @@ export class ChapterArtifactDeltaService {
         holderCharacterId: holderCharacter?.id,
         ownerName: update.ownerName ?? null,
       });
-      return {
+      const proposal: StateChangeProposal = {
         novelId: input.novelId,
         chapterId: input.chapterId,
         sourceSnapshotId: null,
@@ -452,6 +888,7 @@ export class ChapterArtifactDeltaService {
         evidence: update.evidence,
         validationNotes: [update.riskReason ?? ""].filter(Boolean),
       };
+      return attachProposalSourceQuality(proposal, input.sourceQuality);
     });
   }
 
@@ -463,12 +900,14 @@ export class ChapterArtifactDeltaService {
     chapters: ChapterReference[];
     output: ChapterArtifactDeltaOutput;
     stateSnapshotId: string | null;
+    expectedChapterContent: string;
   }): Promise<number> {
     if (input.output.payoffDeltas.length === 0) {
       return 0;
     }
     const now = new Date();
     await prisma.$transaction(async (tx) => {
+      await this.assertExpectedChapterContentInTransaction(tx, input);
       for (const item of input.output.payoffDeltas) {
         const ledgerKey = normalizeLedgerKey(item.ledgerKey, normalizeLedgerKey(item.title, `chapter_${input.chapterOrder}_payoff`));
         const previous = await tx.payoffLedgerItem.findUnique({
@@ -593,13 +1032,15 @@ export class ChapterArtifactDeltaService {
   }
 
   private async applyCharacterDynamics(input: {
+    skipCandidates?: boolean;
     novelId: string;
     chapterId: string;
     chapterOrder: number;
     characters: CharacterLookupItem[];
     output: ChapterArtifactDeltaOutput;
+    expectedChapterContent: string;
   }): Promise<number> {
-    const characterByName = new Map(input.characters.map((item) => [normalizeName(item.name), item]));
+    const characterByName = createCharacterNameIndex(input.characters);
     const [currentVolume, relations] = await Promise.all([
       prisma.volumePlan.findFirst({
         where: {
@@ -626,37 +1067,40 @@ export class ChapterArtifactDeltaService {
 
     let writeCount = 0;
     await prisma.$transaction(async (tx) => {
-      await tx.characterCandidate.deleteMany({
-        where: {
-          novelId: input.novelId,
-          sourceChapterId: input.chapterId,
-          status: "pending",
-        },
-      });
-      for (const candidate of input.output.characterCandidates) {
-        const proposed = characterByName.get(normalizeName(candidate.proposedName));
-        const matched = candidate.matchedCharacterName
-          ? characterByName.get(normalizeName(candidate.matchedCharacterName))
-          : proposed;
-        if (matched) {
-          continue;
-        }
-        await tx.characterCandidate.create({
-          data: {
+      await this.assertExpectedChapterContentInTransaction(tx, input);
+      if (!input.skipCandidates) {
+        await tx.characterCandidate.deleteMany({
+          where: {
             novelId: input.novelId,
             sourceChapterId: input.chapterId,
-            proposedName: candidate.proposedName,
-            proposedRole: candidate.proposedRole || null,
-            summary: candidate.summary || null,
-            evidenceJson: JSON.stringify(Array.from(new Set(candidate.evidence))),
-            matchedCharacterId: null,
             status: "pending",
-            confidence: clampConfidence(candidate.confidence),
           },
         });
-        writeCount += 1;
-      }
+        for (const candidate of input.output.characterCandidates) {
+          const proposed = characterByName.get(normalizeName(candidate.proposedName));
+          const matched = candidate.matchedCharacterName
+            ? characterByName.get(normalizeName(candidate.matchedCharacterName))
+            : proposed;
+          if (matched) {
+            continue;
+          }
+          await tx.characterCandidate.create({
+            data: {
+              novelId: input.novelId,
+              sourceChapterId: input.chapterId,
+              proposedName: candidate.proposedName,
+              proposedRole: candidate.proposedRole || null,
+              summary: candidate.summary || null,
+              evidenceJson: JSON.stringify(Array.from(new Set(candidate.evidence))),
+              matchedCharacterId: null,
+              status: "pending",
+              confidence: clampConfidence(candidate.confidence),
+            },
+          });
+          writeCount += 1;
+        }
 
+      }
       await tx.characterFactionTrack.deleteMany({
         where: {
           novelId: input.novelId,
@@ -730,6 +1174,70 @@ export class ChapterArtifactDeltaService {
       }
     });
     return writeCount;
+  }
+
+  private async applyKnowledgeStates(input: {
+    novelId: string;
+    chapterId: string;
+    expectedChapterContent: string;
+    characters: CharacterLookupItem[];
+    output: ChapterArtifactDeltaOutput;
+  }): Promise<number> {
+    const characterByName = createCharacterNameIndex(input.characters);
+    const updates = input.output.characterKnowledgeStates
+      .map((state) => {
+        const character = characterByName.get(normalizeName(state.characterName));
+        const boundaryLine = buildKnowledgeBoundaryLine(state);
+        if (!character || !boundaryLine) {
+          return null;
+        }
+        const nextCurrentState = mergeKnowledgeBoundaryState(character.currentState, boundaryLine);
+        if (nextCurrentState === (character.currentState ?? "")) {
+          return null;
+        }
+        return {
+          characterId: character.id,
+          currentState: nextCurrentState,
+        };
+      })
+      .filter((item): item is { characterId: string; currentState: string } => Boolean(item));
+    if (updates.length === 0) {
+      return 0;
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await this.assertExpectedChapterContentInTransaction(tx, input);
+      for (const update of updates) {
+        await tx.character.update({
+          where: { id: update.characterId },
+          data: { currentState: update.currentState },
+        });
+      }
+    });
+    return updates.length;
+  }
+
+  private async assertExpectedChapterContentInTransaction(
+    tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0],
+    input: { novelId: string; chapterId: string; expectedChapterContent: string },
+  ): Promise<void> {
+    const current = await tx.chapter.findFirst({
+      where: {
+        id: input.chapterId,
+        novelId: input.novelId,
+        content: input.expectedChapterContent,
+      },
+      select: { id: true },
+    });
+    if (!current) {
+      throw new ChapterArtifactContentVersionError("章节正文版本已变化，已拒绝写入过期章节资产。");
+    }
+  }
+
+  private queueRagUpsert(ownerType: RagOwnerType, ownerId: string): void {
+    void ragServices.ragIndexService.enqueueUpsert(ownerType, ownerId).catch(() => {
+      // Keep artifact extraction resilient when RAG queueing fails.
+    });
   }
 }
 

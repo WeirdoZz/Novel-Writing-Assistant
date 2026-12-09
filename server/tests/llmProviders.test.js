@@ -1,3 +1,4 @@
+require("./fixtures/compatibilitySettings.cjs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { z } = require("zod");
@@ -7,9 +8,25 @@ const {
   getModelParameterCompatibility,
   resolveModelTemperature,
 } = require("../dist/llm/capabilities.js");
-const { resolveLLMClientOptions, setProviderSecretCache } = require("../dist/llm/factory.js");
+const {
+  buildOpenAICompatibleDefaultHeaders,
+  resolveLLMClientOptions,
+  setProviderSecretCache,
+} = require("../dist/llm/factory.js");
+
+test("custom provider auth mode replaces the SDK bearer header when requested", () => {
+  assert.equal(buildOpenAICompatibleDefaultHeaders("bearer", "secret"), undefined);
+  assert.deepEqual(buildOpenAICompatibleDefaultHeaders("x-api-key", "secret"), {
+    Authorization: null,
+    "x-api-key": "secret",
+  });
+  assert.deepEqual(buildOpenAICompatibleDefaultHeaders("none", "secret"), {
+    Authorization: null,
+  });
+});
 const {
   classifyStructuredOutputFailure,
+  describeStructuredResponseFailure,
   resolveStructuredOutputProfile,
   selectStructuredOutputStrategy,
 } = require("../dist/llm/structuredOutput.js");
@@ -37,12 +54,17 @@ test("kimi thinking models do not enable forced json mode", () => {
   assert.equal(thinkingCapability.supportsJsonObject, false);
 });
 
-test("kimi k2 models force temperature 1 while moonshot models keep requested temperature", () => {
+test("kimi k2 and k3 models force temperature 1 while moonshot models keep requested temperature", () => {
   assert.deepEqual(
     getModelParameterCompatibility("kimi", "kimi-k2-turbo-preview"),
     { fixedTemperature: 1 },
   );
   assert.equal(resolveModelTemperature("kimi", "kimi-k2-turbo-preview", 0.4), 1);
+  assert.deepEqual(
+    getModelParameterCompatibility("kimi", "kimi-k3"),
+    { fixedTemperature: 1 },
+  );
+  assert.equal(resolveModelTemperature("kimi", "kimi-k3", 0.5), 1);
   assert.equal(resolveModelTemperature("kimi", "moonshot-v1-32k", 0.4), 0.4);
   assert.equal(resolveModelTemperature("deepseek", "deepseek-chat", undefined), 0.7);
 });
@@ -76,16 +98,28 @@ test("structured output profiles distinguish official, ModelScope Qwen and unkno
   assert.equal(openaiProfile.nativeJsonSchema, true);
   assert.equal(selectStructuredOutputStrategy(openaiProfile, schema), "json_schema");
 
+  const glmProfile = resolveStructuredOutputProfile({
+    provider: "glm",
+    model: "glm-4.5-air",
+    baseURL: "https://open.bigmodel.cn/api/paas/v4",
+    executionMode: "structured",
+  });
+  assert.equal(glmProfile.family, "glm");
+  assert.equal(glmProfile.nativeJsonObject, true);
+  assert.equal(glmProfile.requiresNonThinkingForStructured, true);
+  assert.equal(glmProfile.supportsReasoningToggle, true);
+  assert.equal(selectStructuredOutputStrategy(glmProfile, schema), "json_object");
+
   const glmBehindProxyProfile = resolveStructuredOutputProfile({
     provider: "openai",
     model: "glm-5",
     baseURL: "https://aiproxy.example.com/v1",
     executionMode: "structured",
   });
-  assert.equal(glmBehindProxyProfile.family, "glm");
+  assert.equal(glmBehindProxyProfile.family, "default");
   assert.equal(glmBehindProxyProfile.nativeJsonSchema, false);
-  assert.equal(glmBehindProxyProfile.nativeJsonObject, true);
-  assert.equal(selectStructuredOutputStrategy(glmBehindProxyProfile, schema), "json_object");
+  assert.equal(glmBehindProxyProfile.nativeJsonObject, false);
+  assert.equal(selectStructuredOutputStrategy(glmBehindProxyProfile, schema), "prompt_json");
 
   const kimiBehindProxyProfile = resolveStructuredOutputProfile({
     provider: "openai",
@@ -93,10 +127,10 @@ test("structured output profiles distinguish official, ModelScope Qwen and unkno
     baseURL: "https://aiproxy.example.com/v1",
     executionMode: "structured",
   });
-  assert.equal(kimiBehindProxyProfile.family, "kimi");
+  assert.equal(kimiBehindProxyProfile.family, "default");
   assert.equal(kimiBehindProxyProfile.nativeJsonSchema, false);
-  assert.equal(kimiBehindProxyProfile.nativeJsonObject, true);
-  assert.equal(selectStructuredOutputStrategy(kimiBehindProxyProfile, schema), "json_object");
+  assert.equal(kimiBehindProxyProfile.nativeJsonObject, false);
+  assert.equal(selectStructuredOutputStrategy(kimiBehindProxyProfile, schema), "prompt_json");
 
   const minimaxBehindProxyProfile = resolveStructuredOutputProfile({
     provider: "openai",
@@ -104,7 +138,7 @@ test("structured output profiles distinguish official, ModelScope Qwen and unkno
     baseURL: "https://aiproxy.example.com/v1",
     executionMode: "structured",
   });
-  assert.equal(minimaxBehindProxyProfile.family, "minimax");
+  assert.equal(minimaxBehindProxyProfile.family, "default");
   assert.equal(minimaxBehindProxyProfile.nativeJsonSchema, false);
   assert.equal(selectStructuredOutputStrategy(minimaxBehindProxyProfile, schema), "prompt_json");
 
@@ -124,9 +158,28 @@ test("structured output profiles distinguish official, ModelScope Qwen and unkno
     baseURL: "https://aiproxy.example.com/v1",
     executionMode: "structured",
   });
-  assert.equal(deepseekBehindProxyProfile.family, "deepseek");
+  assert.equal(deepseekBehindProxyProfile.family, "default");
   assert.equal(deepseekBehindProxyProfile.nativeJsonSchema, false);
-  assert.equal(selectStructuredOutputStrategy(deepseekBehindProxyProfile, schema), "json_object");
+  assert.equal(deepseekBehindProxyProfile.nativeJsonObject, false);
+  assert.equal(selectStructuredOutputStrategy(deepseekBehindProxyProfile, schema), "prompt_json");
+
+  const deepseekFlashProfile = resolveStructuredOutputProfile({
+    provider: "deepseek",
+    model: "deepseek-flash",
+    baseURL: "https://api.deepseek.com/v1",
+    executionMode: "structured",
+  });
+  assert.equal(deepseekFlashProfile.requiresNonThinkingForStructured, true);
+  assert.equal(deepseekFlashProfile.supportsReasoningToggle, true);
+
+  const deepseekLegacyFlashProfile = resolveStructuredOutputProfile({
+    provider: "deepseek",
+    model: "deepseek-v4-flash",
+    baseURL: "https://api.deepseek.com/v1",
+    executionMode: "structured",
+  });
+  assert.equal(deepseekLegacyFlashProfile.requiresNonThinkingForStructured, true);
+  assert.equal(deepseekLegacyFlashProfile.supportsReasoningToggle, true);
 
   const kimiProfile = resolveStructuredOutputProfile({
     provider: "kimi",
@@ -173,7 +226,6 @@ test("structured output profiles distinguish official, ModelScope Qwen and unkno
   assert.equal(qwenMixedProfile.nativeJsonObject, true);
   assert.equal(qwenMixedProfile.requiresNonThinkingForStructured, true);
   assert.equal(qwenMixedProfile.supportsReasoningToggle, true);
-  assert.equal(qwenMixedProfile.omitMaxTokensForNativeStructured, true);
   assert.equal(selectStructuredOutputStrategy(qwenMixedProfile, schema), "json_object");
 
   const qwenThinkingProfile = resolveStructuredOutputProfile({
@@ -186,7 +238,6 @@ test("structured output profiles distinguish official, ModelScope Qwen and unkno
   assert.equal(qwenThinkingProfile.nativeJsonObject, false);
   assert.equal(qwenThinkingProfile.requiresNonThinkingForStructured, false);
   assert.equal(qwenThinkingProfile.supportsReasoningToggle, false);
-  assert.equal(qwenThinkingProfile.omitMaxTokensForNativeStructured, false);
   assert.equal(selectStructuredOutputStrategy(qwenThinkingProfile, schema), "prompt_json");
 
   const customProfile = resolveStructuredOutputProfile({
@@ -198,6 +249,25 @@ test("structured output profiles distinguish official, ModelScope Qwen and unkno
   assert.equal(customProfile.family, "custom_openai_compatible");
   assert.equal(customProfile.nativeJsonObject, false);
   assert.equal(customProfile.preferredStructuredStrategy, "prompt_json");
+
+  const customDeepSeekProfile = resolveStructuredOutputProfile({
+    provider: "custom_ooioo",
+    model: "deepseek-v4-flash-0731-fast",
+    baseURL: "https://ooioo.work/v1",
+    executionMode: "structured",
+  });
+  assert.equal(customDeepSeekProfile.family, "custom_openai_compatible");
+  assert.equal(customDeepSeekProfile.nativeJsonObject, false);
+  assert.equal(selectStructuredOutputStrategy(customDeepSeekProfile, schema), "prompt_json");
+
+  const directDeepSeekThroughCustomProvider = resolveStructuredOutputProfile({
+    provider: "custom_ooioo",
+    model: "deepseek-v4-flash",
+    baseURL: "https://api.deepseek.com/v1",
+    executionMode: "structured",
+  });
+  assert.equal(directDeepSeekThroughCustomProvider.family, "deepseek");
+  assert.equal(selectStructuredOutputStrategy(directDeepSeekThroughCustomProvider, schema), "json_object");
 });
 
 test("resolveLLMClientOptions applies structured reasoning and token guardrails", async () => {
@@ -216,6 +286,22 @@ test("resolveLLMClientOptions applies structured reasoning and token guardrails"
     key: "test-key",
     reasoningEnabled: true,
   });
+  setProviderSecretCache("deepseek", {
+    key: "test-key",
+    reasoningEnabled: true,
+  });
+  setProviderSecretCache("glm", {
+    key: "test-key",
+    reasoningEnabled: true,
+  });
+  setProviderSecretCache("kimi", {
+    key: "test-key",
+  });
+  setProviderSecretCache("custom_kimik3", {
+    key: "test-key",
+    model: "kimi-k3",
+    baseURL: "https://gateway.example.com/v1",
+  });
 
   try {
     const modelscope = await resolveLLMClientOptions("custom_modelscope", {
@@ -227,7 +313,7 @@ test("resolveLLMClientOptions applies structured reasoning and token guardrails"
     assert.equal(modelscope.reasoningEnabled, false);
     assert.equal(modelscope.reasoningForcedOff, true);
     assert.equal(modelscope.modelKwargs?.enable_thinking, false);
-    assert.equal(modelscope.maxTokens, 8192);
+    assert.equal(modelscope.maxTokens, 20000);
     assert.equal(modelscope.requestProtocol, "openai_compatible");
 
     const qwen = await resolveLLMClientOptions("qwen", {
@@ -242,8 +328,29 @@ test("resolveLLMClientOptions applies structured reasoning and token guardrails"
     assert.equal(qwen.reasoningEnabled, false);
     assert.equal(qwen.reasoningForcedOff, true);
     assert.equal(qwen.modelKwargs?.enable_thinking, false);
-    assert.equal(qwen.maxTokens, undefined);
+    assert.equal(qwen.maxTokens, 20000);
     assert.equal(qwen.requestProtocol, "openai_compatible");
+
+    const glm = await resolveLLMClientOptions("glm", {
+      model: "glm-4.6v",
+      executionMode: "structured",
+      structuredStrategy: "json_object",
+    });
+    assert.equal(glm.structuredProfile?.family, "glm");
+    assert.equal(glm.reasoningEnabled, false);
+    assert.equal(glm.reasoningForcedOff, true);
+    assert.deepEqual(glm.modelKwargs?.thinking, { type: "disabled" });
+
+    const kimiK3 = await resolveLLMClientOptions("kimi", {
+      model: "kimi-k3",
+      temperature: 0.5,
+    });
+    assert.equal(kimiK3.temperature, 1);
+
+    const proxiedKimiK3 = await resolveLLMClientOptions("custom_kimik3", {
+      temperature: 0.1,
+    });
+    assert.equal(proxiedKimiK3.temperature, 1);
 
     const qwenThinking = await resolveLLMClientOptions("qwen", {
       apiKey: "test-key",
@@ -257,8 +364,30 @@ test("resolveLLMClientOptions applies structured reasoning and token guardrails"
     assert.equal(qwenThinking.reasoningEnabled, true);
     assert.equal(qwenThinking.reasoningForcedOff, false);
     assert.equal(qwenThinking.modelKwargs?.enable_thinking, undefined);
-    assert.equal(qwenThinking.maxTokens, 8192);
+    assert.equal(qwenThinking.maxTokens, 20000);
     assert.equal(qwenThinking.requestProtocol, "openai_compatible");
+
+    const deepseekFlash = await resolveLLMClientOptions("deepseek", {
+      model: "deepseek-flash",
+      executionMode: "structured",
+      structuredStrategy: "json_object",
+      maxTokens: 5000,
+    });
+    assert.equal(deepseekFlash.structuredProfile?.family, "deepseek");
+    assert.equal(deepseekFlash.reasoningEnabled, false);
+    assert.equal(deepseekFlash.reasoningForcedOff, true);
+    assert.deepEqual(deepseekFlash.modelKwargs?.thinking, { type: "disabled" });
+    assert.equal(deepseekFlash.modelKwargs?.reasoning_effort, undefined);
+    assert.equal(deepseekFlash.reasoningEffort, null);
+    assert.equal(deepseekFlash.modelKwargs?.enable_thinking, undefined);
+
+    const deepseekMax = await resolveLLMClientOptions("deepseek", {
+      model: "deepseek-v4-pro",
+      reasoningEffort: "max",
+    });
+    assert.deepEqual(deepseekMax.modelKwargs?.thinking, { type: "enabled" });
+    assert.equal(deepseekMax.modelKwargs?.reasoning_effort, "max");
+    assert.equal(deepseekMax.reasoningEffort, "max");
 
     const anthropicProtocol = await resolveLLMClientOptions("openai", {
       apiKey: "test-key",
@@ -274,10 +403,17 @@ test("resolveLLMClientOptions applies structured reasoning and token guardrails"
     setProviderSecretCache("custom_modelscope", null);
     setProviderSecretCache("qwen", null);
     setProviderSecretCache("openai", null);
+    setProviderSecretCache("deepseek", null);
+    setProviderSecretCache("glm", null);
+    setProviderSecretCache("kimi", null);
+    setProviderSecretCache("custom_kimik3", null);
   }
 });
 
 test("structured failure classification separates native-json, thinking and schema problems", () => {
+  assert.equal(classifyStructuredOutputFailure({ error: { status: 402, message: "Payment required" } }), "model_unavailable");
+  assert.equal(classifyStructuredOutputFailure({ error: new Error("余额不足，请充值") }), "model_unavailable");
+  assert.match(describeStructuredResponseFailure("model_unavailable").message, /余额或可用额度不足.*检查账户额度.*更换可用的模型渠道/);
   assert.equal(
     classifyStructuredOutputFailure({ error: new Error("response_format json_schema is not supported") }),
     "unsupported_native_json",
@@ -319,4 +455,30 @@ test("structured failure classification separates native-json, thinking and sche
     }),
     "malformed_json",
   );
+});
+
+test("missing model configuration returns actionable 400 responses with localized messages", async (t) => {
+  const { AppError, errorHandler } = require("../dist/middleware/errorHandler.js");
+  const savedKey = process.env.DEEPSEEK_API_KEY;
+  delete process.env.DEEPSEEK_API_KEY;
+  t.after(() => { if (savedKey === undefined) delete process.env.DEEPSEEK_API_KEY; else process.env.DEEPSEEK_API_KEY = savedKey; });
+  const cases = [
+    ["deepseek", {model:"fixture",baseURL:"http://127.0.0.1:1/v1"}, "providerApiKeyMissing", "DeepSeek"],
+    ["custom_missing_configuration", {key:"fixture",baseURL:"http://127.0.0.1:1/v1"}, "providerModelMissing", "Fixture"],
+    ["custom_missing_configuration", {key:"fixture",model:"fixture"}, "providerUrlMissing", "Fixture"],
+  ];
+  for (const [provider, secret, key, name] of cases) {
+    setProviderSecretCache(provider, { ...secret, displayName:"Fixture" });
+    t.after(() => setProviderSecretCache(provider, null));
+    await assert.rejects(resolveLLMClientOptions(provider), error => {
+      assert.ok(error instanceof AppError); assert.equal(error.statusCode, 400);
+      let payload;
+      const response = { locals:{},setHeader(){},status(code){assert.equal(code,400);return this;},json(body){payload=body;} };
+      errorHandler(error, {}, response, () => {});
+      assert.equal(payload.uiMessage.key, `errors:${key}`);
+      assert.equal(payload.uiMessage.params.provider, name);
+      assert.ok(payload.error.includes(name));
+      return true;
+    });
+  }
 });

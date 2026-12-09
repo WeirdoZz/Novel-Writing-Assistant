@@ -18,6 +18,10 @@ import {
 } from "../../../prompting/prompts/novel/chapterEditor/workspaceDiagnosis.prompts";
 import { NovelCoreService } from "../NovelCoreService";
 import { NovelVolumeService } from "../volume/NovelVolumeService";
+import { readActiveManuscriptChapters } from "../../../modules/novel/manuscript/application/ManuscriptIsolation";
+import { prisma } from "../../../db/prisma";
+import { StyleBindingService } from "../../styleEngine/StyleBindingService";
+import { buildWriterStyleContractText } from "../../styleEngine/styleContractText";
 import {
   buildAnchorRangeFromParagraphBounds,
   buildCharacterStateSummary,
@@ -31,7 +35,7 @@ import {
   parseLooseTextList,
   splitParagraphsWithRanges,
   type ChapterEditorParagraph,
-} from "./chapterEditorShared";
+} from "./context";
 
 type LoadedWorkspaceNovel = NonNullable<Awaited<ReturnType<NovelCoreService["getNovelById"]>>>;
 
@@ -147,9 +151,13 @@ function normalizeSnapshotDates(snapshot: Awaited<ReturnType<NovelCoreService["g
 
 function mapDiagnosticCard(
   card: {
+    sourceIssueId?: string;
     title: string;
     problemSummary: string;
     whyItMatters: string;
+    repairGoal?: string;
+    repairApproach?: string;
+    mustPreserve?: string[];
     recommendedAction: ChapterEditorDiagnosticCard["recommendedAction"];
     recommendedScope: ChapterEditorDiagnosticCard["recommendedScope"];
     paragraphStart?: number | null;
@@ -158,14 +166,19 @@ function mapDiagnosticCard(
     sourceTags: string[];
   },
   paragraphs: ChapterEditorParagraph[],
+  sourceIssueIds: ReadonlySet<string>,
 ): ChapterEditorDiagnosticCard {
   const start = card.paragraphStart ?? null;
   const end = card.paragraphEnd ?? start;
   return {
     id: randomUUID(),
+    sourceIssueId: card.sourceIssueId && sourceIssueIds.has(card.sourceIssueId) ? card.sourceIssueId : null,
     title: card.title,
     problemSummary: card.problemSummary,
     whyItMatters: card.whyItMatters,
+    repairGoal: card.repairGoal,
+    repairApproach: card.repairApproach,
+    mustPreserve: card.mustPreserve,
     recommendedAction: card.recommendedAction,
     recommendedScope: card.recommendedScope,
     anchorRange: buildAnchorRangeFromParagraphBounds(paragraphs, start, end),
@@ -221,19 +234,24 @@ export class ChapterEditorWorkspaceService {
   ) {}
 
   async loadContext(novelId: string, chapterId: string): Promise<ChapterEditorWorkspaceContext> {
-    const [novel, volumeWorkspace, chapterPlan, auditReports, latestStateSnapshotRaw] = await Promise.all([
+    const [novel, volumeWorkspace, chapterPlan, auditReports, latestStateSnapshotRaw, resolvedStyle] = await Promise.all([
       this.core.getNovelById(novelId),
       this.volumeService.getVolumes(novelId).catch(() => null),
       this.core.getChapterPlan(novelId, chapterId).catch(() => null),
       this.core.listChapterAuditReports(novelId, chapterId).catch(() => []),
       this.core.getLatestStateSnapshot(novelId).catch(() => null),
+      new StyleBindingService().resolveForGeneration({ novelId, chapterId }).catch(() => null),
     ]);
 
     if (!novel) {
       throw new Error("小说不存在。");
     }
 
-    const chapter = novel.chapters.find((item) => item.id === chapterId);
+    const activeChapters = await readActiveManuscriptChapters(prisma as never, novelId);
+    const effectiveChapters = activeChapters
+      ? activeChapters.map(item => ({...item, chapterSummary: novel.chapters.find(row => row.id === item.id)?.chapterSummary ?? null}))
+      : novel.chapters;
+    const chapter = effectiveChapters.find((item) => item.id === chapterId);
     if (!chapter) {
       throw new Error("章节不存在。");
     }
@@ -247,9 +265,21 @@ export class ChapterEditorWorkspaceService {
     const currentVolumeChapter = volumeChapters.find((item) => item.chapterOrder === chapter.order) ?? null;
     const previousVolumeChapter = location.chapterIndex > 0 ? volumeChapters[location.chapterIndex - 1] ?? null : null;
     const nextVolumeChapter = location.chapterIndex >= 0 ? volumeChapters[location.chapterIndex + 1] ?? null : null;
-    const previousChapter = novel.chapters.find((item) => item.order === chapter.order - 1) ?? null;
-    const nextChapter = novel.chapters.find((item) => item.order === chapter.order + 1) ?? null;
-    const styleSummary = buildStyleSummary(novel);
+    const effectiveOrder = activeChapters ? effectiveChapters.findIndex((item) => item.id === chapterId) + 1 : chapter.order;
+    const previousChapter = activeChapters
+      ? effectiveChapters[effectiveOrder - 2] ?? null
+      : effectiveChapters.find((item) => item.order === chapter.order - 1) ?? null;
+    const nextChapter = activeChapters
+      ? effectiveChapters[effectiveOrder] ?? null
+      : effectiveChapters.find((item) => item.order === chapter.order + 1) ?? null;
+    const baseStyleSummary = buildStyleSummary(novel);
+    const compiledStyleContract = buildWriterStyleContractText(
+      resolvedStyle?.compiledBlocks?.contract ?? null,
+      novel.narrativePov,
+    );
+    const styleSummary = [baseStyleSummary, compiledStyleContract]
+      .filter((item) => Boolean(item && item.trim()))
+      .join("\n\n");
     const chapterSummary = buildChapterSummary(chapter, normalizedContent);
     const openAuditIssues = auditReports.flatMap((report) => report.issues.filter((issue) => issue.status === "open"));
     const activePlotThreads = buildActivePlotThreads(chapterPlan, latestStateSnapshot, location.volume);
@@ -331,6 +361,7 @@ export class ChapterEditorWorkspaceService {
             text: trimPromptText(paragraph.text),
           })),
           openIssues: context.openAuditIssues.slice(0, 8).map((issue) => ({
+            id: issue.id,
             severity: issue.severity,
             auditType: issue.auditType,
             code: issue.code,
@@ -339,12 +370,12 @@ export class ChapterEditorWorkspaceService {
           })),
         } satisfies ChapterEditorWorkspaceDiagnosisPromptInput,
         options: {
-          provider: "deepseek",
           temperature: 0.4,
         },
       });
 
-      const diagnosticCards = result.output.cards.map((card) => mapDiagnosticCard(card, context.paragraphs));
+      const sourceIssueIds = new Set(context.openAuditIssues.map((issue) => issue.id));
+      const diagnosticCards = result.output.cards.map((card) => mapDiagnosticCard(card, context.paragraphs, sourceIssueIds));
       const recommendedTask = mapRecommendedTask(result.output.recommendedTask, diagnosticCards, context.paragraphs);
 
       return {

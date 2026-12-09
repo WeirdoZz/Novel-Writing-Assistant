@@ -17,6 +17,7 @@ export interface NovelApplicationServices {
   createChapter: NovelApplicationMethod;
   updateChapter: NovelApplicationMethod;
   deleteChapter: NovelApplicationMethod;
+  setChapterProvenance: NovelApplicationMethod;
   listCharacters: NovelApplicationMethod;
   createCharacter: NovelApplicationMethod;
   updateCharacter: NovelApplicationMethod;
@@ -28,6 +29,8 @@ export interface NovelApplicationServices {
   checkCharacterAgainstWorld: NovelApplicationMethod;
   createNovelSnapshot: NovelApplicationMethod;
   listNovelSnapshots: NovelApplicationMethod;
+  listChapterSnapshots: NovelApplicationMethod;
+  getChapterSnapshot: NovelApplicationMethod;
   restoreFromSnapshot: NovelApplicationMethod;
   createOutlineStream: NovelApplicationMethod;
   createStructuredOutlineStream: NovelApplicationMethod;
@@ -68,7 +71,11 @@ export interface NovelApplicationServices {
   analyzeStorylineImpact: NovelApplicationMethod;
   previewChapterRewrite: NovelApplicationMethod;
   previewChapterAiRevision: NovelApplicationMethod;
+  previewChapterCursorContinuation: NovelApplicationMethod;
   getChapterEditorWorkspace: NovelApplicationMethod;
+  getNovelHumanStyleFeedback: NovelApplicationMethod;
+  recordNovelHumanStyleFeedback: NovelApplicationMethod;
+  removeNovelHumanStyleFeedback: NovelApplicationMethod;
   getNovelState: NovelApplicationMethod;
   getLatestStateSnapshot: NovelApplicationMethod;
   getChapterStateSnapshot: NovelApplicationMethod;
@@ -96,6 +103,7 @@ export interface NovelApplicationServices {
   listCharacterCastOptions: NovelApplicationMethod;
   generateCharacterCastOptions: NovelApplicationMethod;
   applyCharacterCastOption: NovelApplicationMethod;
+  runDeferredCharacterEnhancements: NovelApplicationMethod;
   generateSupplementalCharacters: NovelApplicationMethod;
   applySupplementalCharacter: NovelApplicationMethod;
   deleteCharacterCastOption: NovelApplicationMethod;
@@ -111,6 +119,17 @@ export interface NovelApplicationServices {
   updateCharacterDynamicState: NovelApplicationMethod;
   updateCharacterRelationStage: NovelApplicationMethod;
   rebuildCharacterDynamics: NovelApplicationMethod;
+  getCharacterMindState: NovelApplicationMethod;
+  refreshCharacterMindState: NovelApplicationMethod;
+  listCharacterInfluenceProposals: NovelApplicationMethod;
+  generateCharacterInfluenceProposals: NovelApplicationMethod;
+  acceptCharacterInfluenceProposal: NovelApplicationMethod;
+  dismissCharacterInfluenceProposal: NovelApplicationMethod;
+  getActiveCharacterDialogueSession: NovelApplicationMethod;
+  startCharacterDialogueSession: NovelApplicationMethod;
+  sendCharacterDialogueTurn: NovelApplicationMethod;
+  activateCharacterDialogueInfluence: NovelApplicationMethod;
+  dismissCharacterDialogueInfluence: NovelApplicationMethod;
 }
 
 export const novelApplicationServiceMethodNames = [
@@ -123,6 +142,7 @@ export const novelApplicationServiceMethodNames = [
   "createChapter",
   "updateChapter",
   "deleteChapter",
+  "setChapterProvenance",
   "listCharacters",
   "createCharacter",
   "updateCharacter",
@@ -174,7 +194,11 @@ export const novelApplicationServiceMethodNames = [
   "analyzeStorylineImpact",
   "previewChapterRewrite",
   "previewChapterAiRevision",
+  "previewChapterCursorContinuation",
   "getChapterEditorWorkspace",
+  "getNovelHumanStyleFeedback",
+  "recordNovelHumanStyleFeedback",
+  "removeNovelHumanStyleFeedback",
   "getNovelState",
   "getLatestStateSnapshot",
   "getChapterStateSnapshot",
@@ -202,6 +226,7 @@ export const novelApplicationServiceMethodNames = [
   "listCharacterCastOptions",
   "generateCharacterCastOptions",
   "applyCharacterCastOption",
+  "runDeferredCharacterEnhancements",
   "generateSupplementalCharacters",
   "applySupplementalCharacter",
   "deleteCharacterCastOption",
@@ -217,4 +242,15 @@ export const novelApplicationServiceMethodNames = [
   "updateCharacterDynamicState",
   "updateCharacterRelationStage",
   "rebuildCharacterDynamics",
+  "getCharacterMindState",
+  "refreshCharacterMindState",
+  "listCharacterInfluenceProposals",
+  "generateCharacterInfluenceProposals",
+  "acceptCharacterInfluenceProposal",
+  "dismissCharacterInfluenceProposal",
+  "getActiveCharacterDialogueSession",
+  "startCharacterDialogueSession",
+  "sendCharacterDialogueTurn",
+  "activateCharacterDialogueInfluence",
+  "dismissCharacterDialogueInfluence",
 ] as const satisfies readonly (keyof NovelApplicationServices)[];

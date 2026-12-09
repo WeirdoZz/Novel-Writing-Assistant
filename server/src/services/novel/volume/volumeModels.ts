@@ -1,5 +1,8 @@
+import type { VolumeChapterListProgress } from "@ai-novel/shared/types/volumePlanning";
 import type { LLMProvider } from "@ai-novel/shared/types/llm";
-import type { ChapterTaskSheetQualityMode } from "@ai-novel/shared/types/chapterTaskSheetQuality";
+import type { ChapterTaskSheetQualityMode, ChapterTaskSheetQualityGateResult, AiChapterTaskSheetQualityAssessment } from "@ai-novel/shared/types/chapterTaskSheetQuality";
+import type { DirectorCompletionProfile } from "@ai-novel/shared/types/directorCompletion";
+import type { CreativeCarryoverContract } from "@ai-novel/shared/types/creativeCarryoverContract";
 import type {
   VolumeChapterListGenerationMode,
   VolumeBeatSheet,
@@ -14,9 +17,12 @@ import type {
   VolumeStrategyPlan,
   VolumePlanVersion,
   VolumePlanVersionSummary,
+  WritingLanguage,
 } from "@ai-novel/shared/types/novel";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../../../db/prisma";
+import type { runStructuredPrompt } from "../../../prompting/core/promptRunner";
+import type { ChapterTaskSheetSemanticAssessor } from "./ChapterTaskSheetQualityGateService";
 
 export type ChapterDetailMode = "purpose" | "boundary" | "task_sheet";
 export type VolumeGenerationPhase = "load_context" | "prompt";
@@ -24,6 +30,7 @@ export type VolumeGenerationPhase = "load_context" | "prompt";
 export interface VolumeGenerationPhaseEvent {
   scope: VolumeGenerationScope;
   phase: VolumeGenerationPhase;
+  chapterProgress?: VolumeChapterListProgress;
   label: string;
 }
 
@@ -50,6 +57,9 @@ export interface VolumeWorkspace {
 }
 
 export interface VolumeGenerationNovel {
+  confirmedCast?: import("@ai-novel/shared/types/director/castReview/discussion").ConfirmedCastMember[];
+  creativeCarryoverContract?: CreativeCarryoverContract | null;
+  writingLanguage?: WritingLanguage;
   title: string;
   description: string | null;
   targetAudience: string | null;
@@ -58,6 +68,7 @@ export interface VolumeGenerationNovel {
   first30ChapterPromise: string | null;
   commercialTagsJson: string | null;
   estimatedChapterCount: number | null;
+  completionProfile?: DirectorCompletionProfile;
   narrativePov: string | null;
   pacePreference: string | null;
   emotionIntensity: string | null;
@@ -66,17 +77,45 @@ export interface VolumeGenerationNovel {
     name: string;
   } | null;
   characters: Array<{
+    id?: string;
     name: string;
     role: string;
+    castRole?: string | null;
     currentGoal: string | null;
     currentState: string | null;
   }>;
 }
 
 export interface VolumeGenerateOptions {
+  confirmedCast?: VolumeGenerationNovel["confirmedCast"];
+  /** Chapter-detail callers can own request accounting and persistence without replacing planning rules. */
+  chapterContractPorts?: {
+    invokePrompt?: typeof runStructuredPrompt;
+    semanticAssessor?: ChapterTaskSheetSemanticAssessor;
+  };
+  /** Explicit author revision; automatic recovery can still reuse saved contracts. */
+  forceRegenerate?: boolean;
+  /** Bounds autopilot semantic repair regeneration rounds inside chapter contract generation (default 1). */
+  maxQualityRepairAttempts?: number;
+  onChapterTaskSheetQuality?: (event: {
+    chapterId: string; chapterOrder: number;
+    result: ChapterTaskSheetQualityGateResult;
+    assessment?: AiChapterTaskSheetQualityAssessment;
+  }) => void | Promise<void>;
+  /**
+   * Fired when a finished chapter list is accepted with a marginal
+   * chapter-title concentration finding, so the caller can record it as
+   * quality debt instead of failing the whole generation.
+   */
+  onChapterTitleDiversityDebt?: (event: {
+    volumeId: string;
+    issue: string;
+    chapterOrder: number;
+  }) => void | Promise<void>;
   provider?: LLMProvider;
   model?: string;
   temperature?: number;
+  writingLanguage?: WritingLanguage;
   guidance?: string;
   scope?: VolumeGenerationScopeInput;
   generationMode?: VolumeChapterListGenerationMode;
@@ -87,12 +126,15 @@ export interface VolumeGenerateOptions {
   estimatedChapterCount?: number;
   userPreferredVolumeCount?: number;
   respectExistingVolumeCount?: boolean;
+  /** Used by rolling production to add future volume skeletons without touching completed volumes. */
+  skeletonVolumeCount?: number;
   draftVolumes?: unknown;
   draftWorkspace?: unknown;
   taskId?: string;
   entrypoint?: string;
   chapterTaskSheetQualityMode?: ChapterTaskSheetQualityMode;
   signal?: AbortSignal;
+  /** false keeps both intermediate and final candidates in memory until the owning adapter saves them. */
   persistIntermediateDocuments?: boolean;
   onPhaseStart?: (event: VolumeGenerationPhaseEvent) => void | Promise<void>;
   onIntermediateDocument?: (event: VolumeIntermediateDocumentEvent) => void | Promise<void>;
@@ -117,6 +159,7 @@ export interface VolumeSyncInput {
   volumes: unknown;
   preserveContent?: boolean;
   applyDeletes?: boolean;
+  allowIncompleteExecutionContracts?: boolean;
   executionContractChapterRange?: {
     startOrder: number;
     endOrder: number;
@@ -180,6 +223,11 @@ export function mapVolumeRow(row: VolumeRow): VolumePlan {
       endingState: null,
       nextChapterEntryState: null,
       conflictLevel: chapter.conflictLevel,
+      conflictLevelSource: chapter.conflictLevelSource === "user"
+        ? "user"
+        : chapter.conflictLevelSource === "ai"
+          ? "ai"
+          : null,
       revealLevel: chapter.revealLevel,
       targetWordCount: chapter.targetWordCount,
       mustAvoid: chapter.mustAvoid,

@@ -1,6 +1,8 @@
 import { HumanMessage, SystemMessage } from "@langchain/core/messages";
+import { formatModelError } from "@ai-novel/shared/errors";
 import { z } from "zod";
-import type { LLMProvider } from "@ai-novel/shared/types/llm";
+import { prisma } from "../db/prisma";
+import type { LLMProvider, ProviderAuthMode } from "@ai-novel/shared/types/llm";
 import type {
   ModelRouteRequestProtocol,
   ModelRouteStructuredResponseFormat,
@@ -11,12 +13,15 @@ import {
   MODEL_ROUTE_TASK_TYPES,
   resolveModel,
   toStructuredOutputStrategy,
-  upsertModelRouteConfig,
 } from "./modelRouter";
 import { invokeStructuredLlmDetailed, summarizeStructuredOutputFailure } from "./structuredInvoke";
+import { describeOllamaConnectionError } from "../platform/llm/diagnostics/ollamaConnection";
+import { withRequiredLlmOutputLimit } from "../platform/llm/execution";
+import { toText } from "../services/novel/novelP0Utils";
 import {
   resolveStructuredOutputProfile,
   selectStructuredOutputStrategy,
+  structuredStrategySequence,
   type StructuredOutputStrategy,
 } from "./structuredOutput";
 
@@ -52,10 +57,15 @@ export interface LLMConnectivityStatus extends ConnectivityProbeStatus {
 }
 
 export interface ModelRouteConnectivityStatus extends LLMConnectivityStatus {
+  testedProtocol: ModelRouteRequestProtocol;
+  testedFormat: ModelRouteStructuredResponseFormat;
+  recommendation: { requestProtocol: ModelRouteRequestProtocol; structuredResponseFormat: ModelRouteStructuredResponseFormat } | null;
   taskType: ModelRouteTaskType;
 }
 
 function toErrorMessage(error: unknown): string {
+  const explanation = formatModelError(error);
+  if (explanation) return explanation;
   if (error instanceof Error && error.message.trim()) {
     return error.message.trim();
   }
@@ -73,6 +83,7 @@ function getStructuredFormatCandidates(input: {
   provider: LLMProvider;
   model?: string;
   baseURL?: string;
+  authMode?: ProviderAuthMode;
   requestProtocol: ModelRouteRequestProtocol;
   preferred?: ModelRouteStructuredResponseFormat;
 }): ModelRouteStructuredResponseFormat[] {
@@ -86,14 +97,9 @@ function getStructuredFormatCandidates(input: {
     requestProtocol: input.requestProtocol,
     executionMode: "structured",
   });
-  const profileFirst = selectStructuredOutputStrategy(profile, STRUCTURED_PROBE_SCHEMA);
-  const fallbackOrder: StructuredOutputStrategy[] = profileFirst === "json_schema"
-    ? ["json_schema", "json_object", "prompt_json"]
-    : profileFirst === "json_object"
-      ? ["json_object", "prompt_json", "json_schema"]
-      : ["prompt_json", "json_object", "json_schema"];
+  const fallbackOrder = structuredStrategySequence(profile, STRUCTURED_PROBE_SCHEMA);
   const preferred = input.preferred;
-  if (preferred === "json_schema" || preferred === "json_object" || preferred === "prompt_json") {
+  if (preferred === "json_schema" || preferred === "json_object" || preferred === "tool_calling" || preferred === "prompt_json") {
     return [preferred, ...fallbackOrder].filter((value, index, array) => array.indexOf(value) === index);
   }
   return fallbackOrder;
@@ -104,12 +110,14 @@ async function testPlainConnection(input: {
   model?: string;
   apiKey?: string;
   baseURL?: string;
+  authMode?: ProviderAuthMode;
   requestProtocol?: ModelRouteRequestProtocol;
 }): Promise<LLMConnectivityStatus> {
   try {
     const resolved = await resolveLLMClientOptions(input.provider, {
       apiKey: input.apiKey,
       baseURL: input.baseURL,
+      authMode: input.authMode,
       model: input.model,
       temperature: 0.1,
       maxTokens: 16,
@@ -118,13 +126,19 @@ async function testPlainConnection(input: {
     const llm = await getLLM(input.provider, {
       apiKey: input.apiKey,
       baseURL: input.baseURL,
+      authMode: input.authMode,
       model: resolved.model,
       temperature: 0.1,
       maxTokens: 16,
       requestProtocol: resolved.requestProtocol,
     });
     const start = Date.now();
-    await llm.invoke([new HumanMessage("请只回复 ok")]);
+    const stream = await llm.stream([new HumanMessage("请只回复 ok")]);
+    let content = "";
+    for await (const chunk of stream) content += toText(chunk.content);
+    if (!content.trim()) {
+      throw new Error("模型连接已建立，但返回了空正文，无法确认渠道可用。请检查渠道协议、模型能力及思考设置。");
+    }
     const plain = {
       ok: true,
       latency: Date.now() - start,
@@ -145,7 +159,7 @@ async function testPlainConnection(input: {
     const plain = {
       ok: false,
       latency: null,
-      error: toErrorMessage(error),
+      error: describeOllamaConnectionError(input.provider, error) ?? toErrorMessage(error),
       requestProtocol: input.requestProtocol ?? null,
     };
     return {
@@ -166,26 +180,29 @@ async function testStructuredConnection(input: {
   model?: string;
   apiKey?: string;
   baseURL?: string;
+  authMode?: ProviderAuthMode;
   requestProtocol?: ModelRouteRequestProtocol;
   structuredResponseFormat?: ModelRouteStructuredResponseFormat;
 }): Promise<LLMConnectivityStatus> {
-  const resolved = await resolveLLMClientOptions(input.provider, {
-    apiKey: input.apiKey,
-    baseURL: input.baseURL,
-    model: input.model,
-    temperature: 0.2,
-    maxTokens: 256,
-    requestProtocol: input.requestProtocol,
-    structuredStrategy: toStructuredOutputStrategy(input.structuredResponseFormat ?? "auto") ?? undefined,
-    executionMode: "plain",
-  });
   try {
+    const resolved = await resolveLLMClientOptions(input.provider, {
+      apiKey: input.apiKey,
+      baseURL: input.baseURL,
+      authMode: input.authMode,
+      model: input.model,
+      temperature: 0.2,
+      maxTokens: 256,
+      requestProtocol: input.requestProtocol,
+      structuredStrategy: toStructuredOutputStrategy(input.structuredResponseFormat ?? "auto") ?? undefined,
+      executionMode: "plain",
+    });
     const startedAt = Date.now();
     const result = await invokeStructuredLlmDetailed({
       provider: resolved.provider,
       model: resolved.model,
       apiKey: input.apiKey,
       baseURL: input.baseURL ?? resolved.baseURL,
+      authMode: input.authMode ?? resolved.authMode,
       temperature: 0.2,
       maxTokens: 256,
       taskType: "planner",
@@ -232,8 +249,8 @@ async function testStructuredConnection(input: {
     const structured: StructuredConnectivityProbeStatus = {
       ok: false,
       latency: null,
-      error: toErrorMessage(error),
-      requestProtocol: input.requestProtocol ?? resolved.requestProtocol,
+      error: describeOllamaConnectionError(input.provider, error) ?? toErrorMessage(error),
+      requestProtocol: input.requestProtocol ?? null,
       strategy: null,
       reasoningForcedOff: false,
       fallbackAvailable: false,
@@ -244,8 +261,8 @@ async function testStructuredConnection(input: {
       profileFamily: null,
     };
     return {
-      provider: resolved.provider,
-      model: resolved.model,
+      provider: input.provider,
+      model: input.model?.trim() ?? "",
       ok: structured.ok,
       latency: structured.latency,
       error: structured.error,
@@ -287,6 +304,7 @@ async function testConnection(input: {
   model?: string;
   apiKey?: string;
   baseURL?: string;
+  authMode?: ProviderAuthMode;
   probeMode?: ConnectivityProbeMode;
   requestProtocol?: ModelRouteRequestProtocol;
   structuredResponseFormat?: ModelRouteStructuredResponseFormat;
@@ -296,7 +314,8 @@ async function testConnection(input: {
   let structured: LLMConnectivityStatus | null = null;
   if (probeMode === "plain" || probeMode === "both") {
     for (const requestProtocol of getProtocolCandidates(input.requestProtocol)) {
-      plain = await testPlainConnection({ ...input, requestProtocol });
+      const result = await withRequiredLlmOutputLimit(() => testPlainConnection({ ...input, requestProtocol }));
+      if (!plain || result.ok) plain = result;
       if (plain.ok) {
         break;
       }
@@ -311,7 +330,8 @@ async function testConnection(input: {
         requestProtocol,
         preferred: input.structuredResponseFormat,
       })) {
-        structured = await testStructuredConnection({ ...input, requestProtocol, structuredResponseFormat });
+        const result = await withRequiredLlmOutputLimit(() => testStructuredConnection({ ...input, requestProtocol, structuredResponseFormat }));
+        if (!structured || result.ok) structured = result;
         if (structured.ok) {
           break;
         }
@@ -329,10 +349,19 @@ async function testConnection(input: {
   });
 }
 
-async function testModelRoutes(taskTypes: readonly ModelRouteTaskType[] = MODEL_ROUTE_TASK_TYPES): Promise<{
+interface ModelRouteReport {
   testedAt: string;
   statuses: ModelRouteConnectivityStatus[];
-}> {
+}
+
+const reportKey = "llm.modelRoutes.lastConnectivityReport";
+
+async function getModelRouteReport(): Promise<ModelRouteReport | null> {
+  const row = await prisma.appSetting.findUnique({ where: { key: reportKey } });
+  return row ? JSON.parse(row.value) as ModelRouteReport : null;
+}
+
+async function testModelRoutes(taskTypes: readonly ModelRouteTaskType[] = MODEL_ROUTE_TASK_TYPES): Promise<ModelRouteReport> {
   const resolvedRoutes = await Promise.all(taskTypes.map(async (taskType) => ({
     taskType,
     ...(await resolveModel(taskType)),
@@ -373,20 +402,15 @@ async function testModelRoutes(taskTypes: readonly ModelRouteTaskType[] = MODEL_
     )
       ? result.structured.strategy
       : route.structuredResponseFormat;
-    const shouldPersistProbeResult = result.structured?.ok === true
-      && (effectiveProtocol !== route.requestProtocol || effectiveFormat !== route.structuredResponseFormat);
-    if (shouldPersistProbeResult) {
-      await upsertModelRouteConfig(route.taskType, {
-        provider: route.provider,
-        model: route.model,
-        temperature: route.temperature,
-        maxTokens: route.maxTokens,
-        requestProtocol: effectiveProtocol,
-        structuredResponseFormat: effectiveFormat,
-      });
-    }
+    const recommendation = result.structured?.ok && !result.structured.fallbackUsed
+      && (effectiveProtocol !== route.requestProtocol || effectiveFormat !== route.structuredResponseFormat)
+      ? { requestProtocol: effectiveProtocol, structuredResponseFormat: effectiveFormat }
+      : null;
     return {
       taskType: route.taskType,
+      testedProtocol: route.requestProtocol,
+      testedFormat: route.structuredResponseFormat,
+      recommendation,
       provider: route.provider,
       model: route.model,
       ok: result.ok,
@@ -398,13 +422,14 @@ async function testModelRoutes(taskTypes: readonly ModelRouteTaskType[] = MODEL_
     };
   }));
 
-  return {
-    testedAt: new Date().toISOString(),
-    statuses,
-  };
+  const report = { testedAt: new Date().toISOString(), statuses };
+  const value = JSON.stringify(report);
+  await prisma.appSetting.upsert({ where: { key: reportKey }, create: { key: reportKey, value }, update: { value } });
+  return report;
 }
 
 export const llmConnectivityService = {
   testConnection,
+  getModelRouteReport,
   testModelRoutes,
 };

@@ -8,12 +8,15 @@ import {
   openDesktopLogsDirectory,
   restartDesktopApp,
   quitAndInstallDesktopUpdate,
+  bundleDesktopLogs,
   type DesktopBootstrapSnapshot,
   type DesktopUpdaterSnapshot,
   useDesktopUpdater,
 } from "@/lib/desktop";
 import { cn } from "@/lib/utils";
 import DesktopBrandMark from "./DesktopBrandMark";
+import LanguageSelect from "@/components/i18n/LanguageSelect";
+import { formatDateTime, i18n, useTranslation } from "@/i18n";
 
 interface DesktopBootstrapShellProps {
   snapshot: DesktopBootstrapSnapshot;
@@ -21,115 +24,70 @@ interface DesktopBootstrapShellProps {
 }
 
 function resolveStateLabel(snapshot: DesktopBootstrapSnapshot): string {
-  switch (snapshot.state) {
-    case "launching":
-      return "准备中";
-    case "starting-server":
-      return "启动本地引擎";
-    case "loading-ui":
-      return "加载工作区";
-    case "ready":
-      return "已就绪";
-    case "error":
-      return "启动受阻";
-    default:
-      return snapshot.state;
-  }
+  return i18n.t(`states.${snapshot.state}`, {ns: "desktop"});
 }
 
 function resolveStageLabel(snapshot: DesktopBootstrapSnapshot): string {
   switch (snapshot.stage) {
     case "launching":
-      return "准备启动";
+      return i18n.t("stages.launching", {ns: "desktop"});
     case "app-ready":
-      return "应用已就绪";
+      return i18n.t("stages.app-ready", {ns: "desktop"});
     case "splash-shown":
-      return "启动页已显示";
+      return i18n.t("stages.splash-shown", {ns: "desktop"});
     case "server-starting":
-      return "本地服务启动中";
+      return i18n.t("stages.server-starting", {ns: "desktop"});
     case "server-healthy":
-      return "本地服务已就绪";
+      return i18n.t("stages.server-healthy", {ns: "desktop"});
     case "renderer-ready":
-      return "界面已准备";
+      return i18n.t("stages.renderer-ready", {ns: "desktop"});
     case "main-window-shown":
-      return "主窗口已显示";
+      return i18n.t("stages.main-window-shown", {ns: "desktop"});
     case "error":
-      return "启动失败";
+      return i18n.t("stages.error", {ns: "desktop"});
     default:
       return snapshot.stage;
   }
 }
 
 function resolveProgressHint(snapshot: DesktopBootstrapSnapshot): string {
-  switch (snapshot.state) {
-    case "launching":
-      return "正在准备桌面运行时和启动资源。";
-    case "starting-server":
-      return "桌面版需要先拉起本地服务，随后才会进入主工作区。";
-    case "loading-ui":
-      return "本地服务已经可用，正在切入主工作台。";
-    case "ready":
-      return "启动链路已经完成。";
-    case "error":
-      return "启动过程中遇到问题，建议先查看日志再重试。";
-    default:
-      return snapshot.detail;
-  }
+  return i18n.t(`hints.${snapshot.state}`, {ns: "desktop"});
 }
 
 function resolveUpdaterStatusLabel(status: DesktopUpdaterSnapshot["status"]): string {
-  switch (status) {
-    case "disabled":
-      return "不可用";
-    case "idle":
-      return "待检查";
-    case "checking":
-      return "检查中";
-    case "update-available":
-      return "发现更新";
-    case "downloading":
-      return "下载中";
-    case "downloaded":
-      return "待安装";
-    case "not-available":
-      return "无需更新";
-    case "error":
-      return "检查失败";
-    default:
-      return status;
-  }
+  return i18n.t(`updateStates.${status}`, {ns: "desktop"});
 }
 
 function resolveUpdaterHint(updater: DesktopUpdaterSnapshot, bootstrapState: DesktopBootstrapSnapshot["state"]): string {
   if (!updater.isSupported) {
     if (updater.isPortable) {
-      return "便携版需要下载新版安装包后手动替换。";
+      return i18n.t("portableHint", {ns: "desktop"});
     }
 
     if (!updater.isPackaged) {
-      return "开发运行不会连接发布更新通道，打包安装版会自动检查桌面版本。";
+      return i18n.t("developmentHint", {ns: "desktop"});
     }
 
-    return updater.message;
+    return updater.message || i18n.t("updateUnavailable", {ns: "desktop"});
   }
 
   switch (updater.status) {
     case "idle":
       return bootstrapState === "error"
-        ? "启动受阻时会同步检查桌面版本，方便先安装可用修复。"
-        : "进入工作区前会检查桌面版本，有可用版本时会在这里提示。";
+        ? i18n.t("startupRecoveryHint", {ns: "desktop"})
+        : i18n.t("updateIdleHint", {ns: "desktop"});
     case "checking":
-      return "版本检查中，有可用版本时会提示下载。";
+      return i18n.t("updateCheckingHint", {ns: "desktop"});
     case "update-available":
-      return `桌面版 ${updater.availableVersion ?? "新版本"} 可用，建议先下载更新包。`;
+      return i18n.t("updateAvailableHint", {ns: "desktop", version: updater.availableVersion ?? i18n.t("newVersion", {ns: "desktop"})});
     case "downloading":
-      return "更新包下载中，请保持应用打开。";
+      return i18n.t("updateDownloadingHint", {ns: "desktop"});
     case "downloaded":
-      return "更新包已下载，重启应用后完成安装。";
+      return i18n.t("updateDownloadedHint", {ns: "desktop"});
     case "not-available":
-      return "本机安装版本与发布通道保持同步。";
+      return i18n.t("updateCurrentHint", {ns: "desktop"});
     case "error":
-      return updater.message || "版本检查失败，可以稍后重试。";
+      return updater.message || i18n.t("updateFailedHint", {ns: "desktop"});
     default:
       return updater.message;
   }
@@ -145,12 +103,13 @@ function formatSnapshotTime(value: string): string {
     return value;
   }
 
-  return parsed.toLocaleString("zh-CN", {
+  return formatDateTime(parsed, {
     hour12: false,
   });
 }
 
 function DesktopBootstrapUpdatePanel({ snapshot }: { snapshot: DesktopBootstrapSnapshot }) {
+  const { t } = useTranslation(["desktop", "common"]);
   const updater = useDesktopUpdater();
   const didRequestStartupCheckRef = useRef(false);
   const [isBusy, setIsBusy] = useState(false);
@@ -199,41 +158,41 @@ function DesktopBootstrapUpdatePanel({ snapshot }: { snapshot: DesktopBootstrapS
       className={cn(
         "rounded-3xl border p-5",
         isPromptingUpdate
-          ? "border-amber-300/70 bg-amber-300/10"
-          : "border-slate-800 bg-slate-900/70",
+          ? "border-warning/45 bg-warning/10"
+          : "border-border/60 bg-background/55",
       )}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="text-xs font-medium uppercase tracking-[0.2em] text-slate-400">版本检查</div>
+        <div className="text-xs font-medium uppercase tracking-[0.2em] text-muted-foreground">{t("versionCheck")}</div>
         <Badge
           variant="outline"
           className={cn(
-            "border-slate-600 bg-slate-950/60 text-slate-100",
-            isPromptingUpdate ? "border-amber-300/80 bg-amber-300/15 text-amber-100" : null,
+            "border-border bg-muted/60 text-foreground",
+            isPromptingUpdate ? "border-warning/50 bg-warning/10 text-warning" : null,
           )}
         >
           {resolveUpdaterStatusLabel(updater.status)}
         </Badge>
       </div>
 
-      <div className="mt-3 grid gap-2 text-sm text-slate-300">
+      <div className="mt-3 grid gap-2 text-sm text-muted-foreground">
         <div className="flex items-center justify-between gap-3">
-          <span>本机版本</span>
-          <span className="font-medium text-slate-100">{updater.currentVersion}</span>
+          <span>{t("currentVersion")}</span>
+          <span className="font-medium text-foreground">{updater.currentVersion}</span>
         </div>
         <div className="flex items-center justify-between gap-3">
-          <span>可用版本</span>
-          <span className="font-medium text-slate-100">{updater.availableVersion ?? "-"}</span>
+          <span>{t("availableVersion")}</span>
+          <span className="font-medium text-foreground">{updater.availableVersion ?? "-"}</span>
         </div>
-        <div className="flex items-center justify-between gap-3 text-slate-400">
-          <span>检查时间</span>
-          <span className="font-medium text-slate-200">{formatSnapshotTime(updater.lastCheckedAt ?? "")}</span>
+        <div className="flex items-center justify-between gap-3 text-muted-foreground">
+          <span>{t("checkedAt")}</span>
+          <span className="font-medium text-foreground">{formatSnapshotTime(updater.lastCheckedAt ?? "")}</span>
         </div>
       </div>
 
-      <div className="mt-3 rounded-2xl border border-slate-800 bg-slate-950/60 px-4 py-3 text-sm leading-6 text-slate-300">
+      <div className="mt-3 rounded-xl border border-border/60 bg-muted/35 px-4 py-3 text-sm leading-6 text-muted-foreground">
         {resolveUpdaterHint(updater, snapshot.state)}
-        {typeof updater.progressPercent === "number" ? ` 下载进度 ${Math.round(updater.progressPercent)}%。` : ""}
+        {typeof updater.progressPercent === "number" ? <> {t("downloadProgress", {percent: Math.round(updater.progressPercent)})}</> : null}
       </div>
 
       <div className="mt-4 flex flex-wrap gap-3">
@@ -242,36 +201,36 @@ function DesktopBootstrapUpdatePanel({ snapshot }: { snapshot: DesktopBootstrapS
             type="button"
             size="sm"
             variant="outline"
-            className="border-slate-600 bg-slate-800 text-slate-100 hover:bg-slate-700 hover:text-white"
+            className="border-border bg-background text-foreground hover:bg-muted"
             disabled={isBusy || updater.status === "checking"}
             onClick={() => void runUpdaterAction("check")}
           >
             <RefreshCw className={cn("h-4 w-4", updater.status === "checking" ? "animate-spin" : null)} aria-hidden="true" />
-            {updater.status === "checking" ? "检查中" : updater.status === "error" || updater.status === "not-available" ? "重新检查" : "检查更新"}
+            {updater.status === "checking" ? t("updateStates.checking") : updater.status === "error" || updater.status === "not-available" ? t("common:recheck") : t("checkUpdates")}
           </Button>
         ) : null}
         {showDownloadButton ? (
           <Button
             type="button"
             size="sm"
-            className="bg-amber-300 text-slate-950 hover:bg-amber-200"
+            className="bg-warning text-warning-foreground hover:bg-warning/90"
             disabled={isBusy || isCheckingOrDownloading}
             onClick={() => void runUpdaterAction("check")}
           >
             <Download className="h-4 w-4" aria-hidden="true" />
-            下载更新
+            {t("downloadUpdate")}
           </Button>
         ) : null}
         {showInstallButton ? (
           <Button
             type="button"
             size="sm"
-            className="bg-cyan-400 text-slate-950 hover:bg-cyan-300"
+            className="bg-primary text-primary-foreground hover:bg-primary/90"
             disabled={isBusy || !updater.canInstall}
             onClick={() => void runUpdaterAction("install")}
           >
             <RotateCw className="h-4 w-4" aria-hidden="true" />
-            重启安装
+            {t("restartInstall")}
           </Button>
         ) : null}
       </div>
@@ -280,99 +239,69 @@ function DesktopBootstrapUpdatePanel({ snapshot }: { snapshot: DesktopBootstrapS
 }
 
 export default function DesktopBootstrapShell({ snapshot, overlay = false }: DesktopBootstrapShellProps) {
+  const { t } = useTranslation(["desktop", "navigation"]);
   const surfaceClassName = overlay
     ? "bg-background/88 backdrop-blur-xl"
-    : "bg-[radial-gradient(circle_at_top_left,rgba(59,130,246,0.18),transparent_42%),radial-gradient(circle_at_bottom_right,rgba(245,158,11,0.16),transparent_38%),linear-gradient(145deg,#08101f_0%,#122033_55%,#101d2e_100%)]";
+    : "bg-[radial-gradient(circle_at_18%_18%,hsl(var(--info)/0.22),transparent_34%),radial-gradient(circle_at_88%_82%,hsl(var(--primary)/0.18),transparent_38%),hsl(var(--background))]";
 
   return (
-    <div className={cn("fixed inset-0 z-[90] flex items-center justify-center px-6 py-8", surfaceClassName)}>
-      <div className="w-full max-w-3xl overflow-hidden rounded-[30px] border border-slate-700/50 bg-slate-950/82 text-slate-50 shadow-[0_24px_90px_rgba(2,6,23,0.5)]">
-        <div className="grid gap-0 lg:grid-cols-[1.15fr_0.85fr]">
-          <section className="space-y-6 border-b border-slate-800/80 px-8 py-8 lg:border-b-0 lg:border-r">
-            <div className="flex items-center gap-4">
-              <DesktopBrandMark className="h-20 w-20" />
-              <div className="space-y-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Badge className="bg-cyan-500/20 text-cyan-100 hover:bg-cyan-500/20">
-                    桌面版 Beta
-                  </Badge>
-                  <Badge variant="outline" className="border-slate-600 bg-slate-900/70 text-slate-100">
-                    {resolveStageLabel(snapshot)}
-                  </Badge>
+    <div className={cn("fixed inset-0 z-[90] flex items-center justify-center overflow-y-auto px-5 py-6 sm:px-8", surfaceClassName)}>
+      <div className="relative w-full max-w-5xl overflow-hidden rounded-[32px] border border-border/70 bg-card/88 text-card-foreground shadow-[0_32px_120px_-48px_hsl(var(--foreground)/0.55)] backdrop-blur-2xl">
+        <div className="pointer-events-none absolute -right-24 -top-28 h-80 w-80 rounded-full bg-info/15 blur-3xl" />
+        <div className="pointer-events-none absolute -bottom-32 left-1/3 h-72 w-72 rounded-full bg-primary/10 blur-3xl" />
+        <div className="relative grid gap-0 lg:grid-cols-[minmax(0,1.2fr)_minmax(300px,0.8fr)]">
+          <section className="flex min-h-[420px] flex-col justify-between border-b border-border/60 px-7 py-8 sm:px-10 sm:py-10 lg:border-b-0 lg:border-r">
+            <div>
+              <div className="flex items-start justify-between gap-6">
+                <div className="flex items-center gap-4">
+                  <div className="rounded-[24px] bg-primary/10 p-2 ring-1 ring-primary/20"><DesktopBrandMark className="h-16 w-16" /></div>
+                  <div>
+                    <div className="text-xs font-medium uppercase tracking-[0.24em] text-info">BIZ NOVEL STUDIO</div>
+                    <h1 className="mt-2 text-2xl font-semibold tracking-tight sm:text-3xl">{t("navigation:brand")}</h1>
+                  </div>
                 </div>
-                <h1 className="text-3xl font-semibold tracking-tight">AI 小说创作工作台</h1>
+                <div className="flex flex-wrap items-center justify-end gap-2"><LanguageSelect compact /><Badge variant="outline" className="hidden border-info/30 bg-info/10 text-info sm:inline-flex">{t("editionStage", {stage: resolveStageLabel(snapshot)})}</Badge></div>
+              </div>
+
+              <div className="mt-20 max-w-xl">
+                <div className="flex items-center gap-2 text-sm font-medium text-info"><span className="h-2 w-2 animate-pulse rounded-full bg-info" />{resolveStateLabel(snapshot)}</div>
+                <h2 className="mt-4 text-4xl font-semibold leading-tight tracking-[-0.04em] sm:text-5xl">{t(`titles.${snapshot.state}`)}</h2>
+                <p className="mt-5 max-w-lg text-sm leading-7 text-muted-foreground">{snapshot.state === "error" ? snapshot.detail : resolveProgressHint(snapshot)}</p>
               </div>
             </div>
 
-            <div className="space-y-3">
-              <h2 className="text-2xl font-semibold tracking-tight">{snapshot.title}</h2>
-              <p className="max-w-xl text-sm leading-7 text-slate-300">{snapshot.detail}</p>
-            </div>
-
-            <div className="space-y-3">
-              <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
-                {snapshot.state === "error" ? (
-                  <span className="block h-full w-full rounded-full bg-rose-400" />
-                ) : (
-                  <span className="block h-full w-1/2 animate-[desktop-shell-progress_1.4s_ease-in-out_infinite] rounded-full bg-[linear-gradient(90deg,#76e5ff_0%,#f6b24c_100%)]" />
-                )}
+            <div className="mt-12 space-y-3">
+              <div className="flex items-center justify-between text-xs text-muted-foreground"><span>{t("connectingWorkspace")}</span><span>{resolveStageLabel(snapshot)}</span></div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                {snapshot.state === "error" ? <span className="block h-full w-full rounded-full bg-destructive" /> : <span className="block h-full w-1/2 animate-[desktop-shell-progress_1.4s_ease-in-out_infinite] rounded-full bg-[linear-gradient(90deg,hsl(var(--info)),hsl(var(--primary)))]" />}
               </div>
-              <div className="rounded-2xl border border-slate-800 bg-slate-900/70 px-4 py-4 text-sm leading-6 text-slate-300">
-                这个页面只会在桌面版启动时短暂出现，用来承接本地服务启动，避免先看到白屏或空白窗口。
-              </div>
+              <p className="text-xs leading-5 text-muted-foreground">{t("startupHint")}</p>
             </div>
           </section>
 
-          <section className="space-y-5 px-8 py-8">
-            <div className="rounded-3xl border border-slate-800 bg-slate-900/70 p-5">
-              <div className="text-xs font-medium uppercase tracking-[0.2em] text-slate-400">当前进度</div>
-              <div className="mt-3 space-y-3 text-sm text-slate-200">
-                <div className="flex items-center justify-between gap-3">
-                  <span>状态</span>
-                  <span className="font-medium">{resolveStateLabel(snapshot)}</span>
-                </div>
-                <div className="rounded-2xl border border-slate-800 bg-slate-950/60 px-4 py-3 text-slate-300">
-                  {resolveProgressHint(snapshot)}
-                </div>
-                <div className="flex items-center justify-between gap-3 text-slate-400">
-                  <span>最近更新</span>
-                  <span className="font-medium text-slate-200">{formatSnapshotTime(snapshot.updatedAt)}</span>
-                </div>
+          <section className="space-y-4 bg-muted/20 px-7 py-8 sm:px-8 sm:py-10">
+            <div className="rounded-2xl border border-border/60 bg-background/55 p-5">
+              <div className="text-xs font-medium uppercase tracking-[0.2em] text-muted-foreground">{t("startupStatus")}</div>
+              <div className="mt-4 space-y-3 text-sm">
+                <div className="flex items-center justify-between gap-3"><span className="text-muted-foreground">{t("currentStage")}</span><span className="font-medium">{resolveStateLabel(snapshot)}</span></div>
+                <div className="rounded-xl border border-border/60 bg-muted/35 px-3.5 py-3 text-sm leading-6 text-muted-foreground">{resolveProgressHint(snapshot)}</div>
+                <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground"><span>{t("updatedAt")}</span><span>{formatSnapshotTime(snapshot.updatedAt)}</span></div>
               </div>
             </div>
 
             <DesktopBootstrapUpdatePanel snapshot={snapshot} />
 
-            <div className="rounded-3xl border border-slate-800 bg-slate-900/70 p-5">
-              <div className="text-xs font-medium uppercase tracking-[0.2em] text-slate-400">日志与排查</div>
-              <div className="mt-3 text-sm leading-6 text-slate-300">
-                如果启动卡住、本地服务提前退出，或者你要定位启动耗时，可以直接查看桌面端日志。
+            <details className="group rounded-2xl border border-border/60 bg-background/45 p-5">
+              <summary className="cursor-pointer list-none text-xs font-medium uppercase tracking-[0.2em] text-muted-foreground">{t("diagnostics")} <span className="float-right transition-transform group-open:rotate-180">⌄</span></summary>
+              <div className="mt-4 text-sm leading-6 text-muted-foreground">{t("diagnosticsHint")}</div>
+              <p className="mt-2 break-words text-xs text-muted-foreground">{snapshot.title} · {snapshot.detail}</p>
+              <div className="mt-4 flex flex-wrap gap-2">
+                <Button variant="secondary" size="sm" onClick={() => void bundleDesktopLogs()}>{t("downloadLogs")}</Button>
+                <Button variant="outline" size="sm" onClick={() => void openDesktopLogsDirectory()}>{t("openLogs")}</Button>
+                <Button variant="outline" size="sm" onClick={() => void copyDesktopLogPath()}>{t("copyLogPath")}</Button>
+                {snapshot.state === "error" && snapshot.canRetry ? <Button size="sm" onClick={() => void restartDesktopApp()}>{t("restart")}</Button> : null}
               </div>
-              <div className="mt-4 flex flex-wrap gap-3">
-                <Button
-                  variant="secondary"
-                  className="bg-slate-50 text-slate-950 hover:bg-white"
-                  onClick={() => void openDesktopLogsDirectory()}
-                >
-                  打开日志目录
-                </Button>
-                <Button
-                  variant="outline"
-                  className="border-slate-600 bg-slate-800 text-slate-100 hover:bg-slate-700 hover:text-white"
-                  onClick={() => void copyDesktopLogPath()}
-                >
-                  复制日志路径
-                </Button>
-                {snapshot.state === "error" && snapshot.canRetry ? (
-                  <Button
-                    className="bg-cyan-400 text-slate-950 hover:bg-cyan-300"
-                    onClick={() => void restartDesktopApp()}
-                  >
-                    重新启动
-                  </Button>
-                ) : null}
-              </div>
-            </div>
+            </details>
           </section>
         </div>
       </div>

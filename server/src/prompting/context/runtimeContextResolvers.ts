@@ -16,17 +16,30 @@ import {
   buildChapterWriterContextBlocks,
   type ChapterWriterBlockMode,
 } from "../prompts/novel/chapterLayeredContext";
+import {
+  renderBookContractText,
+  renderStoryMacroText,
+} from "../prompts/novel/chapterLayeredContextShared";
 import { buildDirectorManualEditImpactContextBlocks } from "../prompts/novel/directorManualEditImpact.prompts";
 import { buildDirectorWorkspaceAnalysisContextBlocks } from "../prompts/novel/directorWorkspaceAnalysis.prompts";
 import type { PromptContextResolver, PromptExecutionContext } from "./types";
 
 const CHAPTER_CONTEXT_GROUPS = [
+  "writing_platform",
+  "creation_intent",
+  "production_foundation",
+  "short_story_plan",
+  "short_story_continuity",
+  "book_style",
   "book_contract",
   "story_macro",
   "chapter_mission",
-  "timeline_context",
-  "previous_chapter_hook",
+  "completed_milestones",
+  "chapter_boundary",
+  "reader_experience",
   "character_hard_facts",
+  "obligation_contract",
+  "payoff_directives",
   "state_goal",
   "volume_window",
   "participant_subset",
@@ -38,6 +51,7 @@ const CHAPTER_CONTEXT_GROUPS = [
   "recent_chapters",
   "opening_constraints",
   "style_contract",
+  "adaptation_carryover",
   "continuation_constraints",
   "payoff_ledger",
   "scene_plan",
@@ -54,6 +68,8 @@ const WORKSPACE_CONTEXT_GROUPS = [
   "workspace_inventory",
   "manual_edit_inventory",
 ] as const;
+
+const OPENING_CONTEXT_GROUPS = ["idea_seed", "project_context", "preset_hints", "freeform_feedback", "latest_batch"] as const;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -95,24 +111,12 @@ function resolveWriteContext(metadata: Record<string, unknown>): ChapterWriteCon
 }
 
 function buildBookContractBlock(writeContext: ChapterWriteContext): PromptContextBlock {
-  const contract = writeContext.bookContract;
   return createContextBlock({
     id: "book_contract",
     group: "book_contract",
     priority: 100,
     required: true,
-    content: [
-      `Title: ${contract.title}`,
-      `Genre: ${contract.genre}`,
-      `Target audience: ${contract.targetAudience}`,
-      `Selling point: ${contract.sellingPoint}`,
-      `First 30 chapter promise: ${contract.first30ChapterPromise}`,
-      `Narrative POV: ${contract.narrativePov}`,
-      `Pace preference: ${contract.pacePreference}`,
-      `Emotion intensity: ${contract.emotionIntensity}`,
-      contract.toneGuardrails.length > 0 ? `Tone guardrails: ${contract.toneGuardrails.join(" | ")}` : "",
-      contract.hardConstraints.length > 0 ? `Hard constraints: ${contract.hardConstraints.join(" | ")}` : "",
-    ].filter(Boolean).join("\n"),
+    content: renderBookContractText(writeContext.bookContract),
   });
 }
 
@@ -124,15 +128,7 @@ function buildStoryMacroBlock(macro: MacroConstraintContext | null): PromptConte
     id: "story_macro",
     group: "story_macro",
     priority: 98,
-    content: [
-      `Selling point: ${macro.sellingPoint}`,
-      `Core conflict: ${macro.coreConflict}`,
-      `Main hook: ${macro.mainHook}`,
-      `Progression loop: ${macro.progressionLoop}`,
-      `Growth path: ${macro.growthPath}`,
-      `Ending flavor: ${macro.endingFlavor}`,
-      macro.hardConstraints.length > 0 ? `Hard constraints: ${macro.hardConstraints.join(" | ")}` : "",
-    ].filter(Boolean).join("\n"),
+    content: renderStoryMacroText(macro),
   });
 }
 
@@ -261,5 +257,6 @@ export function createRuntimeContextResolvers(): PromptContextResolver[] {
   return [
     ...CHAPTER_CONTEXT_GROUPS,
     ...WORKSPACE_CONTEXT_GROUPS,
+    ...OPENING_CONTEXT_GROUPS,
   ].map((group) => createRuntimeContextResolver(group));
 }

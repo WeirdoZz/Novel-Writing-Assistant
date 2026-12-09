@@ -16,7 +16,21 @@ const {
   normalizeWorkflowResumeTargetForCandidateSelection,
 } = require("../dist/services/task/adapters/NovelWorkflowTaskAdapter.js");
 
-test("candidate-selection tasks always resolve back to the director create page", () => {
+test("confirmed openings preserve the new director route despite candidate history", () => {
+  for (const history of [{ candidateStage: { mode: "generate" } }, { directorSession: { phase: "candidate_selection" } }]) {
+    const target = { route: "/lab/director/:novelId", novelId: "confirmed-book" };
+    const actual = normalizeWorkflowResumeTargetForCandidateSelection({
+      id: "confirmed-opening", checkpointType: null, currentItemKey: "opening_complete",
+      resumeTargetJson: JSON.stringify(target),
+      seedPayloadJson: JSON.stringify({ ...history, resumeTarget: { route: "/novels/create", taskId: "confirmed-opening" } }),
+    });
+    assert.equal(actual.route, target.route);
+    assert.equal(actual.novelId, target.novelId);
+    assert.equal(resumeTargetToRoute(actual), "/lab/director/confirmed-book");
+  }
+});
+
+test("candidate-selection tasks always resolve back to the auto-director create page", () => {
   const resumeTarget = normalizeWorkflowResumeTargetForCandidateSelection({
     id: "task_candidate_selection",
     checkpointType: "candidate_selection_required",
@@ -36,7 +50,7 @@ test("candidate-selection tasks always resolve back to the director create page"
 
   assert.equal(
     resumeTargetToRoute(resumeTarget),
-    "/novels/create?workflowTaskId=task_candidate_selection&mode=director",
+    "/novels/auto-director?taskId=task_candidate_selection",
   );
 });
 
@@ -70,7 +84,7 @@ test("structured auto-director tasks fall back to seed resume target when row re
   assert.equal(resumeTarget.volumeId, "volume-1");
 });
 
-test("edit resume routes keep manual workspace tasks separate from director task ids", () => {
+test("edit resume routes use the novel and stage for both workflow lanes", () => {
   assert.equal(
     resumeTargetToRoute({
       route: "/novels/:id/edit",
@@ -79,7 +93,7 @@ test("edit resume routes keep manual workspace tasks separate from director task
       lane: "manual_create",
       stage: "basic",
     }),
-    "/novels/novel-1/edit?stage=basic&workspaceTaskId=manual-task",
+    "/novels/novel-1/edit?stage=basic",
   );
 
   assert.equal(
@@ -90,7 +104,7 @@ test("edit resume routes keep manual workspace tasks separate from director task
       lane: "auto_director",
       stage: "structured",
     }),
-    "/novels/novel-1/edit?stage=structured&directorTaskId=director-task",
+    "/novels/novel-1/edit?stage=structured",
   );
 });
 
@@ -185,7 +199,7 @@ test("bootstrapTask rejects workflowTaskId reuse across workflow lanes", async (
   }
 });
 
-test("recordCandidateSelectionRequired rewrites stale resume targets back to create flow", async () => {
+test("recordCandidateSelectionRequired rewrites stale resume targets back to auto-director flow", async () => {
   const service = new NovelWorkflowService();
   const originalGetVisibleRowById = service.getVisibleRowById;
   const originalUpdate = prisma.novelWorkflowTask.update;
@@ -214,7 +228,7 @@ test("recordCandidateSelectionRequired rewrites stale resume targets back to cre
 
     assert.equal(
       resumeTargetToRoute(JSON.parse(capturedResumeTargetJson)),
-      "/novels/create?workflowTaskId=task_candidate_checkpoint&mode=director",
+      "/novels/auto-director?taskId=task_candidate_checkpoint",
     );
   } finally {
     service.getVisibleRowById = originalGetVisibleRowById;

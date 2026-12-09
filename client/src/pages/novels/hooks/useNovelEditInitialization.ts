@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { normalizeWritingLanguage } from "@ai-novel/shared/types/novel";
 import type { BaseCharacter, Character, VolumePlan } from "@ai-novel/shared/types/novel";
 import type { NovelDetailResponse } from "@/api/novel";
 import {
@@ -105,6 +106,7 @@ export function useNovelEditInitialization({
 
     setBasicForm({
       title: detail.title,
+      penName: detail.penName ?? "",
       description: detail.description ?? "",
       targetAudience: detail.targetAudience ?? "",
       bookSellingPoint: detail.bookSellingPoint ?? "",
@@ -116,9 +118,12 @@ export function useNovelEditInitialization({
       secondaryStoryModeId: detail.secondaryStoryModeId ?? "",
       worldId: detail.worldId ?? "",
       status: detail.status,
+      writingLanguage: normalizeWritingLanguage(detail.writingLanguage),
       writingMode: detail.writingMode ?? "original",
       projectMode: detail.projectMode ?? "co_pilot",
       readerChannelPreference: "ai_judge",
+      powerSystemPreference: "ai_recommend",
+      writingPlatformPreference: detail.writingPlatform ?? "ai_recommend",
       narrativePov: detail.narrativePov ?? "third_person",
       pacePreference: detail.pacePreference ?? "balanced",
       styleTone: detail.styleTone ?? "",
@@ -136,6 +141,8 @@ export function useNovelEditInitialization({
       sourceKnowledgeDocumentId: detail.sourceKnowledgeDocumentId ?? "",
       continuationBookAnalysisId: detail.continuationBookAnalysisId ?? "",
       continuationBookAnalysisSections: detail.continuationBookAnalysisSections ?? [],
+      referenceBookAnalysisId: detail.referenceBookAnalysisId ?? "",
+      referenceBookAnalysisSections: detail.referenceBookAnalysisSections ?? [],
     });
     if (hydrateVolumeDraftFromDetail) {
       setVolumeDraft(detail.volumes ?? []);

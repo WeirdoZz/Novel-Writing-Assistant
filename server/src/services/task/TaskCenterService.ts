@@ -10,6 +10,7 @@ import type { DirectorLLMOptions } from "@ai-novel/shared/types/novelDirector";
 import { prisma } from "../../db/prisma";
 import { AppError } from "../../middleware/errorHandler";
 import { getSharedNovelServices } from "../novel/application/sharedNovelServices";
+import { hasEmptySucceededBookAnalysisSection } from "../bookAnalysis/shared/bookAnalysis.status";
 import { AgentRunTaskAdapter } from "./adapters/AgentRunTaskAdapter";
 import { BookTaskAdapter } from "./adapters/BookTaskAdapter";
 import { KnowledgeTaskAdapter } from "./adapters/KnowledgeTaskAdapter";
@@ -27,7 +28,7 @@ import {
   toCursor,
   type ListTasksFilters,
 } from "./taskCenter.shared";
-import { getArchivedTaskIdsByKind } from "./taskArchive";
+import { archiveTask as removeTaskRecord, getArchivedTaskIdsByKind } from "./taskArchive";
 
 const overviewTaskKinds: TaskKind[] = [
   "book_analysis",
@@ -74,6 +75,7 @@ export class TaskCenterService {
       agentRows,
       workflowRows,
       styleExtractionRows,
+      emptySucceededBookRows,
       bookRecoveryCount,
       pipelineRecoveryCount,
       imageRecoveryCount,
@@ -132,6 +134,41 @@ export class TaskCenterService {
         },
         _count: { _all: true },
       }),
+      prisma.bookAnalysis.findMany({
+        where: {
+          status: "succeeded",
+          ...(archivedBookIds.length ? { id: { notIn: archivedBookIds } } : {}),
+          sections: {
+            some: {
+              status: "succeeded",
+              frozen: false,
+              AND: [
+                { OR: [{ editedContent: null }, { editedContent: "" }] },
+                { OR: [{ aiContent: null }, { aiContent: "" }] },
+              ],
+            },
+          },
+        },
+        select: {
+          sections: {
+            where: {
+              status: "succeeded",
+              frozen: false,
+              AND: [
+                { OR: [{ editedContent: null }, { editedContent: "" }] },
+                { OR: [{ aiContent: null }, { aiContent: "" }] },
+              ],
+            },
+            select: {
+              status: true,
+              frozen: true,
+              aiContent: true,
+              editedContent: true,
+              structuredDataJson: true,
+            },
+          },
+        },
+      }),
       prisma.bookAnalysis.count({
         where: {
           status: { in: ["queued", "running"] },
@@ -178,6 +215,9 @@ export class TaskCenterService {
       waitingApprovalCount: 0,
       recoveryCandidateCount: bookRecoveryCount + pipelineRecoveryCount + imageRecoveryCount + workflowRecoveryCount + styleExtractionRecoveryCount,
     };
+    overview.failedCount += emptySucceededBookRows.filter((row) => (
+      hasEmptySucceededBookAnalysisSection(row.sections)
+    )).length;
 
     for (const rows of [bookRows, pipelineRows, knowledgeRows, imageRows, agentRows, workflowRows, styleExtractionRows]) {
       for (const row of rows) {
@@ -358,6 +398,20 @@ export class TaskCenterService {
       return this.styleExtractionAdapter.archive(id);
     }
     throw new AppError(`Unsupported task kind: ${kind}`, 400);
+  }
+
+  async deleteRecord(kind: TaskKind, id: string): Promise<void> {
+    const detail = kind === "book_analysis"
+      ? await prisma.bookAnalysis.findUnique({ where: { id }, select: { status: true } })
+      : kind === "novel_workflow"
+        ? await prisma.novelWorkflowTask.findUnique({ where: { id }, select: { status: true } })
+        : await this.getTaskDetail(kind, id);
+    if (!detail) throw new AppError("记录不存在或已删除。", 404);
+    if (!["draft", "archived", "succeeded", "failed", "cancelled"].includes(detail.status)) {
+      throw new AppError("任务尚未结束，请先到来源页面停止任务，再删除记录。", 409);
+    }
+    // Keep the resource graph intact: deletion is a durable list tombstone.
+    await removeTaskRecord(kind, id);
   }
 }
 

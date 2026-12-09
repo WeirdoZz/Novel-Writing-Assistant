@@ -1,7 +1,9 @@
+import { followUpText } from "../followUpPresentation";
+import { i18n as uiI18n, useTranslation as useUiTranslation } from "@/i18n";
 import type { AutoDirectorFollowUpItem, AutoDirectorMutationActionCode } from "@ai-novel/shared/types/autoDirectorFollowUp";
 import type { AutoDirectorFollowUpSection } from "@ai-novel/shared/types/autoDirectorValidation";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
+import { TaskQueueActionRow } from "@/components/taskQueue";
 import { AUTO_DIRECTOR_MOBILE_CLASSES } from "@/mobile/autoDirector";
 
 interface AutoDirectorFollowUpBatchBarProps {
@@ -14,12 +16,12 @@ interface AutoDirectorFollowUpBatchBarProps {
 
 function formatBatchActionLabel(actionCode: AutoDirectorMutationActionCode | null): string {
   if (actionCode === "continue_auto_execution") {
-    return "批量低风险继续";
+    return followUpText("batchContinue");
   }
   if (actionCode === "retry_with_task_model") {
-    return "批量重试异常任务";
+    return followUpText("batchRetry");
   }
-  return "当前所选项没有共同批量动作";
+  return followUpText("noSharedAction");
 }
 
 function getSelectedSection(items: AutoDirectorFollowUpItem[]): AutoDirectorFollowUpSection | null {
@@ -34,31 +36,31 @@ export function AutoDirectorFollowUpBatchBar({
   onClear,
   onExecute,
 }: AutoDirectorFollowUpBatchBarProps) {
+  useUiTranslation("autoDirectorFollowUps");
   if (selectedItems.length === 0) {
     return null;
   }
   const selectedSection = getSelectedSection(selectedItems);
+  const consequence = batchActionCode === "continue_auto_execution"
+    ? followUpText("continueEach")
+    : batchActionCode === "retry_with_task_model"
+      ? followUpText("retryEach")
+      : followUpText("selectMatching");
 
   return (
-    <Card className={AUTO_DIRECTOR_MOBILE_CLASSES.followUpBatchBar}>
-      <CardContent className="flex flex-col gap-3 pt-6 md:flex-row md:items-center md:justify-between">
-        <div className={`min-w-0 text-sm ${AUTO_DIRECTOR_MOBILE_CLASSES.wrapText}`}>
-          已选择 {selectedItems.length} 项
-          <div className="text-xs text-muted-foreground">
-            {selectedSection === "pending" || selectedSection === "exception"
-              ? formatBatchActionLabel(batchActionCode)
-              : "该分区不提供批量动作"}
+    <div className={AUTO_DIRECTOR_MOBILE_CLASSES.followUpBatchBar}>
+      <TaskQueueActionRow
+        title={followUpText("selected", { count: selectedItems.length, action: selectedSection === "pending" || selectedSection === "exception"
+          ? formatBatchActionLabel(batchActionCode) : uiI18n.t("batchUnavailableForSection", { ns: "autoDirectorFollowUps" }) })}
+        consequence={consequence}
+        tone={selectedSection === "exception" ? "danger" : "info"}
+        action={(
+          <div className="grid grid-cols-2 gap-2 md:flex">
+          <Button variant="outline" size="sm" className="w-full md:w-auto" onClick={onClear} disabled={loading}>{uiI18n.t("clear", {ns: "autoDirectorFollowUps"})}</Button>
+          <Button size="sm" className="w-full md:w-auto" onClick={() => void onExecute()} disabled={!batchActionCode || loading}>{uiI18n.t("executeBatchAction", {ns: "autoDirectorFollowUps"})}</Button>
           </div>
-        </div>
-        <div className="grid grid-cols-2 gap-2 md:flex">
-          <Button variant="outline" size="sm" className="w-full md:w-auto" onClick={onClear} disabled={loading}>
-            清空
-          </Button>
-          <Button size="sm" className="w-full md:w-auto" onClick={() => void onExecute()} disabled={!batchActionCode || loading}>
-            执行批量动作
-          </Button>
-        </div>
-      </CardContent>
-    </Card>
+        )}
+      />
+    </div>
   );
 }

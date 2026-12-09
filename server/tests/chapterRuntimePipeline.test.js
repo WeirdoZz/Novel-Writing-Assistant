@@ -9,6 +9,24 @@ const {
   ChapterEmptyContentError,
 } = require("../dist/services/novel/runtime/chapterEmptyContentError.js");
 
+function createTextStreamLLM(content) {
+  return {
+    stream: async () => ({
+      async *[Symbol.asyncIterator]() {
+        yield { content };
+      },
+    }),
+  };
+}
+
+function completedArtifactSync(content = "test content") {
+  return {
+    status: "completed",
+    contentHash: content,
+    completedArtifacts: ["artifact_delta"],
+  };
+}
+
 function createRuntimePackage(overallScore, options = {}) {
   return {
     novelId: "novel-1",
@@ -70,6 +88,48 @@ function createAcceptanceGateUnavailableRuntimePackage(overallScore) {
   };
 }
 
+function createProseRiskRuntimePackage(overallScore, options = {}) {
+  const base = createRuntimePackage(overallScore, options);
+  const severity = options.severity ?? "high";
+  const issue = {
+    auditType: "mode_fit",
+    severity,
+    evidence: "第 1 行：他不是害怕，而是终于明白自己不能回头。",
+    fixSuggestion: "改成具体动作和感官细节，删除模板化否定翻转。",
+    code: options.code ?? "prose_negative_flip",
+  };
+  return {
+    ...base,
+    audit: {
+      ...base.audit,
+      openIssues: [issue],
+      reports: [{
+        auditType: "mode_fit",
+        issues: [issue],
+      }],
+      hasBlockingIssues: severity === "high" || severity === "critical",
+    },
+    meta: {
+      acceptanceStatus: "accepted",
+      continuePolicy: "continue",
+    },
+    replanRecommendation: {
+      recommended: severity === "high" || severity === "critical",
+      action: severity === "high" || severity === "critical" ? "local_patch_plan" : "continue_with_warning",
+      reason: "Prose quality issue should stay local to the chapter.",
+      blockingIssueIds: severity === "high" || severity === "critical" ? ["prose-negative-flip"] : [],
+      blockingLedgerKeys: [],
+      affectedChapterOrders: [],
+    },
+    failureClassification: {
+      code: "draft_repair_exhausted",
+      summary: "正文自然度问题仍未修复。",
+      decisionReason: "prose quality issue stays local",
+      blockingObligations: [],
+    },
+  };
+}
+
 test("runPipelineChapterWithRuntime skips review and repair when autoReview is disabled", async () => {
   const stages = [];
   const generationStates = [];
@@ -105,6 +165,7 @@ test("runPipelineChapterWithRuntime skips review and repair when autoReview is d
       },
       async syncFinalChapterArtifacts(_novelId, _chapterId, content) {
         finalSyncs.push(content);
+        return completedArtifactSync(content);
       },
       async finalizeChapterContent() {
         finalizeCalled = true;
@@ -113,6 +174,7 @@ test("runPipelineChapterWithRuntime skips review and repair when autoReview is d
       async finalizeChapterTimeline(input) {
         timelineFinalizationCalls.push(input);
       },
+        async commitFinalizedChapterContent() {},
         async markChapterGenerationState(_chapterId, generationState) {
           generationStates.push(generationState);
         },
@@ -132,9 +194,7 @@ test("runPipelineChapterWithRuntime skips review and repair when autoReview is d
   );
 
   assert.equal(finalizeCalled, false);
-  assert.equal(timelineFinalizationCalls.length, 1);
-  assert.equal(timelineFinalizationCalls[0].mode, "stable");
-  assert.equal(timelineFinalizationCalls[0].reason, "auto_review_disabled_final_content");
+  assert.equal(timelineFinalizationCalls.length, 0);
   assert.deepEqual(stages, ["generating_chapters"]);
   assert.deepEqual(savedDrafts, [{
     content: "生成后的正文",
@@ -160,6 +220,49 @@ test("runPipelineChapterWithRuntime skips review and repair when autoReview is d
     voice: 100,
     overall: 100,
   });
+});
+
+test("runPipelineChapterWithRuntime checks the chapter budget before each AI stage", async () => {
+  const reserves = [];
+  const result = await runPipelineChapterWithRuntime(
+    {
+      validateRequest(input) {
+        return input;
+      },
+      async ensureNovelCharacters() {},
+      async assemble() {
+        return {
+          novel: { id: "novel-1", title: "测试小说" },
+          chapter: { id: "chapter-1", title: "第一章", order: 1, content: null, expectation: null },
+          contextPackage: {},
+        };
+      },
+      async generateDraftFromWriter() {
+        return { content: "生成后的正文" };
+      },
+      async saveDraftAndArtifacts() {},
+      async syncFinalChapterArtifacts(_novelId, _chapterId, content) {
+        return completedArtifactSync(content);
+      },
+      async finalizeChapterContent({ content }) {
+        return { finalContent: content, runtimePackage: createRuntimePackage(90) };
+      },
+      async commitFinalizedChapterContent() {},
+      async markChapterGenerationState() {},
+      async markChapterNeedsRepair() {},
+    },
+    "novel-1",
+    "chapter-1",
+    { autoReview: true, autoRepair: false },
+    {
+      async onCheckBudget(reserveTokens) {
+        reserves.push(reserveTokens);
+      },
+    },
+  );
+
+  assert.equal(result.pass, true);
+  assert.deepEqual(reserves, [16000, 16000, 16000]);
 });
 
 test("runPipelineChapterWithRuntime does not approve when timeline check fails", async () => {
@@ -189,7 +292,7 @@ test("runPipelineChapterWithRuntime does not approve when timeline check fails",
         return { content: "生成后的正文" };
       },
       async saveDraftAndArtifacts() {},
-      async syncFinalChapterArtifacts() {},
+      async syncFinalChapterArtifacts() { return completedArtifactSync(); },
       async finalizeChapterContent(input) {
         finalizedContent.push(input.content);
         return {
@@ -221,6 +324,7 @@ test("runPipelineChapterWithRuntime does not approve when timeline check fails",
           },
         };
       },
+      async commitFinalizedChapterContent() {},
       async markChapterGenerationState(_chapterId, generationState) {
         generationStates.push(generationState);
       },
@@ -238,35 +342,162 @@ test("runPipelineChapterWithRuntime does not approve when timeline check fails",
   assert.deepEqual(generationStates, ["reviewed"]);
   assert.equal(result.pass, false);
   assert.equal(result.runtimePackage.timelineCheck.status, "failed");
+  assert.deepEqual(result.qualityDebtAttribution.firstFailureIssueCodes, []);
+  assert.equal(result.qualityDebtAttribution.repairAttemptsUsed, 0);
+  assert.equal(result.qualityDebtAttribution.repairAttemptsAllowed, 0);
 });
 
-test("runPipelineChapterWithRuntime escalates patch failures to heavy repair and rechecks the chapter", async () => {
+test("runPipelineChapterWithRuntime passes confirmed provenance for approved final artifact sync", async () => {
+  const finalSyncs = [];
+
+  const result = await runPipelineChapterWithRuntime(
+    {
+      validateRequest(input) {
+        return input;
+      },
+      async ensureNovelCharacters() {},
+      async assemble() {
+        return {
+          novel: { id: "novel-1", title: "测试小说" },
+          chapter: {
+            id: "chapter-1",
+            title: "第一章",
+            order: 1,
+            content: "已有正文",
+            expectation: null,
+          },
+          contextPackage: {},
+        };
+      },
+      async generateDraftFromWriter() {
+        throw new Error("existing content should not be regenerated");
+      },
+      async saveDraftAndArtifacts() {},
+      async syncFinalChapterArtifacts(_novelId, _chapterId, content, options) {
+        finalSyncs.push({ content, options });
+        return completedArtifactSync(content);
+      },
+      async finalizeChapterContent({ content }) {
+        return {
+          finalContent: content,
+          runtimePackage: createRuntimePackage(90),
+        };
+      },
+      async commitFinalizedChapterContent() {},
+      async markChapterGenerationState() {},
+      async markChapterNeedsRepair() {},
+    },
+    "novel-1",
+    "chapter-1",
+    {
+      autoReview: true,
+      autoRepair: true,
+    },
+  );
+
+  assert.equal(result.pass, true);
+  assert.deepEqual(finalSyncs, [{
+    content: "已有正文",
+    options: {
+      artifactSyncMode: "adaptive",
+      contentProvenance: "confirmed",
+    },
+  }]);
+});
+
+test("runPipelineChapterWithRuntime passes debt provenance for retained failed content", async () => {
+  const finalSyncs = [];
+
+  const result = await runPipelineChapterWithRuntime(
+    {
+      validateRequest(input) {
+        return input;
+      },
+      async ensureNovelCharacters() {},
+      async assemble() {
+        return {
+          novel: { id: "novel-1", title: "测试小说" },
+          chapter: {
+            id: "chapter-1",
+            title: "第一章",
+            order: 1,
+            content: null,
+            expectation: null,
+          },
+          contextPackage: {},
+        };
+      },
+      async generateDraftFromWriter() {
+        return { content: "生成后的正文" };
+      },
+      async saveDraftAndArtifacts() {},
+      async syncFinalChapterArtifacts(_novelId, _chapterId, content, options) {
+        finalSyncs.push({ content, options });
+        return completedArtifactSync(content);
+      },
+      async finalizeChapterContent({ content }) {
+        return {
+          finalContent: `${content}，保留但待复核。`,
+          runtimePackage: createRuntimePackage(70),
+        };
+      },
+      async commitFinalizedChapterContent() {},
+      async markChapterGenerationState() {},
+      async markChapterNeedsRepair() {},
+    },
+    "novel-1",
+    "chapter-1",
+    {
+      autoReview: true,
+      autoRepair: false,
+    },
+  );
+
+  assert.equal(result.pass, false);
+  assert.deepEqual(finalSyncs, [{
+    content: "生成后的正文，保留但待复核。",
+    options: {
+      artifactSyncMode: "adaptive",
+      contentProvenance: "debt",
+    },
+  }]);
+  assert.equal(result.qualityDebtAttribution.repairAttemptsUsed, 0);
+  assert.equal(result.qualityDebtAttribution.repairAttemptsAllowed, 0);
+});
+
+test("runPipelineChapterWithRuntime keeps the draft when a light patch cannot be applied", async () => {
   const originalRunStructuredPrompt = promptRunner.runStructuredPrompt;
   const stages = [];
   const savedDrafts = [];
   const finalSyncs = [];
   let needsRepairMarked = false;
   let reviewCount = 0;
+  let patchPlanCalls = 0;
+  let heavyRewriteCalls = 0;
 
-  promptRunner.runStructuredPrompt = async () => ({
-    output: {
-      strategy: "patch_first",
-      summary: "补足承接。",
-      patches: [{
-        id: "patch-missing",
-        targetExcerpt: "模型认为存在但正文里没有的片段。",
-        replacement: "替换后的片段。",
-        reason: "目标片段不存在。",
-        issueIds: [],
-      }],
-      requiresFullRewrite: false,
-      escalationReason: null,
-    },
-  });
+  promptRunner.runStructuredPrompt = async () => {
+    patchPlanCalls += 1;
+    return {
+      output: {
+        strategy: "patch_first",
+        summary: "补足承接。",
+        patches: [{
+          id: "patch-missing",
+          targetExcerpt: "模型认为存在但正文里没有的片段。",
+          replacement: "替换后的片段。",
+          reason: "目标片段不存在。",
+          issueIds: [],
+        }],
+        requiresFullRewrite: false,
+        escalationReason: null,
+      },
+    };
+  };
   promptRunner.setPromptRunnerLLMFactoryForTests(async () => ({
-    invoke: async () => ({
-      content: "rewritten chapter after safe full repair",
-    }),
+    stream: async () => {
+      heavyRewriteCalls += 1;
+      throw new Error("light repair must not escalate to a full rewrite");
+    },
   }));
 
   try {
@@ -297,6 +528,7 @@ test("runPipelineChapterWithRuntime escalates patch failures to heavy repair and
         },
         async syncFinalChapterArtifacts(_novelId, _chapterId, content) {
           finalSyncs.push(content);
+          return completedArtifactSync(content);
         },
         async finalizeChapterContent({ content }) {
           reviewCount += 1;
@@ -305,6 +537,7 @@ test("runPipelineChapterWithRuntime escalates patch failures to heavy repair and
             runtimePackage: createRuntimePackage(reviewCount === 1 ? 72 : 90),
           };
         },
+        async commitFinalizedChapterContent() {},
         async markChapterGenerationState() {},
         async markChapterNeedsRepair() {
           needsRepairMarked = true;
@@ -323,24 +556,20 @@ test("runPipelineChapterWithRuntime escalates patch failures to heavy repair and
       },
     );
 
-    assert.deepEqual(stages, ["generating_chapters", "reviewing", "repairing", "reviewing"]);
-    assert.equal(reviewCount, 2);
-    assert.equal(result.pass, true);
+    assert.deepEqual(stages, ["generating_chapters", "reviewing", "repairing"]);
+    assert.equal(reviewCount, 1);
+    assert.equal(result.pass, false);
     assert.equal(result.retryCountUsed, 1);
-    assert.equal(result.recoverableRepairFailure, null);
-    assert.equal(needsRepairMarked, false);
+    assert.equal(result.qualityDebtAttribution.repairAttemptsUsed, 1);
+    assert.equal(result.qualityDebtAttribution.repairAttemptsAllowed, 1);
+    assert.match(result.recoverableRepairFailure.message, /目标片段不存在/);
+    assert.equal(needsRepairMarked, true);
     assert.equal(finalSyncs.length, 1);
+    assert.equal(patchPlanCalls, 1);
+    assert.equal(heavyRewriteCalls, 0);
     assert.deepEqual(savedDrafts, [{
       content: "生成后的正文需要承接。",
       generationState: "drafted",
-      options: {
-        scheduleBackgroundSync: false,
-        artifactSyncMode: "adaptive",
-        syncArtifacts: false,
-      },
-    }, {
-      content: "rewritten chapter after safe full repair",
-      generationState: "repaired",
       options: {
         scheduleBackgroundSync: false,
         artifactSyncMode: "adaptive",
@@ -353,10 +582,114 @@ test("runPipelineChapterWithRuntime escalates patch failures to heavy repair and
   }
 });
 
-test("runPipelineChapterWithRuntime escalates short patch targets to heavy repair", async () => {
+test("runPipelineChapterWithRuntime sends critical prose findings to repair and retains exhausted prose debt", async () => {
+  const originalRunStructuredPrompt = promptRunner.runStructuredPrompt;
+  const stages = [];
+  const savedDrafts = [];
+  const finalSyncs = [];
+  const finalizationCalls = [];
+  const patchIssues = [];
+  let reviewCount = 0;
+
+  promptRunner.runStructuredPrompt = async (request) => {
+    patchIssues.push(request.promptInput.issuesJson);
+    return {
+      output: {
+        strategy: "patch_first",
+        summary: "去掉模板化否定翻转。",
+        patches: [{
+          id: "patch-prose-negative-flip",
+          targetExcerpt: "他不是害怕，而是终于明白自己不能回头。",
+          replacement: "他握紧刀柄，指节发白，仍一步踏进雨里。",
+          reason: "把抽象解释改成动作。",
+          issueIds: [],
+        }],
+        requiresFullRewrite: false,
+        escalationReason: null,
+      },
+    };
+  };
+
+  try {
+    const result = await runPipelineChapterWithRuntime(
+      {
+        validateRequest(input) {
+          return input;
+        },
+        async ensureNovelCharacters() {},
+        async assemble() {
+          return {
+            novel: { id: "novel-1", title: "测试小说" },
+            chapter: {
+              id: "chapter-1",
+              title: "第一章",
+              order: 1,
+              content: null,
+              expectation: null,
+            },
+            contextPackage: {},
+          };
+        },
+        async generateDraftFromWriter() {
+          return { content: "他不是害怕，而是终于明白自己不能回头。" };
+        },
+        async saveDraftAndArtifacts(_novelId, _chapterId, content, generationState, options) {
+          savedDrafts.push({ content, generationState, options });
+        },
+        async syncFinalChapterArtifacts(_novelId, _chapterId, content, options) {
+          finalSyncs.push({ content, options });
+          return completedArtifactSync(content);
+        },
+        async finalizeChapterContent({ content }) {
+          reviewCount += 1;
+          return {
+            finalContent: content,
+            runtimePackage: createProseRiskRuntimePackage(92),
+          };
+        },
+        async finalizeChapterTimeline(input) {
+          finalizationCalls.push(input);
+        },
+        async commitFinalizedChapterContent() {},
+        async markChapterGenerationState() {},
+        async markChapterNeedsRepair() {},
+      },
+      "novel-1",
+      "chapter-1",
+      {
+        autoReview: true,
+        autoRepair: true,
+      },
+      {
+        async onStageChange(stage) {
+          stages.push(stage);
+        },
+      },
+    );
+
+    assert.deepEqual(stages, ["generating_chapters", "reviewing", "repairing", "reviewing"]);
+    assert.equal(reviewCount, 2);
+    assert.equal(result.retryCountUsed, 1);
+    assert.equal(result.pass, false);
+    assert.equal(result.runtimePackage.audit.openIssues[0].code, "prose_negative_flip");
+    assert.match(patchIssues[0], /第 1 行/);
+    assert.match(patchIssues[0], /模板化否定翻转/);
+    assert.deepEqual(savedDrafts.map((item) => item.generationState), ["drafted"]);
+    assert.equal(result.repairSelection.selected, "original");
+    assert.equal(finalSyncs[0].options.contentProvenance, "debt");
+    assert.equal(finalizationCalls.length, 0);
+    assert.deepEqual(result.qualityDebtAttribution.firstFailureIssueCodes, ["prose_negative_flip"]);
+    assert.deepEqual(result.qualityDebtAttribution.secondFailureIssueCodes, ["prose_negative_flip"]);
+  } finally {
+    promptRunner.runStructuredPrompt = originalRunStructuredPrompt;
+  }
+});
+
+test("runPipelineChapterWithRuntime does not rewrite the chapter when a patch target is unsafe", async () => {
   const originalRunStructuredPrompt = promptRunner.runStructuredPrompt;
   const savedDrafts = [];
   let reviewCount = 0;
+  let heavyRewriteCalls = 0;
 
   promptRunner.runStructuredPrompt = async () => ({
     output: {
@@ -374,9 +707,10 @@ test("runPipelineChapterWithRuntime escalates short patch targets to heavy repai
     },
   });
   promptRunner.setPromptRunnerLLMFactoryForTests(async () => ({
-    invoke: async () => ({
-      content: "rewritten chapter after short patch target",
-    }),
+    stream: async () => {
+      heavyRewriteCalls += 1;
+      throw new Error("unsafe patch must remain recoverable");
+    },
   }));
 
   try {
@@ -405,7 +739,7 @@ test("runPipelineChapterWithRuntime escalates short patch targets to heavy repai
         async saveDraftAndArtifacts(_novelId, _chapterId, content, generationState) {
           savedDrafts.push({ content, generationState });
         },
-        async syncFinalChapterArtifacts() {},
+        async syncFinalChapterArtifacts() { return completedArtifactSync(); },
         async finalizeChapterContent({ content }) {
           reviewCount += 1;
           return {
@@ -413,6 +747,7 @@ test("runPipelineChapterWithRuntime escalates short patch targets to heavy repai
             runtimePackage: createRuntimePackage(reviewCount === 1 ? 72 : 90),
           };
         },
+        async commitFinalizedChapterContent() {},
         async markChapterGenerationState() {},
         async markChapterNeedsRepair() {},
       },
@@ -424,16 +759,16 @@ test("runPipelineChapterWithRuntime escalates short patch targets to heavy repai
       },
     );
 
-    assert.equal(reviewCount, 2);
-    assert.equal(result.pass, true);
+    assert.equal(reviewCount, 1);
+    assert.equal(result.pass, false);
     assert.equal(result.retryCountUsed, 1);
-    assert.equal(result.recoverableRepairFailure, null);
+    assert.equal(result.qualityDebtAttribution.repairAttemptsUsed, 1);
+    assert.equal(result.qualityDebtAttribution.repairAttemptsAllowed, 1);
+    assert.match(result.recoverableRepairFailure.message, /修文方案无法安全使用，保留原稿/);
+    assert.equal(heavyRewriteCalls, 0);
     assert.deepEqual(savedDrafts, [{
       content: "生成后的正文需要承接。",
       generationState: "drafted",
-    }, {
-      content: "rewritten chapter after short patch target",
-      generationState: "repaired",
     }]);
   } finally {
     promptRunner.runStructuredPrompt = originalRunStructuredPrompt;
@@ -441,7 +776,7 @@ test("runPipelineChapterWithRuntime escalates short patch targets to heavy repai
   }
 });
 
-test("runPipelineChapterWithRuntime defers acceptance gate unavailable risk without local patch prompt", async () => {
+test("runPipelineChapterWithRuntime defers acceptance gate unavailable risk without spending a local patch attempt", async () => {
   const originalRunStructuredPrompt = promptRunner.runStructuredPrompt;
   const stages = [];
   const savedDrafts = [];
@@ -452,7 +787,7 @@ test("runPipelineChapterWithRuntime defers acceptance gate unavailable risk with
     throw new Error("patch repair should not run for acceptance gate unavailable risk");
   };
   promptRunner.setPromptRunnerLLMFactoryForTests(async () => ({
-    invoke: async () => {
+    stream: async () => {
       throw new Error("heavy repair should not run for acceptance gate unavailable risk");
     },
   }));
@@ -483,7 +818,7 @@ test("runPipelineChapterWithRuntime defers acceptance gate unavailable risk with
         async saveDraftAndArtifacts(_novelId, _chapterId, content, generationState) {
           savedDrafts.push({ content, generationState });
         },
-        async syncFinalChapterArtifacts() {},
+        async syncFinalChapterArtifacts() { return completedArtifactSync(); },
         async finalizeChapterContent({ content }) {
           reviewCount += 1;
           return {
@@ -491,6 +826,7 @@ test("runPipelineChapterWithRuntime defers acceptance gate unavailable risk with
             runtimePackage: createAcceptanceGateUnavailableRuntimePackage(72),
           };
         },
+        async commitFinalizedChapterContent() {},
         async markChapterGenerationState() {},
         async markChapterNeedsRepair(chapterId) {
           needsRepairMarked.push(chapterId);
@@ -509,11 +845,13 @@ test("runPipelineChapterWithRuntime defers acceptance gate unavailable risk with
       },
     );
 
-    assert.deepEqual(stages, ["generating_chapters", "reviewing", "repairing"]);
+    assert.deepEqual(stages, ["generating_chapters", "reviewing"]);
     assert.equal(reviewCount, 1);
     assert.equal(result.pass, false);
     assert.equal(result.retryCountUsed, 0);
-    assert.equal(result.recoverableRepairFailure.message, "章节接收判断暂时不可用，正文已保留，后续需要重新审校或人工复查。");
+    assert.equal(result.qualityDebtAttribution.repairAttemptsUsed, 0);
+    assert.equal(result.qualityDebtAttribution.repairAttemptsAllowed, 1);
+    assert.equal(result.recoverableRepairFailure.message, "本章部分检查未完成，正文已保留，请从章节页面重新审校。");
     assert.deepEqual(result.recoverableRepairFailure.failureTypes, ["review_gate_unavailable"]);
     assert.deepEqual(needsRepairMarked, ["chapter-1"]);
     assert.deepEqual(savedDrafts, [{
@@ -526,21 +864,37 @@ test("runPipelineChapterWithRuntime defers acceptance gate unavailable risk with
   }
 });
 
-test("runPipelineChapterWithRuntime forces full rewrite when style source entities leak", async () => {
+test("runPipelineChapterWithRuntime uses the selected light repair for style source leakage", async () => {
   const originalRunStructuredPrompt = promptRunner.runStructuredPrompt;
   const stages = [];
   const savedDrafts = [];
   let patchRepairCalled = false;
+  let heavyRewriteCalls = 0;
   let reviewCount = 0;
 
   promptRunner.runStructuredPrompt = async () => {
     patchRepairCalled = true;
-    throw new Error("patch repair should not run for style source leakage");
+    return {
+      output: {
+        strategy: "patch_first",
+        summary: "移除来源作品实体。",
+        patches: [{
+          id: "patch-style-source",
+          targetExcerpt: "北凉王世子踏进城门，所有人都屏住呼吸。",
+          replacement: "年轻世子踏进城门，所有人都屏住呼吸。",
+          reason: "保留场景节奏，移除来源实体。",
+          issueIds: [],
+        }],
+        requiresFullRewrite: false,
+        escalationReason: null,
+      },
+    };
   };
   promptRunner.setPromptRunnerLLMFactoryForTests(async () => ({
-    invoke: async () => ({
-      content: "clean rewritten chapter with transferable pacing only",
-    }),
+    stream: async () => {
+      heavyRewriteCalls += 1;
+      throw new Error("light repair must not invoke full rewrite");
+    },
   }));
 
   try {
@@ -579,7 +933,7 @@ test("runPipelineChapterWithRuntime forces full rewrite when style source entiti
         async saveDraftAndArtifacts(_novelId, _chapterId, content, generationState) {
           savedDrafts.push({ content, generationState });
         },
-        async syncFinalChapterArtifacts() {},
+        async syncFinalChapterArtifacts() { return completedArtifactSync(); },
         async finalizeChapterContent({ content }) {
           reviewCount += 1;
           return {
@@ -587,6 +941,7 @@ test("runPipelineChapterWithRuntime forces full rewrite when style source entiti
             runtimePackage: createRuntimePackage(92, { styleContext }),
           };
         },
+        async commitFinalizedChapterContent() {},
         async markChapterGenerationState() {},
         async markChapterNeedsRepair() {},
       },
@@ -603,7 +958,8 @@ test("runPipelineChapterWithRuntime forces full rewrite when style source entiti
       },
     );
 
-    assert.equal(patchRepairCalled, false);
+    assert.equal(patchRepairCalled, true);
+    assert.equal(heavyRewriteCalls, 0);
     assert.deepEqual(stages, ["generating_chapters", "reviewing", "repairing", "reviewing"]);
     assert.equal(reviewCount, 2);
     assert.equal(result.pass, true);
@@ -612,7 +968,7 @@ test("runPipelineChapterWithRuntime forces full rewrite when style source entiti
       content: "北凉王世子踏进城门，所有人都屏住呼吸。",
       generationState: "drafted",
     }, {
-      content: "clean rewritten chapter with transferable pacing only",
+      content: "年轻世子踏进城门，所有人都屏住呼吸。",
       generationState: "repaired",
     }]);
   } finally {
@@ -652,6 +1008,7 @@ test("runPipelineChapterWithRuntime does not save a generated draft twice when w
       },
       async syncFinalChapterArtifacts(_novelId, _chapterId, content) {
         finalSyncs.push(content);
+        return completedArtifactSync(content);
       },
       async finalizeChapterContent({ content }) {
         return {
@@ -659,6 +1016,7 @@ test("runPipelineChapterWithRuntime does not save a generated draft twice when w
           runtimePackage: createRuntimePackage(90),
         };
       },
+      async commitFinalizedChapterContent() {},
       async markChapterGenerationState() {},
       async markChapterNeedsRepair() {},
     },
@@ -709,6 +1067,7 @@ test("runPipelineChapterWithRuntime does not resave unchanged existing chapter c
       },
       async syncFinalChapterArtifacts(_novelId, _chapterId, content) {
         finalSyncs.push(content);
+        return completedArtifactSync(content);
       },
       async finalizeChapterContent({ content }) {
         return {
@@ -716,6 +1075,7 @@ test("runPipelineChapterWithRuntime does not resave unchanged existing chapter c
           runtimePackage: createRuntimePackage(90),
         };
       },
+      async commitFinalizedChapterContent() {},
       async markChapterGenerationState(_chapterId, generationState) {
         generationStates.push(generationState);
       },
@@ -737,86 +1097,14 @@ test("runPipelineChapterWithRuntime does not resave unchanged existing chapter c
   assert.deepEqual(stages, ["reviewing"]);
   assert.deepEqual(savedDrafts, []);
   assert.deepEqual(finalSyncs, ["existing reviewed content"]);
-  assert.deepEqual(generationStates, ["reviewed", "approved"]);
+  assert.deepEqual(generationStates, ["approved"]);
   assert.equal(result.pass, true);
 });
 
-test("runPipelineChapterWithRuntime retries once when writer returns empty content", async () => {
+test("runPipelineChapterWithRuntime leaves empty writer retries to the outer execution budget", async () => {
   const stages = [];
   const emptyEvents = [];
   const savedDrafts = [];
-  let generationCount = 0;
-
-  const result = await runPipelineChapterWithRuntime(
-    {
-      validateRequest(input) {
-        return input;
-      },
-      async ensureNovelCharacters() {},
-      async assemble() {
-        return {
-          novel: { id: "novel-1", title: "测试小说" },
-          chapter: {
-            id: "chapter-1",
-            title: "第一章",
-            order: 1,
-            content: null,
-            expectation: null,
-          },
-          contextPackage: {},
-        };
-      },
-      async generateDraftFromWriter() {
-        generationCount += 1;
-        return { content: generationCount === 1 ? "   " : "重试后的正文" };
-      },
-      async saveDraftAndArtifacts(_novelId, _chapterId, content, generationState) {
-        savedDrafts.push({ content, generationState });
-      },
-      async syncFinalChapterArtifacts() {},
-      async finalizeChapterContent({ content }) {
-        return {
-          finalContent: content,
-          runtimePackage: createRuntimePackage(90),
-        };
-      },
-      async markChapterGenerationState() {},
-      async markChapterNeedsRepair() {},
-    },
-    "novel-1",
-    "chapter-1",
-    {
-      autoReview: true,
-      autoRepair: true,
-    },
-    {
-      async onStageChange(stage) {
-        stages.push(stage);
-      },
-      async onEmptyContent(event) {
-        emptyEvents.push({
-          attempt: event.attempt,
-          willRetry: event.willRetry,
-          contentLength: event.contentLength,
-        });
-      },
-    },
-  );
-
-  assert.equal(generationCount, 2);
-  assert.deepEqual(stages, ["generating_chapters", "generating_chapters", "reviewing"]);
-  assert.deepEqual(emptyEvents, [{ attempt: 1, willRetry: true, contentLength: 0 }]);
-  assert.deepEqual(savedDrafts, [{
-    content: "重试后的正文",
-    generationState: "drafted",
-  }]);
-  assert.equal(result.pass, true);
-});
-
-test("runPipelineChapterWithRuntime fails empty writer output without saving or advancing state", async () => {
-  const emptyEvents = [];
-  const savedDrafts = [];
-  const generationStates = [];
   let generationCount = 0;
 
   await assert.rejects(
@@ -841,18 +1129,17 @@ test("runPipelineChapterWithRuntime fails empty writer output without saving or 
         },
         async generateDraftFromWriter() {
           generationCount += 1;
-          return { content: generationCount === 1 ? "" : "\n\n" };
+          return { content: "   " };
         },
         async saveDraftAndArtifacts(_novelId, _chapterId, content, generationState) {
           savedDrafts.push({ content, generationState });
         },
-        async syncFinalChapterArtifacts() {},
+        async syncFinalChapterArtifacts() { return completedArtifactSync(); },
         async finalizeChapterContent() {
           throw new Error("empty drafts should not be reviewed");
         },
-        async markChapterGenerationState(_chapterId, generationState) {
-          generationStates.push(generationState);
-        },
+        async commitFinalizedChapterContent() {},
+        async markChapterGenerationState() {},
         async markChapterNeedsRepair() {},
       },
       "novel-1",
@@ -862,6 +1149,9 @@ test("runPipelineChapterWithRuntime fails empty writer output without saving or 
         autoRepair: true,
       },
       {
+        async onStageChange(stage) {
+          stages.push(stage);
+        },
         async onEmptyContent(event) {
           emptyEvents.push({
             attempt: event.attempt,
@@ -874,13 +1164,10 @@ test("runPipelineChapterWithRuntime fails empty writer output without saving or 
     ChapterEmptyContentError,
   );
 
-  assert.equal(generationCount, 2);
-  assert.deepEqual(emptyEvents, [
-    { attempt: 1, willRetry: true, contentLength: 0 },
-    { attempt: 2, willRetry: false, contentLength: 0 },
-  ]);
+  assert.equal(generationCount, 1);
+  assert.deepEqual(stages, ["generating_chapters"]);
+  assert.deepEqual(emptyEvents, [{ attempt: 1, willRetry: false, contentLength: 0 }]);
   assert.deepEqual(savedDrafts, []);
-  assert.deepEqual(generationStates, []);
 });
 
 test("runPipelineChapterWithRuntime defaults to a single repair pass before stopping", async () => {
@@ -891,6 +1178,7 @@ test("runPipelineChapterWithRuntime defaults to a single repair pass before stop
   const finalSyncs = [];
   const generationStates = [];
   const finalizationCalls = [];
+  const consumedRetries = [];
   let reviewCount = 0;
 
   promptRunner.runStructuredPrompt = async () => ({
@@ -937,6 +1225,7 @@ test("runPipelineChapterWithRuntime defaults to a single repair pass before stop
         },
         async syncFinalChapterArtifacts(_novelId, _chapterId, content) {
           finalSyncs.push(content);
+          return completedArtifactSync(content);
         },
         async finalizeChapterContent({ content }) {
           reviewCount += 1;
@@ -949,6 +1238,7 @@ test("runPipelineChapterWithRuntime defaults to a single repair pass before stop
         async finalizeChapterTimeline(input) {
           finalizationCalls.push(input);
         },
+        async commitFinalizedChapterContent() {},
         async markChapterGenerationState(_chapterId, generationState) {
           generationStates.push(generationState);
         },
@@ -964,6 +1254,9 @@ test("runPipelineChapterWithRuntime defaults to a single repair pass before stop
         async onStageChange(stage) {
           stages.push(stage);
         },
+        async onRetryConsumed(kind) {
+          consumedRetries.push(kind);
+        },
       },
     );
 
@@ -971,24 +1264,16 @@ test("runPipelineChapterWithRuntime defaults to a single repair pass before stop
     assert.deepEqual(finalizeInputs, ["生成后的正文", "修后正文补足承接。"]);
     assert.equal(reviewCount, 2);
     assert.equal(result.retryCountUsed, 1);
+    assert.deepEqual(consumedRetries, ["quality_repair"]);
     assert.equal(result.pass, false);
-    assert.deepEqual(generationStates, ["reviewed", "reviewed"]);
-    assert.deepEqual(savedDrafts, [
-      {
-        content: "生成后的正文",
-        generationState: "drafted",
-      },
-      {
-        content: "修后正文补足承接。",
-        generationState: "repaired",
-      },
-    ]);
+    assert.deepEqual(generationStates, ["reviewed"]);
+    assert.deepEqual(savedDrafts, [{
+      content: "生成后的正文",
+      generationState: "drafted",
+    }]);
+    assert.equal(result.repairSelection.selected, "original");
     assert.equal(finalSyncs.length, 1);
-    assert.equal(finalizationCalls.length, 1);
-    assert.equal(finalizationCalls[0].mode, "degraded");
-    assert.equal(finalizationCalls[0].reason, "max_repair_attempts_exhausted");
-    assert.equal(finalizationCalls[0].qualityDebt, true);
-    assert.equal(finalizationCalls[0].content, "修后复审正文");
+    assert.equal(finalizationCalls.length, 0);
   } finally {
     promptRunner.runStructuredPrompt = originalRunStructuredPrompt;
   }
@@ -1047,6 +1332,7 @@ test("runPipelineChapterWithRuntime clamps maxRetries to a single repair pass", 
         },
         async syncFinalChapterArtifacts(_novelId, _chapterId, content) {
           finalSyncs.push(content);
+          return completedArtifactSync(content);
         },
         async finalizeChapterContent({ content }) {
           reviewCount += 1;
@@ -1056,6 +1342,7 @@ test("runPipelineChapterWithRuntime clamps maxRetries to a single repair pass", 
             runtimePackage: createRuntimePackage(reviewCount === 1 ? 72 : 73),
           };
         },
+        async commitFinalizedChapterContent() {},
         async markChapterGenerationState(_chapterId, generationState) {
           generationStates.push(generationState);
         },
@@ -1080,27 +1367,17 @@ test("runPipelineChapterWithRuntime clamps maxRetries to a single repair pass", 
     assert.equal(reviewCount, 2);
     assert.equal(result.retryCountUsed, 1);
     assert.equal(result.pass, false);
-    assert.deepEqual(generationStates, ["reviewed", "reviewed"]);
-    assert.deepEqual(savedDrafts, [
-      {
-        content: "生成后的正文",
-        generationState: "drafted",
-        options: {
-          scheduleBackgroundSync: false,
-          artifactSyncMode: "adaptive",
-          syncArtifacts: false,
-        },
+    assert.deepEqual(generationStates, ["reviewed"]);
+    assert.deepEqual(savedDrafts, [{
+      content: "生成后的正文",
+      generationState: "drafted",
+      options: {
+        scheduleBackgroundSync: false,
+        artifactSyncMode: "adaptive",
+        syncArtifacts: false,
       },
-      {
-        content: "修后正文补足承接。",
-        generationState: "repaired",
-        options: {
-          scheduleBackgroundSync: false,
-          artifactSyncMode: "adaptive",
-          syncArtifacts: false,
-        },
-      },
-    ]);
+    }]);
+    assert.equal(result.repairSelection.selected, "original");
     assert.equal(finalSyncs.length, 1);
   } finally {
     promptRunner.runStructuredPrompt = originalRunStructuredPrompt;

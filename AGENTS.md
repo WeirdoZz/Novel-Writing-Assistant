@@ -1,5 +1,10 @@
 # Safety Rules
 
+## 项目技能启用范围（临时）
+
+- 本仓库只启用 `impeccable`，用于界面设计、操作流程和易用性评审。其余技能一律暂停，包括仓库内、全局安装及插件提供的技能。恢复范围由用户明确指定。
+- 暂停期间跳过下文对技能的调用、安装和创建要求。需要检查提交范围或维护发布说明时，直接按本文件的规则执行。
+
 ## Data Protection (Highest Priority)
 
 - Never execute any destructive data operation without a verified backup first.
@@ -23,11 +28,13 @@
 ## Auto-Director Quality Gate Rules (Highest Priority)
 
 - Chapter audit, acceptance, and quality-loop results must not automatically block the global auto-director or full-book execution chain.
+- This non-blocking behavior is the default for the completion-first issue policy. When the task snapshot explicitly selects a quality-first policy and its unified issue decision is `pause_for_manual`, the pipeline must pause at the saved chapter boundary and wait for explicit recovery instead of overriding the preset.
 - Non-global chapter quality problems, including `local_patch_plan`, `continue_with_warning`, `patchable_obligation_gap`, `draft_obligation_unmet`, recoverable repair failures, and `defer_and_continue` quality debt, must be recorded as chapter-level quality debt or local repair guidance and allow the remaining chapter range to continue.
 - Only an explicit `stop_for_replan`, `replan_required`, `recommendedAction=replan`, unrecoverable generation failure with no usable chapter content, or a runtime safety/data integrity failure may stop the global chain.
 - Do not route local audit issues into `replanAlertDetails`, `PIPELINE_REPLAN_REQUIRED`, or the `replan_required` checkpoint unless the structured AI/runtime decision explicitly says the neighboring chapter plan must stop for replan.
 - If local repair has already been attempted and residual issues remain but the chapter has usable content, prefer degraded finalization plus quality debt over failing the whole auto-director task.
 - UI, task projection, and recovery logic must preserve this distinction: local quality debt is a visible warning and follow-up item, not a failed auto-director workflow.
+- A policy-driven manual pause must use the existing pending-manual-recovery state. Background polling and worker recovery must not clear it; only an explicit user recovery command may resume the pipeline.
 - Book-level auto-director projections with `failed`, `blocked`, or `waiting_recovery` status and a latest task must remain visible in AI cockpit, task drawer, and recovery entrypoints even when the URL does not include `directorTaskId`; `workspaceTaskId` is a manual workspace lane and must never be used as a substitute director task id.
 
 ## Product Context (Highest Priority)
@@ -42,6 +49,15 @@
 - Do not assume the primary user can manually repair structure, pacing, character arcs, or chapter planning without substantial AI support.
 - If there is a tradeoff between expert-oriented flexibility and beginner completion rate, prefer the path that better helps a novice user successfully produce a complete novel.
 
+## Task Center Role Rules (Highest Priority)
+
+- The task center is presented to users as “运行记录”. It is a read-only list for task status, progress, errors, recovery location, history, and source-page navigation; it is not a workflow operation surface.
+- Do not place task-mutating actions in the task center, including continue, recover, retry, cancel, replan, repair, approve, or archive actions.
+- Put each workflow action on the source page or workbench where the user can see the relevant creative context, affected scope, saved results, and consequence of the action.
+- The task center may refresh, filter, select, inspect, and open a source page. These read and navigation controls must not change task state.
+- Task projections and recovery candidates must carry a stable source route so a failed or paused record can return the user to the correct actionable page.
+- Product copy and documentation must not instruct users to perform recovery or retry inside the task center. It may tell users to inspect the record there and then return to the source page to act.
+
 ## UI Copy Rules
 
 - All user-facing UI copy must explain the function from the user's perspective: what the user can do, what the system is helping with, or what the next step is.
@@ -55,12 +71,21 @@
 - If a workflow belongs in another module, explain the correct user entry point directly, for example "从小说基础信息设置书级默认写法", rather than "书级默认写法已经迁回小说页".
 - Before finishing UI work, review newly added copy and rewrite any sentence that sounds like it is talking to the developer or describing the modification process.
 
+## UI Visual Rules
+
+- The client uses project-owned UI primitives, Tailwind CSS, and semantic CSS variables. Do not add or install new shadcn/ui components, run shadcn generators, or treat shadcn defaults as the product's visual authority. Existing files under `client/src/components/ui/` are maintained as project-owned compatibility primitives.
+- Use a low-border visual hierarchy by default. Ordinary content grouping must rely on typography, spacing, alignment, subtle background contrast, and section dividers instead of visible card borders and shadows.
+- Default content surfaces must not render a visible border or shadow. Add a border only when it communicates an interaction or semantic boundary: form controls, selected or focus state, warning/error state, table/list separation, drag/drop targets, or floating layers such as dialogs and menus.
+- Avoid nested bordered cards. When a surface already establishes the outer boundary, inner groups should be borderless rows, sections, muted backgrounds, or separators.
+- Shadows are reserved for floating layers and temporary elevation. Persistent page content, dashboards, lists, and settings sections should remain flat unless a documented interaction requires elevation.
+- Before finishing UI work, inspect the result for repeated rectangles. If removing a border does not reduce comprehension or interaction clarity, remove it.
+
 ## Architecture Rules
 
 - If a single source file becomes too long, it must be split into functional modules.
-- Preferred threshold: keep a single source file around 600 lines.
-- Floating range: 500-700 lines is acceptable when module cohesion is still clear and the file is not becoming hard to maintain.
-- Hard threshold: when a source file exceeds 700 lines, refactoring and modularization are mandatory before continuing feature expansion.
+- Preferred threshold: keep a single source file around 1,200 lines.
+- Floating range: 1,000-1,300 lines is acceptable when module cohesion is still clear and the file is not becoming hard to maintain.
+- Hard threshold: when a source file exceeds 1,300 lines, refactoring and modularization are mandatory before continuing feature expansion.
 - Long-file splitting must improve module boundaries, not merely reduce line count.
 - Before splitting a long file, list its responsibilities and separate business rules, application orchestration, persistence/external adapters, and HTTP/API mapping.
 - Do not split an oversized file by adding loose same-level files such as generic `helper`, `utils`, `shared`, or `runtime` files without clear module ownership.
@@ -161,8 +186,10 @@ These areas have the highest priority for wiki accumulation:
 
 ## Agent Collaboration Rules
 
+- Before creating, resuming, or assigning work to a subagent, ask the user and obtain explicit approval for that specific delegation. General authorization to continue development and earlier subagent approval do not carry over to another delegation.
+- An approved subagent must use an explicitly selected Luna-series model. Never inherit the current model, and never invoke Astra, Sol, Terra, or another higher-tier or non-Luna model as a subagent. If Luna is unavailable, continue without subagents and report the limitation.
 - The project allows subagents to assist with development, investigation, verification, and documentation work when the active tool environment and higher-priority instructions permit it.
-- Use subagents for well-scoped parallel work such as independent codebase exploration, focused implementation slices, documentation audits, or non-blocking verification.
+- After that specific approval, use Luna subagents only for well-scoped work such as independent codebase exploration, focused implementation slices, documentation audits, or non-blocking verification.
 - When delegating implementation, assign clear ownership of files or modules. Subagents must not revert or overwrite changes made by others.
 - Do not use subagents to bypass project safety rules, data protection rules, branch workflow, prompt governance, or release-note / wiki requirements.
 - Do not delegate destructive operations, database resets, migrations with data-loss risk, public release uploads, or branch promotion decisions.
@@ -171,6 +198,7 @@ These areas have the highest priority for wiki accumulation:
 ## Verification Reuse Rules
 
 - Prefer targeted verification that matches the actual change scope.
+- For UI-facing project modifications, do not run browser, screenshot, Playwright, visual, or manual interaction verification by default; the user will perform UI acceptance testing. Use code-level checks such as typecheck or focused tests when they fit the change, and clearly state that UI verification is left to the user.
 - If a recent build, typecheck, packaging check, or test run already covers the same code paths after the relevant files last changed, do not repeat the same expensive verification by default.
 - Before reusing recent verification, confirm the evidence is recent, tied to the same branch or commit range, and not invalidated by subsequent changes.
 - Build commands can take significant time. Avoid repeated `pnpm build`, `pnpm typecheck`, desktop packaging, or full test-suite runs when the current diff is documentation-only or already covered by a recent successful run.
@@ -224,6 +252,14 @@ These areas have the highest priority for wiki accumulation:
 - When packaging is requested and there is no explicit, current, repo-specific knowledge that local packaging is required, prefer triggering the GitHub-side packaging workflow rather than inventing local packaging steps.
 - Do not run local desktop packaging just to guess the release process. Local packaging is appropriate only when the user explicitly asks for local artifacts, the task is packaging verification, or the relevant docs/scripts clearly require local staging.
 - GitHub-side packaging still must obey the version/tag rules above. If the correct workflow, tag, branch, or version is unclear, stop and verify the release identifier before triggering packaging.
+- After pushing and triggering GitHub packaging, hand off with the pushed ref and workflow link. Do not keep waiting, repeatedly fetch packaging status or logs, or create a packaging monitor by default.
+- Wait for packaging or check its result only when the user explicitly asks to wait, monitor, or inspect the result. A successful push or trigger is evidence that packaging was triggered; claim successful publication only when completed-release evidence is already available.
+
+## Mintlify Desktop Release Documentation
+
+- When preparing a new stable desktop release, use the version in `desktop/package.json` to prepare `docs/releases/mintlify/vX.Y.Z.json` in the release candidate. Include a nonempty `zh` array and a nonempty `en` array, each containing single-line Markdown bullet bodies.
+- An agent drafting the summary must inspect the user-visible changes for the release being prepared. For a published release, use the matching GitHub Release and verify the tag. Keep the localized summaries aligned in meaning and use the existing 新增、优化、修复 order for applicable changes. Leave unverified changes, dates, and download claims out of the summary.
+- The release sync workflow verifies the official tag and uploaded installation assets, then updates the generated version labels, download links, and changelog entries in the two languages. Use its dry run or manual rerun for version corrections. Follow [Mintlify desktop release documentation sync](docs/wiki/workflows/mintlify-release-document-sync.md) for the inputs and checks.
 
 ## Prompt Governance
 
@@ -240,6 +276,13 @@ These areas have the highest priority for wiki accumulation:
 - For naming and registration workflow, follow `server/src/prompting/README.md`.
 
 ## README Release Notes Workflow
+
+### Commit And Iteration Summary Format
+
+- Commit, push, PR, and release iteration summaries must be organized by user-visible outcome under `新增`、`优化`、`修复`; omit categories with no applicable content.
+- New commit subjects must start with the dominant category as `新增：`、`优化：` or `修复：`, followed by a concise description of the user outcome.
+- Before publishing a batch of unpushed commits, inspect the complete unpublished range rather than only the working tree or latest commit, then merge duplicate items into one iteration summary.
+- Keep implementation details, file lists, test names, and internal schema identifiers out of user-facing summaries unless users need the exact term to operate the product.
 
 - Before any commit, push, or PR step in this repository, use the `readme-release-updater` skill from `${CODEX_HOME:-~/.codex}/skills/readme-release-updater` to inspect the Git scope, summarize the user-visible changes, update `docs/releases/release-notes.md`, and refresh `README.md` `## 最新更新` when applicable.
 - If the `readme-release-updater` skill does not exist in the expected Codex skills directory, create it first before any commit, push, or PR step instead of skipping the workflow.
@@ -259,6 +302,7 @@ These areas have the highest priority for wiki accumulation:
 - If multiple user-visible updates are recorded on the same date, merge them under the same date heading in `docs/releases/release-notes.md`; `README.md` should keep only that date's latest merged summary.
 - If the current diff is purely internal and has no clear user-facing impact, state that explicitly and skip both release-note updates instead of forcing a noisy entry.
 - Write both release-note surfaces from the user's perspective: describe capabilities, workflow improvements, and visible product behavior instead of file names, route names, service names, tests, or refactor details.
+- Release notes and README latest updates must read like normal user-facing product notes, not developer acceptance notes. Avoid raw implementation vocabulary such as internal prompt ids, schema names, JSON repair terms, enum aliases, database/API details, test names, or "we changed this" process narration unless the user must see that exact UI label to use the product. Translate technical work into the user outcome, for example "章节规划失败后会给 AI 更明确的重试方向" instead of "补齐 JSON skeleton 和 schema preprocess".
 
 ## Release Identification Rules
 

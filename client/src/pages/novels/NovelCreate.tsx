@@ -1,16 +1,18 @@
-import { useEffect, useState } from "react";
-import type { UnifiedTaskDetail } from "@ai-novel/shared/types/task";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useEffect, useRef, useState } from "react";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { normalizeWritingLanguage } from "@ai-novel/shared/types/novel";
 import { BOOK_ANALYSIS_SECTIONS } from "@ai-novel/shared/types/bookAnalysis";
-import { flattenGenreTreeOptions, getGenreTree } from "@/api/genre";
+import { filterGenreTreeForLanguage, flattenGenreTreeOptions, getGenreTree } from "@/api/genre";
 import { bootstrapNovelWorkflow } from "@/api/novelWorkflow";
-import { createNovel } from "@/api/novel";
+import { createNovel, getNovelDetail } from "@/api/novel";
+import {getDirectorWorkspaceHref, getNovelWorkspaceHref} from "@/lib/novelRoutes";
 import { queryKeys } from "@/api/queryKeys";
-import { flattenStoryModeTreeOptions, getStoryModeTree } from "@/api/storyMode";
+import { filterStoryModeTreeForLanguage, flattenStoryModeTreeOptions, getStoryModeTree } from "@/api/storyMode";
 import { getWorldList } from "@/api/world";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import NovelAutoDirectorDialog from "./components/NovelAutoDirectorDialog";
+import { Button } from "@/components/ui/button";
+import { createUiMessageError, getLocale, useTranslation } from "@/i18n";
+import { buildCandidateTaskHref } from "@/lib/novelRoutes";
 import NovelBasicInfoForm from "./components/NovelBasicInfoForm";
 import NovelCreateResourceRecommendationCard from "./components/NovelCreateResourceRecommendationCard";
 import { BookFramingQuickFillButton } from "./components/basicInfoForm/BookFramingQuickFillButton";
@@ -23,15 +25,15 @@ import {
 } from "./novelBasicInfo.shared";
 
 export default function NovelCreate() {
+  const { t } = useTranslation("novelSetup");
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [basicForm, setBasicForm] = useState(() => createDefaultNovelBasicFormState());
-  const [restoredWorkflowTask, setRestoredWorkflowTask] = useState<UnifiedTaskDetail | null>(null);
-  const [directorWorkflowTaskId, setDirectorWorkflowTaskId] = useState("");
+  const [basicForm, setBasicForm] = useState(() => createDefaultNovelBasicFormState(searchParams.get("workflowTaskId") ? undefined : getLocale()));
 
   const workflowTaskIdFromQuery = searchParams.get("workflowTaskId") ?? "";
   const workflowMode = searchParams.get("mode");
+  const submittingTask = useRef("");
 
   const worldListQuery = useQuery({
     queryKey: queryKeys.worlds.all,
@@ -42,12 +44,20 @@ export default function NovelCreate() {
     queryKey: queryKeys.genres.all,
     queryFn: getGenreTree,
   });
-  const genreOptions = flattenGenreTreeOptions(genreTreeQuery.data?.data ?? []);
+  const genreOptions = flattenGenreTreeOptions(
+    filterGenreTreeForLanguage(genreTreeQuery.data?.data ?? [], basicForm.writingLanguage, [basicForm.genreId]),
+  );
   const storyModeTreeQuery = useQuery({
     queryKey: queryKeys.storyModes.all,
     queryFn: getStoryModeTree,
   });
-  const storyModeOptions = flattenStoryModeTreeOptions(storyModeTreeQuery.data?.data ?? []);
+  const storyModeOptions = flattenStoryModeTreeOptions(
+    filterStoryModeTreeForLanguage(
+      storyModeTreeQuery.data?.data ?? [],
+      basicForm.writingLanguage,
+      [basicForm.primaryStoryModeId, basicForm.secondaryStoryModeId],
+    ),
+  );
 
   const {
     sourceBookAnalysesQuery,
@@ -83,31 +93,40 @@ export default function NovelCreate() {
     sourceNovelBookAnalysisOptions,
   ]);
 
+  useEffect(() => {
+    if (workflowMode !== "director") {
+      return;
+    }
+    navigate(workflowTaskIdFromQuery
+      ? buildCandidateTaskHref(workflowTaskIdFromQuery)
+      : "/novels/auto-director", { replace: true });
+  }, [navigate, workflowMode, workflowTaskIdFromQuery]);
+
   const restoreWorkflowMutation = useMutation({
     mutationFn: () => bootstrapNovelWorkflow({
       workflowTaskId: workflowTaskIdFromQuery || undefined,
-      lane: workflowMode === "director" ? "auto_director" : "manual_create",
+      lane: "manual_create",
     }),
-    onSuccess: (response) => {
+    onSuccess: async (response) => {
       const task = response.data;
-      setRestoredWorkflowTask(task ?? null);
       if (!task) {
         return;
       }
-      const seedPayload = (task.meta.seedPayload ?? null) as { basicForm?: Partial<typeof basicForm> } | null;
-      if (seedPayload?.basicForm) {
-        setBasicForm((prev) => patchNovelBasicForm(prev, seedPayload.basicForm ?? {}));
+      const linkedNovelId = task.resumeTarget?.novelId;
+      if (linkedNovelId) {
+        const novel = (await getNovelDetail(linkedNovelId)).data;
+        if (novel) navigate(getNovelWorkspaceHref(novel), {replace: true});
+        return;
       }
-      if (workflowMode === "director") {
-        setDirectorWorkflowTaskId(task.id);
-      }
+      const seedPayload = (task.meta.seedPayload ?? null) as { basicForm?: Partial<typeof basicForm>; writingLanguage?: unknown } | null;
+      setBasicForm((prev) => patchNovelBasicForm(prev, {
+        ...seedPayload?.basicForm,
+        writingLanguage: normalizeWritingLanguage(seedPayload?.basicForm?.writingLanguage ?? seedPayload?.writingLanguage),
+      }));
       if (task.id !== workflowTaskIdFromQuery) {
         setSearchParams((prev) => {
           const next = new URLSearchParams(prev);
           next.set("workflowTaskId", task.id);
-          if (workflowMode === "director") {
-            next.set("mode", "director");
-          }
           return next;
         }, { replace: true });
       }
@@ -115,11 +134,7 @@ export default function NovelCreate() {
   });
 
   useEffect(() => {
-    if (!workflowTaskIdFromQuery) {
-      setRestoredWorkflowTask(null);
-      if (workflowMode !== "director") {
-        setDirectorWorkflowTaskId("");
-      }
+    if (!workflowTaskIdFromQuery || workflowMode === "director" || workflowTaskIdFromQuery === submittingTask.current) {
       return;
     }
     restoreWorkflowMutation.mutate();
@@ -127,129 +142,92 @@ export default function NovelCreate() {
 
   const createNovelMutation = useMutation({
     mutationFn: async () => {
-      const task = await bootstrapNovelWorkflow({
-        lane: "manual_create",
-        title: basicForm.title,
-        seedPayload: {
-          basicForm,
-        },
-      });
-      const created = await createNovel(buildNovelCreatePayload(basicForm));
-      const novelId = created.data?.id;
-      if (!novelId) {
-        return {
-          response: created,
-          workflowTaskId: task.data?.id ?? "",
-        };
+      const taskId = workflowTaskIdFromQuery || submittingTask.current || `manual-create-${Array.from(
+        crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0"),
+      ).join("")}`;
+      submittingTask.current = taskId;
+      if (!workflowTaskIdFromQuery) {
+        setSearchParams(previous => {
+          const next = new URLSearchParams(previous);
+          next.set("workflowTaskId", taskId);
+          return next;
+        }, {replace: true});
       }
-      const attached = await bootstrapNovelWorkflow({
-        workflowTaskId: task.data?.id,
-        novelId,
-        lane: "manual_create",
-        title: created.data?.title,
-        seedPayload: {
-          basicForm,
-        },
+      const task = await bootstrapNovelWorkflow({
+        workflowTaskId: taskId, lane: "manual_create", title: basicForm.title, seedPayload: {basicForm},
       });
-      return {
-        response: created,
-        workflowTaskId: attached.data?.id ?? task.data?.id ?? "",
-      };
+      if (!task.data?.id) throw createUiMessageError({ key: "novelSetup:presentation.taskSaveFailed" });
+      return createNovel({...buildNovelCreatePayload(basicForm), manualWorkflowTaskId: task.data.id});
     },
-    onSuccess: async ({ response, workflowTaskId }) => {
+    onSuccess: async (response) => {
       await queryClient.invalidateQueries({ queryKey: queryKeys.novels.all });
       if (response.data?.id) {
+        const directorHref = getDirectorWorkspaceHref(response.data);
+        if (directorHref) {navigate(directorHref);return;}
         const search = new URLSearchParams();
         search.set("stage", "basic");
-        if (workflowTaskId) {
-          search.set("workspaceTaskId", workflowTaskId);
-        }
         navigate(`/novels/${response.data.id}/edit?${search.toString()}`);
       }
     },
   });
 
   return (
-    <div className="mx-auto max-w-5xl space-y-4">
-      <Card>
-        <CardHeader>
-          <CardTitle>创建小说项目</CardTitle>
-          <CardDescription>
-            先把这本书写给谁、靠什么吸引追读、前 30 章要兑现什么定义清楚。这里的设置会直接影响后续主线规划、世界边界、写法建议和 AI 生成行为，创建后仍可继续调整。
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <NovelBasicInfoForm
-            basicForm={basicForm}
-            genreOptions={genreOptions}
-            storyModeOptions={storyModeOptions}
-            worldOptions={worldListQuery.data?.data ?? []}
-            sourceNovelOptions={sourceNovelOptions}
-            sourceKnowledgeOptions={sourceKnowledgeOptions}
-            sourceNovelBookAnalysisOptions={sourceNovelBookAnalysisOptions}
-            isLoadingSourceNovelBookAnalyses={sourceBookAnalysesQuery.isLoading}
-            availableBookAnalysisSections={[...BOOK_ANALYSIS_SECTIONS]}
-            onFormChange={(patch) => setBasicForm((prev) => patchNovelBasicForm(prev, patch))}
-            onSubmit={() => createNovelMutation.mutate()}
-            isSubmitting={createNovelMutation.isPending}
-            submitLabel="创建并进入项目"
-            showPublicationStatus={false}
-            framingQuickFill={(
-              <BookFramingQuickFillButton
-                basicForm={basicForm}
-                genreOptions={genreOptions}
-                onApplySuggestion={(patch) => setBasicForm((prev) => patchNovelBasicForm(prev, patch))}
-              />
-            )}
-            resourceRecommendation={(
-              <NovelCreateResourceRecommendationCard
-                basicForm={basicForm}
-                onApplySuggestion={(patch) => setBasicForm((prev) => patchNovelBasicForm(prev, patch))}
-              />
-            )}
-            projectQuickStart={(
-              <NovelAutoDirectorDialog
-                basicForm={basicForm}
-                genreOptions={genreOptions}
-                worldOptions={worldListQuery.data?.data ?? []}
-                workflowTaskId={directorWorkflowTaskId}
-                restoredTask={restoredWorkflowTask}
-                initialOpen={workflowMode === "director"}
-                onBasicFormChange={(patch) => setBasicForm((prev) => patchNovelBasicForm(prev, patch))}
-                onWorkflowTaskChange={(taskId) => {
-                  setDirectorWorkflowTaskId(taskId);
-                  setSearchParams((prev) => {
-                    const next = new URLSearchParams(prev);
-                    next.set("workflowTaskId", taskId);
-                    next.set("mode", "director");
-                    return next;
-                  }, { replace: true });
-                }}
-                onConfirmed={({ novelId, workflowTaskId, resumeTarget }) => {
-                  const search = new URLSearchParams();
-                  search.set("stage", resumeTarget?.stage ?? "story_macro");
-                  if (workflowTaskId) {
-                    search.set("directorTaskId", workflowTaskId);
-                  }
-                  if (resumeTarget?.chapterId) {
-                    search.set("chapterId", resumeTarget.chapterId);
-                  }
-                  if (resumeTarget?.volumeId) {
-                    search.set("volumeId", resumeTarget.volumeId);
-                  }
-                  navigate(`/novels/${novelId}/edit?${search.toString()}`);
-                }}
-              />
-            )}
-            titleQuickFill={(
-              <NovelCreateTitleQuickFill
-                basicForm={basicForm}
-                onApplyTitle={(title) => setBasicForm((prev) => patchNovelBasicForm(prev, { title }))}
-              />
-            )}
-          />
-        </CardContent>
-      </Card>
+    <div className="mx-auto max-w-5xl space-y-7 px-3 py-4 sm:px-4 lg:px-0">
+      <section className="flex flex-col gap-5 sm:flex-row sm:items-start sm:justify-between">
+        <div className="max-w-3xl">
+          <h1 className="text-3xl font-semibold tracking-normal text-foreground">{t("presentation.createProject")}</h1>
+          <p className="mt-3 text-sm leading-6 text-muted-foreground">
+            {t("presentation.projectIntro")}
+          </p>
+        </div>
+        <Button type="button" asChild className="shrink-0">
+          <Link to="/novels/auto-director">{t("presentation.startWithDirector")}</Link>
+        </Button>
+      </section>
+
+      <section className="space-y-4">
+        <div>
+          <div className="text-lg font-semibold leading-7 text-foreground">{t("manualCreate")}</div>
+          <div className="mt-1 max-w-3xl text-sm leading-6 text-muted-foreground">
+            {t("presentation.manualIntro")}
+          </div>
+        </div>
+        <NovelBasicInfoForm
+          basicForm={basicForm}
+          genreOptions={genreOptions}
+          storyModeOptions={storyModeOptions}
+          worldOptions={worldListQuery.data?.data ?? []}
+          sourceNovelOptions={sourceNovelOptions}
+          sourceKnowledgeOptions={sourceKnowledgeOptions}
+          sourceNovelBookAnalysisOptions={sourceNovelBookAnalysisOptions}
+          isLoadingSourceNovelBookAnalyses={sourceBookAnalysesQuery.isLoading}
+          availableBookAnalysisSections={[...BOOK_ANALYSIS_SECTIONS]}
+          onFormChange={(patch) => setBasicForm((prev) => patchNovelBasicForm(prev, patch))}
+          onSubmit={() => createNovelMutation.mutate()}
+          isSubmitting={createNovelMutation.isPending}
+          submitLabel={t("presentation.createAndOpen")}
+          showPublicationStatus={false}
+          framingQuickFill={(
+            <BookFramingQuickFillButton
+              basicForm={basicForm}
+              genreOptions={genreOptions}
+              onApplySuggestion={(patch) => setBasicForm((prev) => patchNovelBasicForm(prev, patch))}
+            />
+          )}
+          resourceRecommendation={(
+            <NovelCreateResourceRecommendationCard
+              basicForm={basicForm}
+              onApplySuggestion={(patch) => setBasicForm((prev) => patchNovelBasicForm(prev, patch))}
+            />
+          )}
+          titleQuickFill={(
+            <NovelCreateTitleQuickFill
+              basicForm={basicForm}
+              onApplyTitle={(title) => setBasicForm((prev) => patchNovelBasicForm(prev, { title }))}
+            />
+          )}
+        />
+      </section>
     </div>
   );
 }

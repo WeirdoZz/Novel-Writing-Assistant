@@ -1,15 +1,13 @@
+import type { Prisma } from "@prisma/client";
 import { serializeCommercialTagsJson } from "@ai-novel/shared/types/novelFraming";
-import type { NovelAutoDirectorTaskSummary } from "@ai-novel/shared/types/novel";
 import { prisma } from "../../db/prisma";
 import { AppError } from "../../middleware/errorHandler";
-import { mapNovelAutoDirectorTaskSummary } from "../task/novelWorkflowTaskSummary";
-import { getArchivedTaskIdSet } from "../task/taskArchive";
 import { NovelWorkflowService } from "./workflow/NovelWorkflowService";
 import { NovelContinuationService } from "./NovelContinuationService";
 import { NovelVolumeService } from "./volume/NovelVolumeService";
 import { STORY_WORLD_SLICE_SCHEMA_VERSION } from "./storyWorldSlice/storyWorldSlicePersistence";
-import { syncChapterArtifacts } from "./novelChapterArtifacts";
-import { listNovelTokenUsageByNovelIds } from "./novelTokenUsageSummary";
+import { ManualChapterService } from "./chapterEditor";
+import { listNovels } from "./catalog";
 import {
   ChapterInput,
   CreateNovelInput,
@@ -22,11 +20,15 @@ import {
   UpdateNovelInput,
 } from "./novelCoreShared";
 import { queueRagDelete, queueRagUpsert } from "./novelCoreSupport";
+import { novelEventBus } from "../../events/publisher";
+import { readActiveManuscriptChapters, rejectLegacyManuscriptWrite } from "../../modules/novel/manuscript/application/ManuscriptIsolation";
+import * as novelDeletion from "./lifecycle";
 
 export class NovelCoreCrudService {
   private readonly novelContinuationService = new NovelContinuationService();
   private readonly workflowService = new NovelWorkflowService();
   private readonly volumeService = new NovelVolumeService();
+  private readonly manualChapters = new ManualChapterService(this.volumeService);
 
   private validateStoryModeSelection(primaryStoryModeId?: string | null, secondaryStoryModeId?: string | null): void {
     if (primaryStoryModeId && secondaryStoryModeId && primaryStoryModeId === secondaryStoryModeId) {
@@ -34,178 +36,24 @@ export class NovelCoreCrudService {
     }
   }
 
-  async listNovels({ page, limit }: PaginationInput) {
-    const [items, total] = await Promise.all([
-      prisma.novel.findMany({
-        skip: (page - 1) * limit,
-        take: limit,
-        orderBy: { updatedAt: "desc" },
-        select: {
-          id: true,
-          title: true,
-          description: true,
-          targetAudience: true,
-          bookSellingPoint: true,
-          competingFeel: true,
-          first30ChapterPromise: true,
-          commercialTagsJson: true,
-          status: true,
-          writingMode: true,
-          projectMode: true,
-          narrativePov: true,
-          pacePreference: true,
-          styleTone: true,
-          emotionIntensity: true,
-          aiFreedom: true,
-          postGenerationStyleReviewEnabled: true,
-          defaultChapterLength: true,
-          estimatedChapterCount: true,
-          projectStatus: true,
-          storylineStatus: true,
-          outlineStatus: true,
-          resourceReadyScore: true,
-          sourceNovelId: true,
-          sourceKnowledgeDocumentId: true,
-          continuationBookAnalysisId: true,
-          continuationBookAnalysisSections: true,
-          genreId: true,
-          primaryStoryModeId: true,
-          secondaryStoryModeId: true,
-          worldId: true,
-          createdAt: true,
-          updatedAt: true,
-          genre: { select: { id: true, name: true } },
-          world: { select: { id: true, name: true, worldType: true } },
-          _count: { select: { chapters: true, characters: true, plotBeats: true } },
-        },
-      }),
-      prisma.novel.count(),
-    ]);
-
-    const latestAutoDirectorTaskByNovelId = await this.listLatestVisibleAutoDirectorTasksByNovelIds(
-      items.map((item) => item.id),
-    );
-    const tokenUsageByNovelId = await listNovelTokenUsageByNovelIds(items.map((item) => item.id));
-
-    return {
-      items: items.map((item) => ({
-        ...normalizeNovelOutput(item),
-        latestAutoDirectorTask: latestAutoDirectorTaskByNovelId.get(item.id) ?? null,
-        tokenUsage: tokenUsageByNovelId.get(item.id) ?? null,
-      })),
-      page,
-      limit,
-      total,
-      totalPages: Math.max(1, Math.ceil(total / limit)),
-    };
-  }
-
-  private async listLatestVisibleAutoDirectorTasksByNovelIds(
-    novelIds: string[],
-    allowHealing = false,
-  ): Promise<Map<string, NovelAutoDirectorTaskSummary>> {
-    const uniqueNovelIds = Array.from(new Set(novelIds.filter((id) => id.trim().length > 0)));
-    if (uniqueNovelIds.length === 0) {
-      return new Map();
+  private async validateReferenceBookAnalysis(analysisId: string | null | undefined): Promise<void> {
+    if (!analysisId) {
+      return;
     }
-
-    const rows = await prisma.novelWorkflowTask.findMany({
-      where: {
-        lane: "auto_director",
-        novelId: {
-          in: uniqueNovelIds,
-        },
-      },
-      select: {
-        id: true,
-        novelId: true,
-        lane: true,
-        status: true,
-        progress: true,
-        currentStage: true,
-        currentItemKey: true,
-        currentItemLabel: true,
-        checkpointType: true,
-        checkpointSummary: true,
-        resumeTargetJson: true,
-        seedPayloadJson: true,
-        lastError: true,
-        heartbeatAt: true,
-        finishedAt: true,
-        milestonesJson: true,
-        title: true,
-        updatedAt: true,
-      },
-      orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
+    const analysis = await prisma.bookAnalysis.findFirst({
+      where: { id: analysisId, status: "succeeded" },
+      select: { id: true },
     });
-
-    if (rows.length === 0) {
-      return new Map();
+    if (!analysis) {
+      throw new AppError("参考拆书不存在或尚未完成。", 400);
     }
-
-    if (allowHealing) {
-      const healed = await Promise.all(
-        rows.map((row) => this.workflowService.healAutoDirectorTaskState(row.id, row)),
-      );
-      if (healed.some(Boolean)) {
-        return this.listLatestVisibleAutoDirectorTasksByNovelIds(uniqueNovelIds, false);
-      }
-    }
-
-    const archivedTaskIds = await getArchivedTaskIdSet("novel_workflow", rows.map((row) => row.id));
-    const visibleRows: typeof rows = [];
-    const seenNovelIds = new Set<string>();
-    for (const row of rows) {
-      if (!row.novelId || archivedTaskIds.has(row.id) || seenNovelIds.has(row.novelId)) {
-        continue;
-      }
-      visibleRows.push(row);
-      seenNovelIds.add(row.novelId);
-    }
-
-    const liveTaskIds = visibleRows
-      .filter((row) => row.status === "queued" || row.status === "running" || row.status === "waiting_approval")
-      .map((row) => row.id);
-    const latestLiveStepLabelByTaskId = new Map<string, string>();
-    if (liveTaskIds.length > 0) {
-      const liveSteps = await prisma.directorStepRun.findMany({
-        where: {
-          taskId: {
-            in: liveTaskIds,
-          },
-          status: {
-            in: ["running", "waiting_approval", "blocked_scope"],
-          },
-        },
-        select: {
-          taskId: true,
-          label: true,
-        },
-        orderBy: [{ updatedAt: "desc" }, { startedAt: "desc" }],
-      });
-      for (const step of liveSteps) {
-        if (!latestLiveStepLabelByTaskId.has(step.taskId) && step.label.trim().length > 0) {
-          latestLiveStepLabelByTaskId.set(step.taskId, step.label.trim());
-        }
-      }
-    }
-
-    const taskByNovelId = new Map<string, NovelAutoDirectorTaskSummary>();
-    for (const row of visibleRows) {
-      const novelId = row.novelId;
-      if (!novelId) {
-        continue;
-      }
-      const rowCurrentItemLabel = row.currentItemLabel?.trim() || null;
-      taskByNovelId.set(novelId, mapNovelAutoDirectorTaskSummary({
-        ...row,
-        currentItemLabel: rowCurrentItemLabel ?? latestLiveStepLabelByTaskId.get(row.id) ?? row.currentItemLabel,
-      }));
-    }
-    return taskByNovelId;
   }
 
-  async createNovel(input: CreateNovelInput) {
+  listNovels(input: PaginationInput) {
+    return listNovels(input);
+  }
+
+  async createNovel(input: CreateNovelInput, tx?: Prisma.TransactionClient) {
     const writingMode = input.writingMode ?? "original";
     const sourceNovelId = input.sourceNovelId ?? null;
     const sourceKnowledgeDocumentId = input.sourceKnowledgeDocumentId ?? null;
@@ -214,6 +62,10 @@ export class NovelCoreCrudService {
       writingMode === "continuation" && (sourceNovelId || sourceKnowledgeDocumentId) ? continuationBookAnalysisId : null;
     const continuationBookAnalysisSections = serializeContinuationBookAnalysisSections(
       input.continuationBookAnalysisSections,
+    );
+    const referenceBookAnalysisId = writingMode === "original" ? (input.referenceBookAnalysisId ?? null) : null;
+    const referenceBookAnalysisSections = serializeContinuationBookAnalysisSections(
+      input.referenceBookAnalysisSections,
     );
     const commercialTagsJson = serializeCommercialTagsJson(input.commercialTags);
     this.validateStoryModeSelection(input.primaryStoryModeId, input.secondaryStoryModeId);
@@ -224,10 +76,15 @@ export class NovelCoreCrudService {
       sourceKnowledgeDocumentId,
       continuationBookAnalysisId: normalizedContinuationBookAnalysisId,
     });
+    await this.validateReferenceBookAnalysis(referenceBookAnalysisId);
 
-    const created = await prisma.novel.create({
+    const created = await (tx ?? prisma).novel.create({
       data: {
+        id: input.id,
         title: input.title,
+        penName: normalizeOptionalTextForCreate(input.penName),
+        directorVersion: input.directorVersion,
+        directorIssuePolicyOverridesJson: input.openingIssuePolicy ? JSON.stringify(input.openingIssuePolicy) : undefined,
         description: input.description,
         targetAudience: normalizeOptionalTextForCreate(input.targetAudience),
         bookSellingPoint: normalizeOptionalTextForCreate(input.bookSellingPoint),
@@ -240,6 +97,11 @@ export class NovelCoreCrudService {
         worldId: input.worldId,
         writingMode,
         projectMode: input.projectMode,
+        creationExperience: input.creationExperience ?? "professional",
+        writingLanguage: input.writingLanguage,
+        narrativeForm: input.narrativeForm ?? "long_novel",
+        targetWordCount: input.targetWordCount,
+        derivedFromNovelId: input.derivedFromNovelId,
         narrativePov: input.narrativePov,
         pacePreference: input.pacePreference,
         styleTone: input.styleTone,
@@ -261,9 +123,14 @@ export class NovelCoreCrudService {
           && normalizedContinuationBookAnalysisId
             ? continuationBookAnalysisSections
             : null,
+        referenceBookAnalysisId,
+        referenceBookAnalysisSections: referenceBookAnalysisId ? referenceBookAnalysisSections : null,
+        creativeCarryoverContractJson: input.creativeCarryoverContractJson ?? null,
+        creativeCarryoverContractSchemaVersion: input.creativeCarryoverContractSchemaVersion ?? null,
       },
     });
 
+    if (tx) return normalizeNovelOutput(created);
     queueRagUpsert("novel", created.id);
     if (created.worldId) {
       queueRagUpsert("world", created.worldId);
@@ -289,7 +156,10 @@ export class NovelCoreCrudService {
     if (!row) {
       return null;
     }
-    return normalizeNovelOutput(row);
+    const activeChapters = await readActiveManuscriptChapters(prisma as never, id);
+    if (!activeChapters) return normalizeNovelOutput(row);
+    const summaries = new Map(row.chapters.map(chapter => [chapter.id, chapter.chapterSummary]));
+    return normalizeNovelOutput({ ...row, chapters: activeChapters.map(chapter => ({ ...chapter, chapterSummary: summaries.get(chapter.id) ?? null })) });
   }
 
   async updateNovel(id: string, input: UpdateNovelInput) {
@@ -303,12 +173,14 @@ export class NovelCoreCrudService {
         sourceKnowledgeDocumentId: true,
         continuationBookAnalysisId: true,
         continuationBookAnalysisSections: true,
+        referenceBookAnalysisId: true,
+        referenceBookAnalysisSections: true,
         primaryStoryModeId: true,
         secondaryStoryModeId: true,
       },
     });
     if (!existing) {
-      throw new Error("小说不存在");
+      throw new AppError("小说不存在。", 404);
     }
 
     const nextWritingMode = input.writingMode ?? (existing.writingMode === "continuation" ? "continuation" : "original");
@@ -322,6 +194,12 @@ export class NovelCoreCrudService {
     const nextContinuationBookAnalysisSections = input.continuationBookAnalysisSections !== undefined
       ? input.continuationBookAnalysisSections
       : parseContinuationBookAnalysisSections(existing.continuationBookAnalysisSections);
+    const nextReferenceBookAnalysisId = input.referenceBookAnalysisId !== undefined
+      ? input.referenceBookAnalysisId
+      : existing.referenceBookAnalysisId;
+    const nextReferenceBookAnalysisSections = input.referenceBookAnalysisSections !== undefined
+      ? input.referenceBookAnalysisSections
+      : parseContinuationBookAnalysisSections(existing.referenceBookAnalysisSections);
     const nextPrimaryStoryModeId = input.primaryStoryModeId !== undefined
       ? input.primaryStoryModeId
       : existing.primaryStoryModeId;
@@ -332,6 +210,9 @@ export class NovelCoreCrudService {
       nextWritingMode === "continuation" && (nextSourceNovelId || nextSourceKnowledgeDocumentId)
         ? nextContinuationBookAnalysisId
         : null;
+    const normalizedNextReferenceBookAnalysisId = nextWritingMode === "original"
+      ? nextReferenceBookAnalysisId
+      : null;
     this.validateStoryModeSelection(nextPrimaryStoryModeId, nextSecondaryStoryModeId);
 
     await this.novelContinuationService.validateWritingModeConfig({
@@ -341,9 +222,12 @@ export class NovelCoreCrudService {
       sourceKnowledgeDocumentId: nextSourceKnowledgeDocumentId,
       continuationBookAnalysisId: normalizedNextContinuationBookAnalysisId,
     });
+    await this.validateReferenceBookAnalysis(normalizedNextReferenceBookAnalysisId);
 
     const {
       continuationBookAnalysisSections: _ignoreSectionPatch,
+      referenceBookAnalysisSections: _ignoreReferenceSectionPatch,
+      penName: _ignorePenName,
       targetAudience: _ignoreTargetAudience,
       bookSellingPoint: _ignoreBookSellingPoint,
       competingFeel: _ignoreCompetingFeel,
@@ -353,16 +237,35 @@ export class NovelCoreCrudService {
     } = input;
 
     const serializedContinuationSections = serializeContinuationBookAnalysisSections(nextContinuationBookAnalysisSections);
+    const serializedReferenceSections = serializeContinuationBookAnalysisSections(nextReferenceBookAnalysisSections);
     const commercialTagsJson = input.commercialTags !== undefined
       ? serializeCommercialTagsJson(input.commercialTags)
       : undefined;
     const nextWorldId = input.worldId !== undefined ? input.worldId : existing.worldId;
     const shouldResetWorldSlice = nextWorldId !== existing.worldId;
 
+    // Keep an edited language and the active-job check in one database update.
+    // V2 captures the language in the run contract before executing any step.
+    const languageGuard: Prisma.NovelWhereInput = input.writingLanguage ? {
+      OR: [
+        { writingLanguage: input.writingLanguage },
+        { directorVersion: "v2" },
+        {
+          workflowTasks: { none: {
+            lane: { in: ["auto_director", "creation_studio"] },
+            OR: [{ status: { in: ["queued", "running", "waiting_approval"] } }, { pendingManualRecovery: true }],
+          } },
+          generationJobs: { none: {
+            OR: [{ status: { in: ["queued", "running"] } }, { pendingManualRecovery: true }],
+          } },
+        },
+      ],
+    } : {};
     const updated = await prisma.novel.update({
-      where: { id },
+      where: { ...languageGuard, id },
       data: {
         ...restInput,
+        penName: normalizeOptionalTextForUpdate(input.penName),
         sourceNovelId: nextWritingMode === "continuation" ? nextSourceNovelId : null,
         sourceKnowledgeDocumentId: nextWritingMode === "continuation" ? nextSourceKnowledgeDocumentId : null,
         continuationBookAnalysisId: normalizedNextContinuationBookAnalysisId,
@@ -379,6 +282,8 @@ export class NovelCoreCrudService {
           && normalizedNextContinuationBookAnalysisId
             ? serializedContinuationSections
             : null,
+        referenceBookAnalysisId: normalizedNextReferenceBookAnalysisId,
+        referenceBookAnalysisSections: normalizedNextReferenceBookAnalysisId ? serializedReferenceSections : null,
         ...(shouldResetWorldSlice
           ? {
             storyWorldSliceJson: null,
@@ -391,22 +296,108 @@ export class NovelCoreCrudService {
         primaryStoryMode: true,
         secondaryStoryMode: true,
       },
+    }).catch((error: unknown) => {
+      if (input.writingLanguage && error && typeof error === "object" && "code" in error && error.code === "P2025") {
+        throw Object.assign(new AppError("请等当前创作任务结束，再更改作品创作语言。", 409, {
+          uiMessage: { key: "errors:writingLanguageTaskActive" },
+        }), { code: "WRITING_LANGUAGE_TASK_ACTIVE" });
+      }
+      throw error;
     });
 
     queueRagUpsert("novel", id);
     if (updated.worldId) {
       queueRagUpsert("world", updated.worldId);
     }
+    void novelEventBus.emit({
+      type: "novel:updated",
+      payload: { novelId: id, fields: Object.keys(input) },
+    }).catch(() => {});
     return normalizeNovelOutput(updated);
   }
 
   async deleteNovel(id: string) {
+    const fileCleanup = await prisma.$transaction(async (transaction) => {
+      // Remove Restrict dependents before intent versions cascade from tasks or the novel.
+      await transaction.shortStoryRevisionJob.deleteMany({ where: { novelId: id } });
+      await transaction.shortStoryPlan.deleteMany({ where: { novelId: id } });
+
+      const [workflowTasks, agentRuns, pipelineJobs, imageTasks] = await Promise.all([
+        transaction.novelWorkflowTask.findMany({
+          where: { novelId: id },
+          select: { id: true },
+        }),
+        transaction.agentRun.findMany({
+          where: { novelId: id },
+          select: { id: true },
+        }),
+        transaction.generationJob.findMany({
+          where: { novelId: id },
+          select: { id: true },
+        }),
+        transaction.imageGenerationTask.findMany({
+          where: { novelId: id },
+          select: { id: true },
+        }),
+      ]);
+      const workflowTaskIds = workflowTasks.map((task) => task.id);
+      const agentRunIds = agentRuns.map((task) => task.id);
+      const pipelineJobIds = pipelineJobs.map((task) => task.id);
+      const imageTaskIds = imageTasks.map((task) => task.id);
+      const fileCleanup = await novelDeletion.prepareNovelDeletion(transaction, id);
+
+      if (
+        workflowTaskIds.length > 0
+        || agentRunIds.length > 0
+        || pipelineJobIds.length > 0
+        || imageTaskIds.length > 0
+      ) {
+        await transaction.taskCenterArchive.deleteMany({
+          where: {
+            OR: [
+              { taskKind: "novel_workflow", taskId: { in: workflowTaskIds } },
+              { taskKind: "agent_run", taskId: { in: agentRunIds } },
+              { taskKind: "novel_pipeline", taskId: { in: pipelineJobIds } },
+              { taskKind: "image_generation", taskId: { in: imageTaskIds } },
+            ],
+          },
+        });
+      }
+      if (workflowTaskIds.length > 0) {
+        await transaction.novelWorkflowTask.deleteMany({
+          where: { id: { in: workflowTaskIds } },
+        });
+      }
+      if (agentRunIds.length > 0) {
+        await transaction.agentRun.deleteMany({
+          where: { id: { in: agentRunIds } },
+        });
+      }
+
+      // Keep outline sources while releasing both the Restrict binding and its project projection.
+      await transaction.outlineBookBinding.deleteMany({ where: { novelId: id } });
+      await transaction.outlineProject.updateMany({
+        where: { boundNovelId: id },
+        data: { boundNovelId: null },
+      });
+      await transaction.novel.delete({ where: { id } });
+      return fileCleanup;
+    });
+    if (fileCleanup) {
+      try {
+        await novelDeletion.finishNovelDeletion(JSON.parse(fileCleanup.payloadJson));
+        await prisma.novelSideEffectJob.deleteMany({ where: { id: fileCleanup.id } });
+      } catch {
+        // The committed receipt is retried by the existing side-effect worker.
+      }
+    }
     queueRagDelete("novel", id);
     queueRagDelete("bible", id);
-    await prisma.novel.delete({ where: { id } });
   }
 
   async listChapters(novelId: string) {
+    const activeChapters = await readActiveManuscriptChapters(prisma as never, novelId);
+    if (activeChapters) return activeChapters;
     return prisma.chapter.findMany({
       where: { novelId },
       orderBy: { order: "asc" },
@@ -414,104 +405,19 @@ export class NovelCoreCrudService {
     });
   }
 
-  async createChapter(novelId: string, input: ChapterInput) {
-    const chapter = await prisma.chapter.create({
-      data: {
-        novelId,
-        title: input.title,
-        order: input.order,
-        content: input.content ?? "",
-        expectation: input.expectation,
-        chapterStatus: input.chapterStatus,
-        targetWordCount: input.targetWordCount ?? null,
-        conflictLevel: input.conflictLevel ?? null,
-        revealLevel: input.revealLevel ?? null,
-        mustAvoid: input.mustAvoid ?? null,
-        taskSheet: input.taskSheet ?? null,
-        sceneCards: input.sceneCards ?? null,
-        repairHistory: input.repairHistory ?? null,
-        qualityScore: input.qualityScore ?? null,
-        continuityScore: input.continuityScore ?? null,
-        characterScore: input.characterScore ?? null,
-        pacingScore: input.pacingScore ?? null,
-        riskFlags: input.riskFlags ?? null,
-        generationState: "planned",
-      },
-    });
-
-    if (chapter.content) {
-      await syncChapterArtifacts(novelId, chapter.id, chapter.content);
-    }
-    await this.volumeService.mirrorChapterIntoWorkspace(novelId, {
-      id: chapter.id,
-      order: chapter.order,
-      title: chapter.title,
-      expectation: chapter.expectation,
-      targetWordCount: chapter.targetWordCount,
-      conflictLevel: chapter.conflictLevel,
-      revealLevel: chapter.revealLevel,
-      mustAvoid: chapter.mustAvoid,
-      taskSheet: chapter.taskSheet,
-      sceneCards: chapter.sceneCards,
-    }).catch(() => null);
-    queueRagUpsert("chapter", chapter.id);
-    return chapter;
+  createChapter(novelId: string, input: ChapterInput) {
+    return rejectLegacyManuscriptWrite(prisma as never, novelId).then(() => this.manualChapters.createChapter(novelId, input));
   }
 
-  async updateChapter(novelId: string, chapterId: string, input: Partial<ChapterInput>) {
-    const exists = await prisma.chapter.findFirst({ where: { id: chapterId, novelId }, select: { id: true } });
-    if (!exists) {
-      throw new Error("章节不存在");
-    }
-
-    const chapter = await prisma.chapter.update({
-      where: { id: chapterId },
-      data: {
-        title: input.title,
-        order: input.order,
-        content: input.content,
-        expectation: input.expectation,
-        chapterStatus: input.chapterStatus,
-        targetWordCount: input.targetWordCount,
-        conflictLevel: input.conflictLevel,
-        revealLevel: input.revealLevel,
-        mustAvoid: input.mustAvoid,
-        taskSheet: input.taskSheet,
-        sceneCards: input.sceneCards,
-        repairHistory: input.repairHistory,
-        qualityScore: input.qualityScore,
-        continuityScore: input.continuityScore,
-        characterScore: input.characterScore,
-        pacingScore: input.pacingScore,
-        riskFlags: input.riskFlags,
-      },
-    });
-
-    if (typeof input.content === "string") {
-      await syncChapterArtifacts(novelId, chapterId, input.content);
-    }
-    await this.volumeService.mirrorChapterIntoWorkspace(novelId, {
-      id: chapter.id,
-      order: chapter.order,
-      title: chapter.title,
-      expectation: chapter.expectation,
-      targetWordCount: chapter.targetWordCount,
-      conflictLevel: chapter.conflictLevel,
-      revealLevel: chapter.revealLevel,
-      mustAvoid: chapter.mustAvoid,
-      taskSheet: chapter.taskSheet,
-      sceneCards: chapter.sceneCards,
-    }).catch(() => null);
-    queueRagUpsert("chapter", chapterId);
-    return chapter;
+  updateChapter(novelId: string, chapterId: string, input: Partial<ChapterInput>) {
+    return rejectLegacyManuscriptWrite(prisma as never, novelId).then(() => this.manualChapters.updateChapter(novelId, chapterId, input));
   }
 
-  async deleteChapter(novelId: string, chapterId: string) {
-    queueRagDelete("chapter", chapterId);
-    queueRagDelete("chapter_summary", chapterId);
-    const deleted = await prisma.chapter.deleteMany({ where: { id: chapterId, novelId } });
-    if (deleted.count === 0) {
-      throw new Error("章节不存在");
-    }
+  deleteChapter(novelId: string, chapterId: string) {
+    return rejectLegacyManuscriptWrite(prisma as never, novelId).then(() => this.manualChapters.deleteChapter(novelId, chapterId));
+  }
+
+  setChapterProvenance(novelId: string, chapterId: string, input: { locked: boolean; expectedUpdatedAt?: string }) {
+    return rejectLegacyManuscriptWrite(prisma as never, novelId).then(() => this.manualChapters.setChapterProvenance(novelId, chapterId, input));
   }
 }

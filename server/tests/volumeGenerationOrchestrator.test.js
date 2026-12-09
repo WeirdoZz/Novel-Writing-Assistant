@@ -2,8 +2,12 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const {
+  resolveFixedRecommendedVolumeCount,
   resolveBeatSheetTargetChapterCount,
 } = require("../dist/services/novel/volume/volumeGenerationOrchestrator.js");
+const {
+  isCompactBookFinaleBeat,
+} = require("../dist/services/novel/volume/volumeChapterListGeneration.js");
 const {
   allocateChapterBudgets,
 } = require("../dist/services/novel/volume/volumeGenerationHelpers.js");
@@ -38,6 +42,27 @@ test("chapter budgets ignore incomplete prefix-only generated chapters", () => {
   assert.ok(budgets[1] <= 60, `expected second volume budget near an even split, got ${budgets[1]}`);
 });
 
+test("volume strategy fixed count respects explicit user count before existing draft count", () => {
+  assert.equal(resolveFixedRecommendedVolumeCount({
+    userPreferredVolumeCount: 6,
+    respectedExistingVolumeCount: 3,
+  }), 6);
+});
+
+test("volume strategy fixed count locks respected existing draft count", () => {
+  assert.equal(resolveFixedRecommendedVolumeCount({
+    userPreferredVolumeCount: null,
+    respectedExistingVolumeCount: 2,
+  }), 2);
+});
+
+test("volume strategy fixed count stays open without user or existing draft count", () => {
+  assert.equal(resolveFixedRecommendedVolumeCount({
+    userPreferredVolumeCount: null,
+    respectedExistingVolumeCount: null,
+  }), null);
+});
+
 test("beat sheet target chapter count is not shrunk by partial seed chapters", () => {
   const targetChapterCount = resolveBeatSheetTargetChapterCount({
     targetVolumeChapterCount: 10,
@@ -60,4 +85,31 @@ test("beat sheet target chapter count still preserves a larger existing volume",
   });
 
   assert.equal(targetChapterCount, 70);
+});
+
+test("compact-book finale detection uses the whole-book chapter order across volumes", () => {
+  const completionProfile = {
+    mode: "compact_book",
+    endingRequiredBy: 30,
+  };
+  const chapterBudgets = [10, 10, 10];
+
+  assert.equal(isCompactBookFinaleBeat({
+    completionProfile,
+    targetVolumeIndex: 0,
+    chapterBudgets,
+    beatChapterEndOrder: 10,
+  }), false);
+  assert.equal(isCompactBookFinaleBeat({
+    completionProfile,
+    targetVolumeIndex: 1,
+    chapterBudgets,
+    beatChapterEndOrder: 10,
+  }), false);
+  assert.equal(isCompactBookFinaleBeat({
+    completionProfile,
+    targetVolumeIndex: 2,
+    chapterBudgets,
+    beatChapterEndOrder: 10,
+  }), true);
 });

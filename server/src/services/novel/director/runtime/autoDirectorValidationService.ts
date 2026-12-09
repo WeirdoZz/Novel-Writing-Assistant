@@ -1,4 +1,4 @@
-﻿import type {
+import type {
   AutoDirectorActionValidationInput,
   AutoDirectorAffectedScope,
   AutoDirectorFollowUpSection,
@@ -17,7 +17,7 @@ import type {
 import type { NovelWorkflowCheckpoint } from "@ai-novel/shared/types/novelWorkflow";
 
 const WEB_SOURCES = new Set(["web", "follow_up_action", "batch_action", "takeover", "continue", "retry"]);
-const CHANNEL_SOURCES = new Set(["dingtalk", "wecom", "channel_callback"]);
+const CHANNEL_SOURCES = new Set(["dingtalk", "wecom", "feishu", "channel_callback"]);
 const AUTO_DIRECTOR_FOLLOW_UP_SECTION_RANK: Record<AutoDirectorFollowUpSection, number> = {
   needs_validation: 0,
   exception: 1,
@@ -78,7 +78,7 @@ function resolveScopeFromPlan(plan: DirectorAutoExecutionPlan | null | undefined
 }
 
 function resolveScopeFromTask(input: AutoDirectorActionValidationInput): AutoDirectorAffectedScope {
-  const autoExecution = input.task.seedPayload?.autoExecution;
+  const autoExecution = input.task.directorTaskData?.autoExecution;
   const startOrder = normalizeChapterOrder(autoExecution?.startOrder);
   const endOrder = normalizeChapterOrder(autoExecution?.endOrder);
   if (startOrder && endOrder) {
@@ -237,6 +237,7 @@ function validateScopeAgainstAssets(input: {
   assets: AutoDirectorTakeoverValidationInput["assets"];
   entryStep: DirectorTakeoverEntryStep;
   allowStructuredBackfill?: boolean;
+  allowRollingPlanExpansion?: boolean;
 }): string[] {
   const reasons: string[] = [];
   const volumeChapterRanges = Array.isArray(input.assets.volumeChapterRanges)
@@ -281,7 +282,7 @@ function validateScopeAgainstAssets(input: {
     const isCoveredByVolumeStrategy = volumeChapterRanges.some((range) => (
       range.startOrder <= affectedScope.startOrder && range.endOrder >= affectedScope.endOrder
     ));
-    if (!isCoveredByVolumeStrategy) {
+    if (!isCoveredByVolumeStrategy && !input.allowRollingPlanExpansion) {
       reasons.push("目标章节范围没有被当前卷战略完整覆盖，请先调整卷战略或缩小目标范围。");
     }
   }
@@ -341,6 +342,8 @@ export function validateAutoDirectorTakeoverRequest(
     assets: input.assets,
     entryStep,
     allowStructuredBackfill,
+    allowRollingPlanExpansion: input.request.runMode === "full_book_autopilot"
+      && (input.request.strategy ?? "continue_existing") === "continue_existing",
   }));
 
   return buildResult({

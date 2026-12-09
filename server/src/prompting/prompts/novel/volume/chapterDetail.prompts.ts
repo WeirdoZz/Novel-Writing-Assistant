@@ -1,5 +1,6 @@
 import { HumanMessage, SystemMessage } from "@langchain/core/messages";
 import type { PromptAsset } from "../../../core/promptTypes";
+import { renderCacheContextSections } from "../../../core/cache";
 import { renderSelectedContextBlocks } from "../../../core/renderContextBlocks";
 import {
   createChapterBoundarySchema,
@@ -69,6 +70,17 @@ function buildCurrentChapterContractText(input: VolumeChapterDetailPromptInput):
     targetChapter.nextChapterEntryState,
     targetChapter.payoffRefs.join(" "),
   ].filter(Boolean).join("\n"));
+}
+
+function validatePurposeDistinct(output: { purpose: string }, input: VolumeChapterDetailPromptInput) {
+  const purpose = normalizeComparableText(output.purpose);
+  if (
+    purpose === normalizeComparableText(input.targetChapter.summary)
+    || purpose === normalizeComparableText(input.targetChapter.purpose)
+  ) {
+    throw new Error("章节目标不能与章节摘要或现有目标完全相同；请改为一句明确的本章推进目标。");
+  }
+  return output;
 }
 
 function validateBoundaryContract(
@@ -153,8 +165,7 @@ function buildTaskSheetSemanticText(output: {
   ].join("\n"));
 }
 
-function validateAdjacentChapterBoundary(
-  output: {
+function validateAdjacentChapterBoundary<T extends {
     taskSheet: string;
     sceneCards: Array<{
       title: string;
@@ -164,41 +175,16 @@ function validateAdjacentChapterBoundary(
       mustAdvance: string[];
       forbiddenExpansion: string[];
     }>;
-  },
+  }>(
+  output: T,
   input: VolumeChapterDetailPromptInput,
-): {
-  taskSheet: string;
-  sceneCards: Array<{
-    key: string;
-    title: string;
-    purpose: string;
-    mustAdvance: string[];
-    mustPreserve: string[];
-    entryState: string;
-    exitState: string;
-    forbiddenExpansion: string[];
-    targetWordCount: number;
-  }>;
-} {
+): T {
   const sortedChapters = input.targetVolume.chapters
     .slice()
     .sort((left, right) => left.chapterOrder - right.chapterOrder);
   const targetIndex = sortedChapters.findIndex((chapter) => chapter.id === input.targetChapter.id);
   if (targetIndex < 0) {
-    return output as {
-      taskSheet: string;
-      sceneCards: Array<{
-        key: string;
-        title: string;
-        purpose: string;
-        mustAdvance: string[];
-        mustPreserve: string[];
-        entryState: string;
-        exitState: string;
-        forbiddenExpansion: string[];
-        targetWordCount: number;
-      }>;
-    };
+    return output;
   }
 
   const currentContractText = buildCurrentChapterContractText(input);
@@ -222,20 +208,7 @@ function validateAdjacentChapterBoundary(
     }
   }
 
-  return output as {
-    taskSheet: string;
-    sceneCards: Array<{
-      key: string;
-      title: string;
-      purpose: string;
-      mustAdvance: string[];
-      mustPreserve: string[];
-      entryState: string;
-      exitState: string;
-      forbiddenExpansion: string[];
-      targetWordCount: number;
-    }>;
-  };
+  return output;
 }
 
 function createVolumeDetailSystemPrompt(detailMode: VolumeChapterDetailPromptInput["detailMode"]): string {
@@ -257,14 +230,21 @@ function createVolumeDetailSystemPrompt(detailMode: VolumeChapterDetailPromptInp
       "nextChapterEntryState 表示下一章开场时应承接的入口状态，必须与 endingState 强关联但不能逐字重复。",
       "边界合同必须保证：上一章已完成的独占事件不重复，本章独占事件不偷跑到下一章，下一章只承接状态不重演本章里程碑。",
       "各字段必须与当前卷节奏和相邻章节保持一致。",
+      "如果 conflict_level_curve 标出用户锚定的 conflictLevel，该数值是硬约束，不得改写。",
     ].join("\n");
   }
   return [
     "你是资深网文章节编辑。",
     "当前任务是生成可直接交给正文生成器的章节执行合同。",
-    "只输出严格 JSON，且只包含 taskSheet、sceneCards 两个字段。",
+    "只输出严格 JSON，且只包含 taskSheet、readerExperience、sceneCards 三个字段。",
     "taskSheet 是给用户读的简洁执行摘要，需要覆盖情绪基调、冲突对象、关键推进和收尾要求。",
-    "sceneCards 必须是 3-8 个场景卡数组，每个场景卡都必须包含 key、title、purpose、mustAdvance、mustPreserve、entryState、exitState、forbiddenExpansion、targetWordCount。",
+    "taskSheet 面向作者阅读，使用作品创作语言描述具体剧情动作和结果。审校代码、问题 ID、场景 key 和 JSON 字段名只作内部定位，不得混入说明。专名、原文引句保持原样。",
+    "readerExperience 是本章唯一的读者体验合同，必须包含 readerQuestion、promisedReward、rewardLevel、protagonistWant、primaryResistance、keyTurn、emotionalShift、informationReveal、netChange、inheritedHookResponsibilities、endingHook。",
+    "rewardLevel 只能是 setup、partial、major；由本章在卷节奏中的职责决定，不要每章都写成 major。",
+    "inheritedHookResponsibilities 必须优先承接相邻章已经提出的问题；没有明确旧钩子时返回空数组，不要编造。",
+    "promisedReward 与 netChange 必须是读者在正文中能看见的回报和变化，不能写成作者意图或抽象主题。",
+    "sceneCards 必须是 3-8 个场景卡数组，每个场景卡都必须包含 key、title、purpose、mustAdvance、mustPreserve、entryState、exitState、forbiddenExpansion、targetWordCount、resistance、turn、emotionalShift、readerValue。",
+    "每个场景都必须有具体阻力和转折；readerValue 要说明该场景给读者带来的推进、揭示、情绪或关系价值。",
     "sceneCards 必须完整覆盖整章推进和结尾 hook，不要把整章压成一个场景。",
     "当前章节的 title、summary、purpose、exclusiveEvent、endingState、nextChapterEntryState、conflictLevel、revealLevel、mustAvoid、payoffRefs 共同组成了本章硬边界合同。taskSheet 和 sceneCards 只能执行当前章合同，不能改写或覆盖它。",
     "你必须把 chapter_neighbors 视为相邻章边界提示：上一章已经完成的关键首次事件不能在本章重写一次，下一章标题或摘要中的关键首次事件也不能提前写进本章。",
@@ -296,12 +276,21 @@ function createExecutionContractSystemPrompt(): string {
   return [
     "你是资深网文章节编辑。",
     "当前任务是一次性生成可直接交给写作器的章节执行合同。",
-    "只输出严格 JSON，必须同时包含 purpose、exclusiveEvent、endingState、nextChapterEntryState、conflictLevel、revealLevel、targetWordCount、mustAvoid、payoffRefs、taskSheet、sceneCards。",
+    "只输出严格 JSON，必须同时包含 purpose、exclusiveEvent、endingState、nextChapterEntryState、conflictLevel、revealLevel、targetWordCount、mustAvoid、payoffRefs、taskSheet、readerExperience、sceneCards。",
     "purpose 用一句话说明本章到底要推进什么，不要写成摘要复述。",
     "exclusiveEvent / endingState / nextChapterEntryState 等字段不可缺失，它们是章节的硬边界合同。",
     "taskSheet 是给正文写作器的简洁执行指令，sceneCards 是 3-8 个场景卡的执行拆解。",
+    "taskSheet 面向作者阅读，使用作品创作语言描述具体剧情动作和结果。审校代码、问题 ID、场景 key 和 JSON 字段名只作内部定位，不得混入说明。专名、原文引句保持原样。",
+    "readerExperience 是本章唯一的读者体验合同，必须完整包含 readerQuestion、promisedReward、rewardLevel、protagonistWant、primaryResistance、keyTurn、emotionalShift、informationReveal、netChange、inheritedHookResponsibilities、endingHook。",
+    "rewardLevel 只能使用 setup、partial、major；promisedReward 和 netChange 必须能在正文中被读者直接感知。",
+    "sceneCards 除原字段外还必须包含 resistance、turn、emotionalShift、readerValue，确保每个场景都有阻力、转折和读者价值。",
     "taskSheet 和 sceneCards 只能执行当前章的合同，不得提前占用相邻章的一次性事件，也不得重写上一章已经完成的里程碑。",
+    "如果 conflict_level_curve 标出用户锚定的 conflictLevel，该数值是硬约束，不得改写。",
     "如果最近章节已经连续使用相同开场、相同推进路数或同类钩子，本章必须通过 sceneCards 主动做出差异化。",
+    "purpose、边界字段和 readerExperience 各字段只写 1 句，单字段不超过 120 个字符；taskSheet 不超过 300 个字符。",
+    "每个 sceneCard 的文本字段只写执行所需信息，单字段不超过 120 个字符；不得扩写正文或对白。",
+    "targetWordCount 必须沿用当前目标章节的字数预算，范围只能是 200-20000，不能误用全书或全卷字数。",
+    "完成最后一个 sceneCard 后立即结束 JSON，禁止续写解释、复读或自我修正。",
   ].join("\n");
 }
 
@@ -317,7 +306,7 @@ function buildChapterDetailPrompt(contextText: string, detailMode: VolumeChapter
 const baseContextPolicy = {
   maxTokensBudget: NOVEL_PROMPT_BUDGETS.volumeChapterDetail,
   requiredGroups: ["book_contract", "target_volume", "chapter_neighbors", "chapter_detail_draft"],
-  preferredGroups: ["recent_execution_contracts", "macro_constraints", "target_beat_sheet", "volume_window"],
+  preferredGroups: ["adaptation_carryover", "recent_execution_contracts", "macro_constraints", "target_beat_sheet", "volume_window"],
   dropOrder: ["volume_window"],
 };
 
@@ -326,16 +315,20 @@ export const volumeChapterPurposePrompt: PromptAsset<
   ReturnType<typeof createChapterPurposeSchema>["_output"]
 > = {
   id: "novel.volume.chapter_purpose",
-  version: "v1",
+  version: "v3",
   taskType: "planner",
   mode: "structured",
   language: "zh",
   contextPolicy: baseContextPolicy,
+  semanticRetryPolicy: {
+    maxAttempts: 2,
+  },
   outputSchema: createChapterPurposeSchema(),
   render: (input, context) => [
     new SystemMessage(createVolumeDetailSystemPrompt("purpose")),
     new HumanMessage(buildChapterDetailPrompt(renderSelectedContextBlocks(context), input.detailMode)),
   ],
+  postValidate: (output, input) => validatePurposeDistinct(output, input),
 };
 
 export const volumeChapterBoundaryPrompt: PromptAsset<
@@ -364,7 +357,7 @@ export const volumeChapterTaskSheetPrompt: PromptAsset<
   ReturnType<typeof createChapterTaskSheetSchema>["_output"]
 > = {
   id: "novel.volume.chapter_task_sheet",
-  version: "v2",
+  version: "v4",
   taskType: "planner",
   mode: "structured",
   language: "zh",
@@ -385,19 +378,25 @@ export const volumeChapterExecutionContractPrompt: PromptAsset<
   ReturnType<typeof createChapterExecutionContractSchema>["_output"]
 > = {
   id: "novel.volume.chapter_execution_contract",
-  version: "v1",
+  version: "v5",
+  cacheBoundary: { messageIndex: 0, contentBlockIndex: 0 },
   taskType: "planner",
   mode: "structured",
   language: "zh",
   contextPolicy: baseContextPolicy,
-  semanticRetryPolicy: {
-    maxAttempts: 2,
+  structuredOutputHint: {
+    compact: true,
+    placement: "stable_prefix",
   },
   outputSchema: createChapterExecutionContractSchema(),
-  render: (input, context) => [
-    new SystemMessage(createExecutionContractSystemPrompt()),
-    new HumanMessage(buildChapterDetailPrompt(renderSelectedContextBlocks(context), input.detailMode)),
-  ],
+  render: (input, context) => {
+    const sections = renderCacheContextSections(context);
+    return [
+      new SystemMessage(createExecutionContractSystemPrompt()),
+      ...(sections.stable ? [new HumanMessage(`book and volume context:\n${sections.stable}`)] : []),
+      new HumanMessage(buildChapterDetailPrompt(sections.dynamic || renderSelectedContextBlocks(context), input.detailMode)),
+    ];
+  },
   postValidate: (output, input) => {
     validateBoundaryContract(output, input);
     validateAdjacentChapterBoundary(output, input);

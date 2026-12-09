@@ -28,6 +28,7 @@ export interface NovelCoverBriefPromptInput {
   sourcePrompt: string;
   stylePreset?: string;
   title: string;
+  penName?: string | null;
   description?: string | null;
   targetAudience?: string | null;
   bookSellingPoint?: string | null;
@@ -50,7 +51,30 @@ export interface NovelCoverPromptOptimizeInput {
   stylePreset?: string;
   outputLanguage: ImagePromptOptimizeLanguage;
   title: string;
+  penName?: string | null;
   structuredBrief: z.infer<typeof novelCoverBriefSchema>;
+}
+
+export const imageGenerationPromptAssistOutputSchema = z.object({
+  summary: z.string().trim().min(1),
+  details: z.array(z.string().trim().min(1)).min(2).max(8),
+  risks: z.array(z.string().trim().min(1)).max(5).default([]),
+  optimizedPrompt: z.string().trim().min(1).optional(),
+  changes: z.array(z.string().trim().min(1)).max(6).default([]),
+});
+
+export type ImageGenerationPromptAssistOutput = z.infer<typeof imageGenerationPromptAssistOutputSchema>;
+
+export interface ImageGenerationPromptAssistInput {
+  action: "explain" | "optimize";
+  title?: string;
+  kind?: string;
+  prompt: string;
+  negativePrompt?: string;
+  optimizationInstruction?: string;
+  provider?: string;
+  size?: string;
+  referenceImages: Array<{ kind: string; label: string }>;
 }
 
 function normalizeOptimizedPrompt(output: string): string {
@@ -62,6 +86,85 @@ function normalizeOptimizedPrompt(output: string): string {
   }
   return normalized;
 }
+
+export const imageGenerationPromptAssistPrompt: PromptAsset<
+  ImageGenerationPromptAssistInput,
+  z.infer<typeof imageGenerationPromptAssistOutputSchema>
+> = {
+  id: "image.generation_prompt.assist",
+  version: "v1",
+  taskType: "planner",
+  mode: "structured",
+  language: "zh",
+  contextPolicy: {
+    maxTokensBudget: 0,
+  },
+  repairPolicy: {
+    maxAttempts: 1,
+  },
+  outputSchema: imageGenerationPromptAssistOutputSchema,
+  render: (input) => [
+    new SystemMessage([
+      "你是图片生成 prompt 助手，服务对象是不懂提示词工程的新手作者。",
+      "你要帮助用户在真正生图前理解或优化当前即将发送给图片模型的 prompt。",
+      "",
+      "只输出合法 JSON，不要输出 Markdown、代码块或额外解释。",
+      "",
+      "通用规则：",
+      "1. 必须尊重原 prompt 的角色身份、场景、构图、画风、参考图用途和硬性限制，不得擅自改变核心设定。",
+      "2. 解释时要把复杂 prompt 拆成用户能理解的画面目标、角色/场景约束、参考图作用和模型注意事项。",
+      "3. 优化时只让 prompt 更清晰、更可控、更适合图片模型；不得删除性别锁、身份锁、脸型强覆盖、对白气泡规则、无文字/无水印等关键约束。",
+      "4. 如果已有参考图，优化结果必须明确这些参考图用于保持一致性，不要让模型照搬参考图机位，除非原 prompt 已要求照搬。",
+      "5. negative prompt 只作为风险和约束参考；不要把 negative prompt 混进 optimizedPrompt，除非原 prompt 本身已经包含负面约束。",
+      "6. action=optimize 且用户提供了优化要求时，优先按用户自己的语言调整 prompt；如果用户要求会破坏核心设定或关键约束，保留关键约束，并在 risks 或 changes 中说明。",
+      "",
+      "输出字段：",
+      "- summary：一句中文概括。",
+      "- details：2-8 条中文要点。",
+      "- risks：最多 5 条中文风险或注意事项；没有则空数组。",
+      "- optimizedPrompt：仅 action=optimize 时提供，可直接回填到正向 prompt。",
+      "- changes：仅 action=optimize 时说明做了哪些改进。",
+    ].join("\n")),
+    new HumanMessage([
+      `动作：${input.action === "optimize" ? "优化当前正向 prompt" : "解释当前正向 prompt"}`,
+      `入口标题：${input.title?.trim() || "未提供"}`,
+      `入口 kind：${input.kind?.trim() || "未提供"}`,
+      `图片 provider：${input.provider?.trim() || "未提供"}`,
+      `图片尺寸：${input.size?.trim() || "未提供"}`,
+      "",
+      "参考素材：",
+      input.referenceImages.length
+        ? input.referenceImages.map((item, index) => `${index + 1}. ${item.kind}：${item.label}`).join("\n")
+        : "无参考素材",
+      "",
+      "当前正向 prompt：",
+      input.prompt,
+      "",
+      "当前负面 prompt：",
+      input.negativePrompt?.trim() || "无",
+      "",
+      "用户优化要求：",
+      input.action === "optimize" ? input.optimizationInstruction?.trim() || "未提供" : "不适用",
+    ].join("\n")),
+  ],
+  postValidate: (output, input) => {
+    const normalized = {
+      summary: output.summary.trim(),
+      details: output.details.map((item) => item.trim()).filter(Boolean),
+      risks: output.risks.map((item) => item.trim()).filter(Boolean),
+      optimizedPrompt: output.optimizedPrompt?.trim(),
+      changes: output.changes.map((item) => item.trim()).filter(Boolean),
+    };
+    if (input.action === "optimize" && !normalized.optimizedPrompt) {
+      throw new Error("优化结果缺少 optimizedPrompt。");
+    }
+    if (input.action === "explain") {
+      normalized.optimizedPrompt = undefined;
+      normalized.changes = [];
+    }
+    return normalized;
+  },
+};
 
 export const imageCharacterPromptOptimizePrompt: PromptAsset<
   CharacterImagePromptOptimizeInput,
@@ -149,7 +252,7 @@ export const imageNovelCoverBriefPrompt: PromptAsset<
       "1. 目标是小说封面主画面，不是海报文案，不是故事简介，不是美术评语。",
       "2. 本阶段只整理视觉意图，不直接写成长 prompt。",
       "3. 必须优先保留小说已知卖点和用户当前希望强调的画面重点，不得脱离原书重新发明题材。",
-      "4. 画面默认是不带文字的主画面，forbiddenElements 必须明确限制书名文字、水印、logo 等干扰元素。",
+      "4. 画面必须是带准确书名的完整竖版小说封面；有笔名时书名与笔名都要准确呈现。forbiddenElements 只限制乱码、错误书名、重复文字、副标题、水印和 logo。",
       "5. 输出必须具体、可视化，避免空泛形容词堆砌。",
       "",
       "字段要求：",
@@ -158,7 +261,7 @@ export const imageNovelCoverBriefPrompt: PromptAsset<
       "3. environmentAndMood：说明环境、氛围、光影与情绪方向。",
       "4. composition：说明构图、镜头距离或主体摆放方式，默认面向竖版封面。",
       "5. visualMotifs：给 2-6 个可以直接用于画面的视觉元素或符号。",
-      "6. forbiddenElements：给 2-6 个必须避免的干扰元素，至少包含 readable text / watermark 一类的要求。",
+      "6. forbiddenElements：给 2-6 个必须避免的干扰元素，必须包含乱码或错误书名，以及 watermark / logo 一类的要求。",
       "",
       "补全规则：",
       "1. 信息不足时只做低风险补全，不得擅自引入会改变卖点的大设定。",
@@ -169,6 +272,7 @@ export const imageNovelCoverBriefPrompt: PromptAsset<
       "请根据以下小说信息和用户当前想法，整理封面 brief。",
       "",
       `书名：${input.title}`,
+      `作者笔名：${input.penName?.trim() || "未提供（封面不出现作者名）"}`,
       `一句话概述：${input.description ?? "未提供"}`,
       `目标读者：${input.targetAudience ?? "未提供"}`,
       `核心卖点：${input.bookSellingPoint ?? "未提供"}`,
@@ -223,11 +327,17 @@ export const imageNovelCoverPromptOptimizePrompt: PromptAsset<
       "不要输出 negative prompt，不要输出“Prompt:”前缀。",
       "",
       "全局要求：",
-      "1. 目标是小说封面主画面，不是海报排版稿，不要生成可读书名文字。",
-      "2. 画面默认适合竖版网文封面展示，主体必须清晰、识别度高、缩略图下也能抓到重点。",
-      "3. 你可以强化光线、构图、镜头、材质、氛围和视觉符号，但不能背离小说的核心卖点。",
-      "4. 如果更适合意象封面，可以突出核心物件、空间或异常规则痕迹，而不是强行塞人物半身像。",
-      "5. 风格预设如果存在，必须自然融入 prompt。",
+      "1. 目标是带准确书名的完整竖版小说封面，不是无文字主画面。",
+      input.penName?.trim()
+        ? `2. 必须在画面中清晰呈现下面的唯一书名：${input.title}，以及作者笔名：${input.penName.trim()}。书名和笔名都使用简体中文，不得改字、漏字、增字或生成乱码；书名是主视觉，笔名放在书名下方或底部留白区域，清晰可读。`
+        : `2. 必须在画面中清晰呈现下面的唯一书名：${input.title}。书名使用简体中文，不得改字、漏字、增字或生成乱码。`,
+      input.penName?.trim()
+        ? "3. 除书名和笔名外，不要生成副标题、宣传语、标签、水印或 Logo；书名放在高对比度留白区域，不遮挡主要人物和关键情节。"
+        : "3. 除书名外，不要生成副标题、作者名、宣传语、标签、水印或 Logo；书名放在高对比度留白区域，不遮挡主要人物和关键情节。",
+      "4. 画面适合竖版网文封面展示，主体必须清晰、识别度高，缩略图下也能抓到重点。",
+      "5. 你可以强化光线、构图、镜头、材质、氛围和视觉符号，但不能背离小说的核心卖点。",
+      "6. 如果更适合意象封面，可以突出核心物件、空间或异常规则痕迹，但仍需保留准确书名。",
+      "7. 风格预设如果存在，必须自然融入 prompt。",
       "",
       "语言要求：",
       input.outputLanguage === "en"
@@ -243,6 +353,7 @@ export const imageNovelCoverPromptOptimizePrompt: PromptAsset<
       "请基于以下信息，输出最终封面图片 prompt：",
       "",
       `书名：${input.title}`,
+      `作者笔名：${input.penName?.trim() || "未提供（封面不出现作者名）"}`,
       `风格预设：${input.stylePreset?.trim() || "未提供"}`,
       "",
       "结构化 brief：",

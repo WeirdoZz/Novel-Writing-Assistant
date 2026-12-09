@@ -1,6 +1,7 @@
 import type { StoryMacroPlan } from "@ai-novel/shared/types/storyMacro";
 import type { ResolvedStyleContext } from "@ai-novel/shared/types/styleEngine";
 import type { PayoffLedgerResponse } from "@ai-novel/shared/types/payoffLedger";
+import { isPayoffOverdueAtChapter } from "../payoff/payoffLedgerShared";
 import { buildPlannerStyleContractSummaryText } from "../styleEngine/styleContractText";
 import { buildStoryModePromptBlock, normalizeStoryModeOutput } from "../storyMode/storyModeProfile";
 import { characterDynamicsQueryService } from "../novel/dynamics/CharacterDynamicsQueryService";
@@ -28,6 +29,8 @@ export type PlannerMappedVolume = {
     chapterOrder: number;
     title: string;
     summary: string | null;
+    conflictLevel?: number | null;
+    conflictLevelSource?: "ai" | "user" | null;
   }>;
 };
 
@@ -126,6 +129,53 @@ export function buildCurrentVolumeWindowSummary(
   ].filter(Boolean).join("\n");
 }
 
+function describeConflictStep(
+  previous: number | null | undefined,
+  current: number | null | undefined,
+): string {
+  if (typeof previous !== "number" || typeof current !== "number") {
+    return "未知";
+  }
+  if (current > previous) {
+    return "上升";
+  }
+  if (current < previous) {
+    return "下降";
+  }
+  return "持平";
+}
+
+export function buildPlannerConflictLevelAnchorContext(
+  volumes: PlannerMappedVolume[],
+  affectedChapterOrders: number[] = [],
+): string {
+  const affectedOrderSet = new Set(affectedChapterOrders);
+  const lines: string[] = [];
+  for (const volume of volumes) {
+    const chapters = volume.chapters
+      .slice()
+      .sort((left, right) => left.chapterOrder - right.chapterOrder);
+    for (const [index, chapter] of chapters.entries()) {
+      if (chapter.conflictLevelSource !== "user" || typeof chapter.conflictLevel !== "number") {
+        continue;
+      }
+      if (affectedOrderSet.size > 0 && !affectedOrderSet.has(chapter.chapterOrder)) {
+        continue;
+      }
+      const previous = index > 0 ? chapters[index - 1] : null;
+      const next = index < chapters.length - 1 ? chapters[index + 1] : null;
+      lines.push([
+        `第${chapter.chapterOrder}章《${chapter.title}》`,
+        `conflictLevel=${chapter.conflictLevel}`,
+        "用户锚定，不可更改",
+        `相对上一章=${describeConflictStep(previous?.conflictLevel, chapter.conflictLevel)}`,
+        `相对下一章=${describeConflictStep(chapter.conflictLevel, next?.conflictLevel)}`,
+      ].join(" | "));
+    }
+  }
+  return lines.join("\n") || "无";
+}
+
 export function buildPlannerCharacterDynamicsContext(overview: PlannerCharacterDynamicsOverview | null): {
   summary: string;
   volumeAssignments: string;
@@ -215,7 +265,7 @@ export function buildPlannerPayoffLedgerContext(ledger: PayoffLedgerResponse, ch
     .slice(0, 6)
     .map((item) => `${item.title} | ${item.summary}`);
   const overdueItems = ledger.items
-    .filter((item) => item.currentStatus === "overdue")
+    .filter((item) => isPayoffOverdueAtChapter(item, chapterOrder))
     .slice(0, 4)
     .map((item) => `${item.title} | ${item.statusReason ?? item.summary}`);
   const touchNowItems = ledger.items
@@ -223,7 +273,7 @@ export function buildPlannerPayoffLedgerContext(ledger: PayoffLedgerResponse, ch
     .filter((item) => (
       (typeof item.targetStartChapterOrder === "number" && item.targetStartChapterOrder <= chapterOrder)
       || (typeof item.targetEndChapterOrder === "number" && item.targetEndChapterOrder <= chapterOrder + 1)
-      || item.currentStatus === "overdue"
+      || isPayoffOverdueAtChapter(item, chapterOrder)
     ))
     .slice(0, 5)
     .map((item) => `${item.title} | 窗口=${item.targetStartChapterOrder ?? "?"}-${item.targetEndChapterOrder ?? "?"}`);

@@ -1,11 +1,19 @@
 import type {
   KnowledgeDocument,
   KnowledgeDocumentDetail,
+  DocumentChapter,
+  DocumentChapterSplitResult,
   KnowledgeRecallTestResult,
+  KnowledgeDocumentKind,
   KnowledgeDocumentStatus,
   KnowledgeDocumentSummary,
 } from "@ai-novel/shared/types/knowledge";
 import type { ApiResponse } from "@ai-novel/shared/types/api";
+import type {
+  EmbeddingConnectionTestInput,
+  QdrantConnectionTestInput,
+  RagConnectionTestResult,
+} from "@ai-novel/shared/types/ragConnectivity";
 import { apiClient } from "./client";
 
 export interface RagJobProgress {
@@ -119,6 +127,7 @@ function buildUnavailableRagHealthResponse(rawResponse?: ApiResponse<RagHealthSt
 
 export async function listKnowledgeDocuments(params?: {
   keyword?: string;
+  kind?: KnowledgeDocumentKind;
   status?: KnowledgeDocumentStatus;
 }) {
   const { data } = await apiClient.get<ApiResponse<KnowledgeDocumentSummary[]>>("/knowledge/documents", {
@@ -129,6 +138,34 @@ export async function listKnowledgeDocuments(params?: {
 
 export async function getKnowledgeDocument(id: string) {
   const { data } = await apiClient.get<ApiResponse<KnowledgeDocumentDetail>>(`/knowledge/documents/${id}`);
+  return data;
+}
+
+export async function getKnowledgeDocumentVersionChapters(documentId: string, versionId: string) {
+  const { data } = await apiClient.get<ApiResponse<DocumentChapterSplitResult>>(
+    `/knowledge/documents/${documentId}/versions/${versionId}/chapters`,
+  );
+  return data;
+}
+
+export async function rebuildKnowledgeDocumentVersionChapters(documentId: string, versionId: string) {
+  const { data } = await apiClient.post<ApiResponse<DocumentChapterSplitResult>>(
+    `/knowledge/documents/${documentId}/versions/${versionId}/chapters`,
+    {},
+  );
+  return data;
+}
+
+export async function updateKnowledgeDocumentChapter(
+  documentId: string,
+  versionId: string,
+  chapterIndex: number,
+  payload: { title?: string; summary?: string | null },
+) {
+  const { data } = await apiClient.patch<ApiResponse<DocumentChapter>>(
+    `/knowledge/documents/${documentId}/versions/${versionId}/chapters/${chapterIndex}`,
+    payload,
+  );
   return data;
 }
 
@@ -248,4 +285,20 @@ export async function getRagHealth(previousHealth?: RagHealthStatus) {
   }
 
   return response.data;
+}
+
+export async function testEmbeddingConnection(input: EmbeddingConnectionTestInput, signal?: AbortSignal) {
+  const { data } = await apiClient.post<ApiResponse<RagConnectionTestResult>>(
+    "/rag/connection-tests/embedding", input,
+    { signal, timeout: 35_000, errorPresentation: "inline" },
+  );
+  return data;
+}
+
+export async function testQdrantConnection(input: QdrantConnectionTestInput, signal?: AbortSignal) {
+  const { data } = await apiClient.post<ApiResponse<RagConnectionTestResult>>(
+    "/rag/connection-tests/qdrant", input,
+    { signal, timeout: 35_000, errorPresentation: "inline" },
+  );
+  return data;
 }

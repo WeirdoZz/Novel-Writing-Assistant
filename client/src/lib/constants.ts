@@ -4,6 +4,7 @@ type ViteRuntimeEnv = Partial<ImportMetaEnv> & {
   DEV?: boolean;
   VITE_API_BASE_URL?: string;
   VITE_API_TIMEOUT_MS?: string;
+  VITE_APP_VERSION?: string;
 };
 type BrowserLocation = Pick<Location, "protocol" | "hostname" | "origin">;
 
@@ -43,10 +44,11 @@ function resolveAppRuntime(config: ClientRuntimeConfig): AppRuntimeMode {
 
 const runtimeConfig = resolveRuntimeConfig();
 const viteEnv = resolveViteEnv();
+const viteAppVersion = viteEnv.VITE_APP_VERSION;
 
 export const APP_RUNTIME: AppRuntimeMode = resolveAppRuntime(runtimeConfig);
 export const APP_RUNTIME_IS_PACKAGED = runtimeConfig.isPackaged === true;
-export const APP_VERSION = runtimeConfig.appVersion?.trim() || "0.0.0";
+export const APP_VERSION = runtimeConfig.appVersion?.trim() || viteAppVersion?.trim() || "0.0.0";
 export const APP_RUNTIME_IS_PORTABLE = runtimeConfig.isPortable === true;
 export const APP_UPDATE_CHANNEL = runtimeConfig.updateChannel?.trim() || "beta";
 
@@ -109,6 +111,19 @@ function resolveApiBaseUrl(): string {
 // 开发环境优先把 API 指向当前页面所在主机，避免局域网访问时仍被锁到 localhost。
 export const API_BASE_URL = resolveApiBaseUrl();
 
+/** Resolve server-owned assets for both web pages and the file:// desktop renderer. */
+export function assetUrl(path: string, apiBaseUrl: string = API_BASE_URL): string {
+  return `${apiBaseUrl.replace(/\/api\/?$/, "").replace(/\/$/, "")}${path}`;
+}
+
+/** Current generated images need a new src after regeneration, including in desktop file pages. */
+export function versionedAssetUrl(path: string, version?: string | number, apiBaseUrl: string = API_BASE_URL): string {
+  const resolved = path.startsWith("/api/") ? assetUrl(path, apiBaseUrl) : path;
+  const [base, hash] = resolved.split("#", 2);
+  const separator = base.includes("?") ? "&" : "?";
+  return `${base}${separator}v=${encodeURIComponent(String(version ?? "current"))}${hash === undefined ? "" : `#${hash}`}`;
+}
+
 const DEFAULT_API_TIMEOUT_MS = 10 * 60 * 1000;
 
 function parseApiTimeoutMs(rawValue: string | number | undefined): number {
@@ -120,3 +135,6 @@ function parseApiTimeoutMs(rawValue: string | number | undefined): number {
 }
 
 export const API_TIMEOUT_MS = parseApiTimeoutMs(runtimeConfig.apiTimeoutMs ?? viteEnv.VITE_API_TIMEOUT_MS);
+
+/** Stays 15 seconds above the 10 minute world-generation setting so the page does not abort first. */
+export const WORLD_GENERATION_CLIENT_TIMEOUT_MS = 10 * 60 * 1000 + 15_000;

@@ -1,11 +1,16 @@
 import type { PromptContextBlock } from "./promptTypes";
 
+const CJK_OR_FULLWIDTH_PATTERN = /[\u3000-\u303F\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/gu;
+
 export function estimateTextTokens(text: string): number {
   const normalized = text.replace(/\s+/g, " ").trim();
   if (!normalized) {
     return 0;
   }
-  return Math.max(1, Math.ceil(normalized.length / 4));
+  const cjkMatches = normalized.match(CJK_OR_FULLWIDTH_PATTERN);
+  const cjkCount = cjkMatches ? cjkMatches.length : 0;
+  const nonCjkCount = normalized.length - cjkCount;
+  return Math.max(1, Math.ceil(cjkCount * 0.75 + nonCjkCount / 4));
 }
 
 export function createContextBlock(input: {
@@ -17,8 +22,10 @@ export function createContextBlock(input: {
   conflictGroup?: string;
   freshness?: number;
   allowSummary?: boolean;
+  reuseScope?: PromptContextBlock["reuseScope"];
 }): PromptContextBlock {
   return {
+    reuseScope: input.reuseScope,
     id: input.id,
     group: input.group,
     priority: input.priority,
@@ -44,10 +51,12 @@ export function summarizeContextBlock(block: PromptContextBlock, maxTokens: numb
     return null;
   }
 
+  const suffix = "[context summarized]";
+  const suffixTokens = estimateTextTokens(suffix);
   const header = lines[0];
   const body = lines.slice(1);
   const summaryLines = [header];
-  let usedTokens = estimateTextTokens(header);
+  let usedTokens = estimateTextTokens(header) + suffixTokens;
 
   for (const line of body) {
     const nextTokens = estimateTextTokens(line);
@@ -62,10 +71,43 @@ export function summarizeContextBlock(block: PromptContextBlock, maxTokens: numb
     return block;
   }
 
-  const content = `${summaryLines.join("\n")}\n[context summarized]`;
+  const content = `${summaryLines.join("\n")}\n${suffix}`;
   return {
     ...block,
     content,
     estimatedTokens: estimateTextTokens(content),
   };
+}
+
+export function buildCompressionLog(
+  blocks: PromptContextBlock[],
+  totalBudgetTokens: number,
+): { dropped: string[]; summarized: string[]; usedTokens: number; budgetTokens: number } {
+  let used = 0;
+  const dropped: string[] = [];
+  const summarized: string[] = [];
+  const sorted = [...blocks].sort((a, b) => b.priority - a.priority);
+  for (const block of sorted) {
+    if (used + block.estimatedTokens <= totalBudgetTokens) {
+      used += block.estimatedTokens;
+      continue;
+    }
+
+    const remaining = Math.max(0, totalBudgetTokens - used);
+    const summarizedBlock = summarizeContextBlock(block, remaining);
+    if (summarizedBlock && used + summarizedBlock.estimatedTokens <= totalBudgetTokens) {
+      if (summarizedBlock !== block && !summarized.includes(block.id)) {
+        summarized.push(block.id);
+      }
+      used += summarizedBlock.estimatedTokens;
+      continue;
+    }
+
+    if (!block.required) {
+      dropped.push(block.id);
+    } else {
+      used += block.estimatedTokens;
+    }
+  }
+  return { dropped, summarized, usedTokens: used, budgetTokens: totalBudgetTokens };
 }

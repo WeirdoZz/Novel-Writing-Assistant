@@ -1,4 +1,14 @@
-import "dotenv/config";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 ExplosiveCoderflome and contributors
+// Additional terms under AGPL-3.0 section 7 apply. See NOTICE.
+import "./platform/deployment/demo/environment";
+import {isDemoReadOnly, isDemoSandbox, runtimeCapabilities, validateDemoEnvironment} from "./platform/deployment/demo/config";
+import {demoRequestPolicy} from "./platform/deployment/demo/http";
+import {startManuscriptWorker} from "./modules/novel/manuscript/application/ManuscriptTasks";
+import { feishuChannel } from "./services/task/autoDirectorFollowUps/channels/feishu";
+import { startInvocationPayloadRetention } from "./platform/llm/usage";
+import { prisma } from "./db/prisma";
+import {configureDirectorAgentEntry} from "./app/director/entry/agentTools";
 import type { Server } from "node:http";
 import os from "node:os";
 import cors from "cors";
@@ -7,7 +17,9 @@ import helmet from "helmet";
 import morgan from "morgan";
 import type { ApiResponse } from "@ai-novel/shared/types/api";
 import { ensureRuntimeDatabaseReady } from "./db/runtimeMigrations";
+import { TimelineFinalizationStore } from "./modules/timeline";
 import { errorHandler } from "./middleware/errorHandler";
+import { authMiddleware, establishAccessSession } from "./middleware/auth";
 import { loadProviderApiKeys } from "./llm/factory";
 import astrologyRouter from "./routes/astrology";
 import agentCatalogRouter from "./routes/agentCatalog";
@@ -16,6 +28,8 @@ import autoDirectorChannelCallbacksRouter from "./routes/autoDirectorChannelCall
 import autoDirectorFollowUpsRouter from "./routes/autoDirectorFollowUps";
 import bookAnalysisRouter from "./routes/bookAnalysis";
 import characterRouter from "./routes/character";
+import characterConversationRouter from "./modules/characterConversation/http/characterConversationRoutes";
+import visualAssetRouter from "./modules/visualAssets/http/visualAssetRoutes";
 import chatRouter from "./routes/chat";
 import creativeHubRouter from "./routes/creativeHub";
 import genreRouter from "./routes/genre";
@@ -23,8 +37,15 @@ import healthRouter from "./routes/health";
 import imagesRouter from "./routes/images";
 import knowledgeRouter from "./routes/knowledge";
 import llmRouter from "./routes/llm";
+import llmLiveRouter from "./platform/llm/live/http/llmLiveRoutes";
 import novelRouter from "./modules/novel/http/novel";
+import creationStudioRouter from "./modules/novel/creation-studio/http/creationStudioRoutes";
+import { shortStoryProductionService } from "./modules/novel/short-story/application/ShortStoryProductionService";
+import dramaRouter from "./modules/drama/http/dramaRoutes";
+import comicRouter from "./modules/comic/http/comicRoutes";
+import marketRadarRouter from "./modules/marketRadar/http/marketRadarRoutes";
 import novelDirectorRouter from "./services/novel/director/http/novelDirector";
+import creativeCarryoverContractsRouter from "./services/novel/director/http/creativeCarryoverContracts";
 import novelExportRouter from "./modules/export/http/novelExport";
 import novelWorkflowsRouter from "./services/novel/director/http/novelWorkflows";
 import promptWorkbenchRouter from "./routes/promptWorkbench";
@@ -34,15 +55,17 @@ import settingsRouter from "./routes/settings";
 import styleEngineRouter from "./routes/styleEngine";
 import styleEngineExtractionRouter from "./routes/styleEngineExtraction";
 import storyModeRouter from "./routes/storyMode";
-import tasksRouter from "./routes/tasks";
+import tasksRouter, { createTasksRouter } from "./routes/tasks";
 import titleLibraryRouter from "./routes/titleLibrary";
 import worldRouter from "./modules/setup/world/http";
 import writingFormulaRouter from "./routes/writingFormula";
-import { novelEventBus, registerNovelEventHandlers } from "./events";
+import outlineRouter from "./modules/planning/outline/http";
+import { novelEventBus } from "./events/publisher";
+import { registerNovelEventHandlers } from "./events/handlers/registerNovelEventHandlers";
 import { bookAnalysisService } from "./services/bookAnalysis/BookAnalysisService";
 import { ragServices } from "./services/rag";
 import { getSharedNovelServices } from "./services/novel/application/sharedNovelServices";
-import { novelSideEffectWorker } from "./events/sideEffects";
+import { novelSideEffectWorker } from "./events/sideEffects/NovelSideEffectWorker";
 import { NovelPipelineRuntimeService } from "./services/novel/NovelPipelineRuntimeService";
 import { recoveryTaskService } from "./services/task/RecoveryTaskService";
 import {
@@ -50,6 +73,9 @@ import {
   hasSystemResourceBootstrapChanges,
 } from "./services/bootstrap/SystemResourceBootstrapService";
 import { initializeRagSettingsCompatibility } from "./services/settings/RagCompatibilityBootstrapService";
+import onboardingRoutes from "./modules/setup/onboarding/http/onboardingRoutes";
+import { qualityDebtSettingsService } from "./services/settings/QualityDebtSettingsService";
+import { marketRadarService } from "./modules/marketRadar/application/MarketRadarService";
 import { DirectorWorker } from "./workers/directorWorker";
 import { cleanupLogDirectory, resolveLogRetentionConfig } from "./platform/logging/logRetention";
 import { resolveLogsRoot } from "./runtime/appPaths";
@@ -76,6 +102,7 @@ function parseEnvFlag(value: string | undefined, defaultValue: boolean): boolean
 export function createApp() {
   getSharedNovelServices();
   const app = express();
+  let taskRouterForApp = tasksRouter;
   const jsonBodyLimit = process.env.API_JSON_LIMIT ?? "20mb";
   const corsOriginEnv = process.env.CORS_ORIGIN;
   const corsAllowList = corsOriginEnv
@@ -96,7 +123,8 @@ export function createApp() {
         const isListedOrigin = corsAllowList.includes(origin);
         const isLocalhostDevOrigin = /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin);
         const isLanOrigin = allowLan && /^https?:\/\/(?:\d{1,3}\.){3}\d{1,3}:\d+$/.test(origin);
-        callback(null, isListedOrigin || isLocalhostDevOrigin || isLanOrigin);
+        const isDesktopOrigin = process.env.AI_NOVEL_RUNTIME === "desktop" && origin === "null";
+        callback(null, isListedOrigin || isLocalhostDevOrigin || isLanOrigin || isDesktopOrigin);
       },
       credentials: true,
     }),
@@ -112,9 +140,22 @@ export function createApp() {
     const errorSuffix = errorMessage ? ` | error: ${errorMessage}` : "";
     return `${method} ${url} ${status} ${responseTime} ms - ${contentLength}${errorSuffix}`;
   }));
+  // Raw TXT bytes use base64 JSON; scope the transport allowance, decoded limit remains 20 MiB.
+  app.use("/api/manuscripts/imports",express.json({limit:"30mb"}));
   app.use(express.json({ limit: jsonBodyLimit }));
 
+  app.use("/api", authMiddleware);
+  if (isDemoSandbox()) app.use("/api", demoRequestPolicy);
+  app.get("/api/runtime/capabilities", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({success: true, data: runtimeCapabilities()});
+  });
+  app.get("/api/access/session", (_req, res) => { res.setHeader("Cache-Control", "no-store"); res.json({ success: true }); });
+  app.post("/api/access/session", establishAccessSession);
+
   app.use("/api/health", healthRouter);
+  app.use("/api/manuscripts", require("./modules/novel/manuscript/http/manuscriptRoutes").manuscriptRouter);
+  app.use("/api/outlines", outlineRouter);
   app.use("/api/agent-catalog", agentCatalogRouter);
   app.use("/api/agent-runs", agentRunsRouter);
   app.use("/api/book-analysis", bookAnalysisRouter);
@@ -122,27 +163,106 @@ export function createApp() {
   app.use("/api/story-modes", storyModeRouter);
   app.use("/api/knowledge", knowledgeRouter);
   app.use("/api/llm", llmRouter);
+  app.use("/api/llm-live", llmLiveRouter);
   app.use("/api/title-library", titleLibraryRouter);
   app.use("/api", styleEngineRouter);
   app.use("/api", styleEngineExtractionRouter);
-  app.use("/api/novels", novelRouter);
+  const directorNextEnabled = parseEnvFlag(process.env.DIRECTOR_NEXT_ENABLED, true);
+  const {createDirectorVersionRouter} = require("./modules/novel/director-routing") as typeof import("./modules/novel/director-routing");
+  app.use("/api/novels", createDirectorVersionRouter());
+  if (directorNextEnabled) {
+    const {createManualChapterEntry, createManualChapterRouter} = require("./app/director/productionKernel") as typeof import("./app/director/productionKernel");
+    const {getDirectorProductionServices} = require("./app/director/services") as typeof import("./app/director/services");
+    app.use("/api/novels", createManualChapterRouter(createManualChapterEntry({db: prisma,
+      commands: () => getDirectorProductionServices().http.commandService, wake: () => getDirectorProductionServices().worker.wake()})));
+  }
+  app.use("/api/novels", (_req, res, next) => {
+    res.locals.directorNextEnabled = directorNextEnabled;
+    next();
+  }, novelRouter);
+  configureDirectorAgentEntry(parseEnvFlag(process.env.DIRECTOR_NEXT_ENABLED, true));
+  if (directorNextEnabled) {
+    const {creationStudioService} = require("./modules/novel/creation-studio/application/CreationStudioService") as typeof import("./modules/novel/creation-studio/application/CreationStudioService");
+    const {launchNewDirectorBook} = require("./app/director/newBook") as typeof import("./app/director/newBook");
+    creationStudioService.configureLongNovelLauncher(launchNewDirectorBook);
+  } else {
+    const {creationStudioService} = require("./modules/novel/creation-studio/application/CreationStudioService") as typeof import("./modules/novel/creation-studio/application/CreationStudioService");
+    creationStudioService.configureLongNovelLauncher();
+  }
+  app.use("/api/creation-studio", creationStudioRouter);
+  {
+    const {createFrozenDirectorEntry} = require("./app/director/entrySwitch") as typeof import("./app/director/entrySwitch");
+    const {createOriginalOpeningEntry} = require("./app/director/opening") as typeof import("./app/director/opening");
+    app.use("/api/novels/director", createOriginalOpeningEntry());
+    app.use("/api/novels/director", createFrozenDirectorEntry({findTaskNovelId: async taskId => (await prisma.novelWorkflowTask.findUnique({where: {id: taskId}, select: {novelId: true}}))?.novelId ?? null}));
+  }
   app.use("/api/novels/director", novelDirectorRouter);
+  app.use("/api/novels/director/creative-carryover-contracts", creativeCarryoverContractsRouter);
+  {
+    const {createFrozenWorkflowEntry,createFrozenTaskEntry,createFrozenFollowUpEntry} = require("./app/director/entrySwitch") as typeof import("./app/director/entrySwitch");
+    const lookup={findTask: (taskId: string) => prisma.novelWorkflowTask.findUnique({where:{id:taskId},select:{lane:true,novelId:true,directorVersion:true}})};
+    app.use("/api/novel-workflows",createFrozenWorkflowEntry(lookup));
+    const {parsePipelinePayload} = require("./services/novel/pipelineJobState") as typeof import("./services/novel/pipelineJobState");
+    const findPipelineOwner = async (jobId: string) => {
+      const job=await prisma.generationJob.findUnique({where:{id:jobId},select:{novelId:true,payload:true}});
+      if(!job) return null;
+      const payload=parsePipelinePayload(job.payload);
+      if(payload.directorNext) return job.novelId;
+      return payload.workflowTaskId && (await lookup.findTask(payload.workflowTaskId))?.lane === "auto_director" ? job.novelId : null;
+    };
+    app.use("/api/tasks",createFrozenTaskEntry({...lookup,findPipelineOwner}));
+    const {projectDirectorRecoveryCandidates} = require("./app/director/projections/recoveryCandidates") as typeof import("./app/director/projections/recoveryCandidates");
+    taskRouterForApp = createTasksRouter({
+      projectRecoveryCandidates: data => projectDirectorRecoveryCandidates(data, {...lookup,findPipelineOwner}),
+    });
+    app.use("/api/auto-director/follow-ups",createFrozenFollowUpEntry());
+    app.use("/api/auto-director/channel-callbacks",createFrozenFollowUpEntry());
+  }
   app.use("/api/novel-workflows", novelWorkflowsRouter);
   app.use("/api/novels", novelExportRouter);
+  app.use("/api/drama", dramaRouter);
+  app.use("/api/comic", comicRouter);
+  app.use("/api/market-radar", marketRadarRouter);
   app.use("/api/worlds", worldRouter);
   app.use("/api/rag", ragRouter);
   app.use("/api/base-characters", characterRouter);
+  app.use("/api/character-conversations", characterConversationRouter);
   app.use("/api/writing-formula", writingFormulaRouter);
   app.use("/api/chat", chatRouter);
   app.use("/api/creative-hub", creativeHubRouter);
   app.use("/api/prompt-workbench", promptWorkbenchRouter);
   app.use("/api/images", imagesRouter);
-  app.use("/api/tasks", tasksRouter);
+  app.use("/api/visual-assets", visualAssetRouter);
+  app.use("/api/tasks", taskRouterForApp);
   app.use("/api/auto-director/follow-ups", autoDirectorFollowUpsRouter);
   app.use("/api/settings/auto-director", settingsAutoDirectorRouter);
   app.use("/api/auto-director/channel-callbacks", autoDirectorChannelCallbacksRouter);
   app.use("/api/settings", settingsRouter);
+  app.use("/api", onboardingRoutes);
   app.use("/api/astrology", astrologyRouter);
+  if (parseEnvFlag(process.env.DIRECTOR_NEXT_ENABLED, true)) {
+    const { getDirectorProductionServices } = require("./app/director/services") as typeof import("./app/director/services");
+    const { mountDirectorNext } = require("./modules/director/http") as typeof import("./modules/director/http");
+    mountDirectorNext(app, getDirectorProductionServices().http);
+    const { castConversationRouter } = require("./app/director/revisions/castDiscussion") as typeof import("./app/director/revisions/castDiscussion");
+    app.use("/api/director-next", castConversationRouter());
+    const { directorCharacterProfileRouter } = require("./app/director/revisions/characterProfile") as typeof import("./app/director/revisions/characterProfile");
+    app.use("/api/director-next", directorCharacterProfileRouter());
+    const { characterRenameRouter } = require("./modules/novel/characters/renaming") as typeof import("./modules/novel/characters/renaming");
+    app.use("/api/director-next", characterRenameRouter());
+    const { volumeConversationRouter } = require("./app/director/revisions/volumeDiscussion") as typeof import("./app/director/revisions/volumeDiscussion");
+    app.use("/api/director-next", volumeConversationRouter());
+    const { chapterConversationRouter } = require("./app/director/revisions/chapterReview") as typeof import("./app/director/revisions/chapterReview");
+    app.use("/api/director-next", chapterConversationRouter());
+    const { proseConversationRouter } = require("./app/director/revisions/proseReview") as typeof import("./app/director/revisions/proseReview");
+    app.use("/api/director-next", proseConversationRouter());
+    const {finalReviewRouter} = require("./app/director/finalReview") as typeof import("./app/director/finalReview");
+    app.use("/api/director-next",finalReviewRouter());
+    const { bookEditAgentRouter } = require("./app/director/bookEditAgent") as typeof import("./app/director/bookEditAgent");
+    app.use("/api/director-next", bookEditAgentRouter());
+    const { bookOpeningAgentRouter } = require("./app/director/bookOpeningAgent") as typeof import("./app/director/bookOpeningAgent");
+    app.use("/api/director-next", bookOpeningAgentRouter());
+  }
 
   app.use((_req, res) => {
     const response: ApiResponse<null> = {
@@ -241,15 +361,61 @@ function scheduleLogRetentionCleanup(): void {
 }
 
 function initializeBackgroundServices(): BackgroundServicesHandle {
-  ragServices.ragWorker.start();
-  novelSideEffectWorker.start();
-  const directorWorker = new DirectorWorker();
-  void directorWorker.start().catch((error) => {
-    console.error("[director.worker] unexpected stop", error);
+  const demo = isDemoSandbox();
+  if (!demo) void feishuChannel.start().catch(() => console.warn("[feishu] channel settings could not be loaded."));
+  const stopPayloadRetention = startInvocationPayloadRetention();
+  const stopManuscriptWorker = demo ? undefined : startManuscriptWorker();
+  if (!demo) void marketRadarService.recoverInterruptedRuns().catch((error) => {
+    console.warn("[market-radar] failed to mark interrupted scans.", error);
   });
+  if (!demo) {
+    ragServices.ragWorker.start();
+    ragServices.ragRetrievalTraceRetention.start();
+  }
+  novelSideEffectWorker.start();
   const recoveryInitialization = recoveryTaskService.initializePendingRecoveries();
+  const directorWorker = new DirectorWorker();
+  const directorNextWorker = parseEnvFlag(process.env.DIRECTOR_NEXT_ENABLED, true)
+    ? (require("./app/director/services") as typeof import("./app/director/services")).getDirectorProductionServices().worker
+    : null;
+  void recoveryInitialization.then(() => {
+    void directorWorker.start().catch((error) => {
+      console.error("[director.worker] unexpected stop", error);
+    });
+  }).catch((error) => {
+    console.error("[director.worker] recovery initialization failed; worker was not started", error);
+  });
+  if (directorNextWorker) {
+    const {
+      reconcileOrphanDirectorNextGenerationJobs,
+      reconcileStaleEpochDirectorNextRuns,
+    } = require("./app/director/orphanJobs") as typeof import("./app/director/orphanJobs");
+    void reconcileStaleEpochDirectorNextRuns()
+      .then((staleResult) => {
+        if (staleResult.retired > 0) {
+          console.info("[director-next.worker] retired stale-epoch director runs on startup.", staleResult);
+        }
+        return reconcileOrphanDirectorNextGenerationJobs({isStartup: true});
+      })
+      .then((result) => {
+        if (result.cancelled > 0 || result.failed > 0 || result.leaseCleared > 0) {
+          console.info("[director-next.worker] reconciled orphan generation jobs on startup.", result);
+        }
+      })
+      .catch((error) => {
+        console.warn("[director-next.worker] failed to reconcile orphan generation jobs on startup.", error);
+      })
+      .finally(() => {
+        void directorNextWorker.start().catch((error) => {
+          console.error("[director-next.worker] unexpected stop", error);
+        });
+      });
+  }
+  void shortStoryProductionService.recoverPending().catch((error) => {
+    console.warn("[short-story] failed to resume pending production.", error);
+  });
 
-  void loadProviderApiKeys().catch((error) => {
+  if (!demo) void loadProviderApiKeys().catch((error) => {
     console.warn("数据库中的模型密钥加载失败，已回退到环境变量。", error);
   });
 
@@ -265,20 +431,25 @@ function initializeBackgroundServices(): BackgroundServicesHandle {
 
   void recoveryInitialization
     .then(() => {
-      bookAnalysisService.startWatchdog();
+      if (!demo) bookAnalysisService.startWatchdog();
       novelPipelineRuntimeService.startWatchdog();
     })
     .catch((error) => {
       console.warn("Failed to prepare pending recovery candidates.", error);
-      bookAnalysisService.startWatchdog();
+      if (!demo) bookAnalysisService.startWatchdog();
       novelPipelineRuntimeService.startWatchdog();
     });
 
   return {
     stop: async () => {
+      feishuChannel.stop();
+      stopPayloadRetention();
+      stopManuscriptWorker?.();
       directorWorker.stop();
+      directorNextWorker?.stop();
       novelSideEffectWorker.stop();
       ragServices.ragWorker.stop();
+      ragServices.ragRetrievalTraceRetention.stop();
       bookAnalysisService.stopWatchdog();
       novelPipelineRuntimeService.stopWatchdog();
     },
@@ -286,16 +457,23 @@ function initializeBackgroundServices(): BackgroundServicesHandle {
 }
 
 export async function startServer(options?: ServerStartOptions): Promise<StartedServer> {
-  scheduleLogRetentionCleanup();
+  validateDemoEnvironment();
+  if (isDemoSandbox()) options = {...options, host: "127.0.0.1", allowLan: false};
+  const readOnly = isDemoReadOnly();
+  if (!readOnly) scheduleLogRetentionCleanup();
   await ensureRuntimeDatabaseReady();
+  if (!readOnly) await new TimelineFinalizationStore().markPreexistingRunningAsStale();
 
-  const ragCompatibilityReport = await initializeRagSettingsCompatibility();
+  const ragCompatibilityReport = isDemoSandbox() ? null : await initializeRagSettingsCompatibility();
   if (
-    ragCompatibilityReport.importedSettingKeys.length > 0
-    || ragCompatibilityReport.importedProviderRecords.length > 0
+    ragCompatibilityReport && (ragCompatibilityReport.importedSettingKeys.length > 0
+    || ragCompatibilityReport.importedProviderRecords.length > 0)
   ) {
     console.log("[server] imported legacy RAG env settings.", ragCompatibilityReport);
   }
+  await qualityDebtSettingsService.warnIfAutoPromotionEnabled().catch((error) => {
+    console.warn("[server] failed to inspect pending review auto-promotion settings.", error);
+  });
 
   const app = createApp();
   const { host, port, allowLan } = resolveServerStartOptions(options);
@@ -304,19 +482,21 @@ export async function startServer(options?: ServerStartOptions): Promise<Started
     const listeningServer = app.listen(port, host, () => resolve(listeningServer));
     listeningServer.once("error", reject);
   });
-  const backgroundServices = initializeBackgroundServices();
+  const backgroundServices = readOnly ? null : initializeBackgroundServices();
 
-  logServerReady(host, port);
+  const address = server.address();
+  const listeningPort = typeof address === "object" && address ? address.port : port;
+  logServerReady(host, listeningPort);
 
   return {
     app,
     server,
     host,
-    port,
+    port: listeningPort,
     allowLan,
-    url: createServerUrl(host, port),
+    url: createServerUrl(host, listeningPort),
     close: async () => {
-      await backgroundServices.stop();
+      await backgroundServices?.stop();
       await new Promise<void>((resolve, reject) => {
         server.close((error) => {
           if (error) {

@@ -2,21 +2,32 @@ import axios, { AxiosError } from "axios";
 import type { ApiResponse } from "@ai-novel/shared/types/api";
 import { API_BASE_URL, API_TIMEOUT_MS } from "@/lib/constants";
 import { toast } from "@/components/ui/toast";
+import {shouldToastApiError} from "@/lib/apiErrors";
+import { i18n, localizeMessage, presentApiError } from "@/i18n";
+import { demoVisitorId } from "@/lib/demoSession";
 
 export interface ApiHttpError extends Error {
   status?: number;
   details?: unknown;
+  code?: string;
+  requestId?: string;
 }
 
 declare module "axios" {
   interface AxiosRequestConfig {
     silentErrorStatuses?: number[];
+    errorPresentation?: "toast" | "inline";
   }
 }
 
 export const apiClient = axios.create({
   baseURL: API_BASE_URL,
   timeout: API_TIMEOUT_MS,
+  withCredentials: true,
+});
+apiClient.interceptors.request.use(config => {
+  if (demoVisitorId()) config.headers.set("X-Demo-Visitor", demoVisitorId());
+  return config;
 });
 
 const AUTO_DISMISS_SERVER_ERROR_TOAST = {
@@ -26,26 +37,30 @@ const AUTO_DISMISS_SERVER_ERROR_TOAST = {
 
 apiClient.interceptors.response.use(
   (response) => response,
-  (error: AxiosError<ApiResponse<unknown>>) => {
+  async (error: AxiosError<ApiResponse<unknown>>) => {
     const status = error.response?.status;
-    const backendError = error.response?.data?.error;
-    const backendMessage = error.response?.data?.message;
-    const silentErrorStatuses = error.config?.silentErrorStatuses ?? [];
-    let title = backendError ?? error.message ?? "请求失败。";
-    let description = backendMessage && backendMessage !== backendError ? backendMessage : undefined;
-
-    if (!status) {
-      title = "网络连接失败，请检查网络后重试。";
-      description = undefined;
-    } else if (status >= 500) {
-      title = backendError ?? "服务器错误，请稍后重试。";
-      description = backendMessage && backendMessage !== title ? backendMessage : undefined;
+    if (status === 409 && error.response?.data?.code === "DEMO_SESSION_CHANGED" && typeof window !== "undefined") window.location.reload();
+    if (status === 401 && typeof window !== "undefined") window.dispatchEvent(new Event("ai-novel:access-required"));
+    let source = error.response?.data as (ApiResponse<unknown> & {sourceRoute?: unknown; sourceActionLabel?: unknown}) | undefined;
+    if (typeof Blob !== "undefined" && source instanceof Blob) {
+      try {
+        source = JSON.parse(await source.text());
+      } catch {
+        // Non-JSON download failures retain the original status and fallback message.
+      }
     }
+    if (status === 412 && source?.code === "DEMO_MODEL_REQUIRED" && typeof window !== "undefined") {
+      window.dispatchEvent(new Event("ai-novel:demo-model-required"));
+    }
+    const sourceRoute = typeof source?.sourceRoute === "string" && /^\/(?!\/)/.test(source.sourceRoute) ? source.sourceRoute : null;
+    const sourceAction = status === 409 && sourceRoute ? {label: localizeMessage(source?.sourceActionUiMessage,
+      typeof source?.sourceActionLabel === "string" ? source.sourceActionLabel : i18n.t("openSourcePage", {ns: "errors"})), onClick: () => window.location.assign(sourceRoute)} : undefined;
+    const {title, description, isGenericServerError: isGenericServerErrorToast} = presentApiError(status, source, error.message, error.code);
 
-    if (!status || !silentErrorStatuses.includes(status)) {
-      const isGenericServerErrorToast = title === "服务器错误，请稍后重试。";
-
-      if (description) {
+    if (shouldToastApiError(error.config ?? {}, status)) {
+      if (sourceAction) {
+        toast.error(title, {description, action: sourceAction});
+      } else if (description) {
         toast.error(
           title,
           isGenericServerErrorToast
@@ -65,8 +80,14 @@ apiClient.interceptors.response.use(
     const normalizedError = new Error(
       message,
     ) as ApiHttpError;
+    Object.defineProperty(normalizedError, "message", {configurable: true, get() {
+      const current = presentApiError(status, source, error.message, error.code);
+      return current.description ? `${current.title} ${current.description}` : current.title;
+    }});
     normalizedError.status = status;
-    normalizedError.details = error.response?.data;
+    normalizedError.details = source;
+    normalizedError.code = source?.code;
+    normalizedError.requestId = source?.requestId;
     return Promise.reject(normalizedError);
   },
 );

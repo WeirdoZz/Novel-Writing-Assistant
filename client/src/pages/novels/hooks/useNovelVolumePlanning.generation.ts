@@ -1,5 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import type { Dispatch, SetStateAction } from "react";
+import { useState, type Dispatch, type SetStateAction } from "react";
+import type { VolumeChapterListProgress } from "@ai-novel/shared/types/volumePlanning";
+import { isInitializationPlaceholderVolumeWorkspace } from "@ai-novel/shared/types/volumePlanning";
 import type { ApiResponse } from "@ai-novel/shared/types/api";
 import type {
   VolumeBeatSheet,
@@ -136,6 +138,7 @@ export function useVolumeGenerationMutation({
   setStructuredMessage,
 }: UseVolumeGenerationMutationArgs) {
   const queryClient = useQueryClient();
+  const [chapterListProgress, setChapterListProgress] = useState<VolumeChapterListProgress | null>(null);
 
   const applyWorkspaceDocument = (document: VolumePlanDocument) => {
     setVolumeDraft(document.volumes);
@@ -165,19 +168,22 @@ export function useVolumeGenerationMutation({
     syncSavedVolumeDocumentToCache(document);
   };
 
-  return useMutation<
+  const mutation = useMutation<
     GeneratedVolumeMutationResult,
     Error,
     VolumeGenerationPayload,
     VolumeGenerationMutationContext
   >({
-    onMutate: (): VolumeGenerationMutationContext => ({
-      persistedWorkspaceSnapshotBefore: serializeVolumeWorkspaceSnapshot(
-        queryClient.getQueryData<ApiResponse<VolumePlanDocument>>(queryKeys.novels.volumeWorkspace(novelId))?.data
-        ?? savedWorkspace
-        ?? null,
-      ),
-    }),
+    onMutate: (): VolumeGenerationMutationContext => {
+      setChapterListProgress(null);
+      return {
+        persistedWorkspaceSnapshotBefore: serializeVolumeWorkspaceSnapshot(
+          queryClient.getQueryData<ApiResponse<VolumePlanDocument>>(queryKeys.novels.volumeWorkspace(novelId))?.data
+          ?? savedWorkspace
+          ?? null,
+        ),
+      };
+    },
     mutationFn: async (payload: VolumeGenerationPayload): Promise<GeneratedVolumeMutationResult> => {
       const requestDraft = normalizeVolumeDraft(payload.draftVolumesOverride ?? normalizedVolumeDraft);
       const autoSyncedToChapterExecution = shouldAutoSyncGeneratedScope(payload.scope);
@@ -210,9 +216,9 @@ export function useVolumeGenerationMutation({
           ? estimatedChapterCount
           : undefined,
         userPreferredVolumeCount: userPreferredVolumeCount ?? undefined,
-        respectExistingVolumeCount: !forceSystemRecommendedVolumeCount && requestDraft.length > 0,
+        respectExistingVolumeCount: !isInitializationPlaceholderVolumeWorkspace(requestDraft) && !forceSystemRecommendedVolumeCount && requestDraft.length > 0,
         slimResponse: shouldRequestSlimVolumeGenerationResponse(payload.scope),
-      });
+      }, payload.scope === "chapter_list" || payload.scope === "volume" ? setChapterListProgress : undefined);
       let nextDocument = generatedResponse.data;
       if (!nextDocument) {
         throw new Error("AI 没有返回卷工作区结果。");
@@ -220,17 +226,16 @@ export function useVolumeGenerationMutation({
       if (isSlimVolumeGenerationResponse(nextDocument)) {
         const latestWorkspaceResponse = await getNovelVolumeWorkspace(novelId);
         if (!latestWorkspaceResponse.data) {
-          throw new Error("AI 已完成生成，但需要重新读取卷工作区后才能保存，请刷新卷规划后继续。");
+          throw new Error("AI 已完成生成，但暂时无法读取最新卷工作区，请刷新卷规划后继续。");
         }
         nextDocument = latestWorkspaceResponse.data;
-        if (!autoSyncedToChapterExecution) {
-          return {
-            generatedResponse,
-            persistedResponse: latestWorkspaceResponse,
-            nextDocument,
-            autoSyncedToChapterExecution,
-          };
-        }
+        // 精简响应已由服务端保存，并在需要时连接章节执行；重读后不再二次保存。
+        return {
+          generatedResponse,
+          persistedResponse: latestWorkspaceResponse,
+          nextDocument,
+          autoSyncedToChapterExecution,
+        };
       }
 
       try {
@@ -385,4 +390,5 @@ export function useVolumeGenerationMutation({
       setStructuredMessage(message);
     },
   });
+  return { ...mutation, chapterListProgress };
 }

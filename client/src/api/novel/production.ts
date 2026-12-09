@@ -4,7 +4,9 @@ import type {
   ArtifactSyncMode,
   CreativeDecision,
   Novel,
-  NovelSnapshot,
+  NovelChapterSnapshot,
+  NovelChapterSnapshotListItem,
+  NovelSnapshotListItem,
   PipelineJob,
   PipelineRepairMode,
   PipelineRunMode,
@@ -39,7 +41,21 @@ export async function getNovelPipelineJob(id: string, jobId: string) {
 }
 
 export async function listNovelSnapshots(id: string) {
-  const { data } = await apiClient.get<ApiResponse<NovelSnapshot[]>>(`/novels/${id}/snapshots`);
+  const { data } = await apiClient.get<ApiResponse<NovelSnapshotListItem[]>>(`/novels/${id}/snapshots`);
+  return data;
+}
+
+export async function listNovelChapterSnapshots(novelId: string, chapterId: string) {
+  const { data } = await apiClient.get<ApiResponse<NovelChapterSnapshotListItem[]>>(
+    `/novels/${novelId}/chapters/${chapterId}/snapshots`,
+  );
+  return data;
+}
+
+export async function getNovelChapterSnapshot(novelId: string, chapterId: string, snapshotId: string) {
+  const { data } = await apiClient.get<ApiResponse<NovelChapterSnapshot>>(
+    `/novels/${novelId}/chapters/${chapterId}/snapshots/${snapshotId}`,
+  );
   return data;
 }
 
@@ -47,7 +63,7 @@ export async function createNovelSnapshot(
   id: string,
   payload: { triggerType: "manual" | "auto_milestone" | "before_pipeline"; label?: string },
 ) {
-  const { data } = await apiClient.post<ApiResponse<NovelSnapshot>>(`/novels/${id}/snapshots`, payload);
+  const { data } = await apiClient.post<ApiResponse<NovelSnapshotListItem>>(`/novels/${id}/snapshots`, payload);
   return data;
 }
 

@@ -1,7 +1,8 @@
+import UiText from "@/components/i18n/LocalizedText";
+import { i18n as uiI18n, useTranslation as useUiTranslation, toUiText as uiTextValue } from "@/i18n";
 import { useMemo, useState, type Dispatch, type SetStateAction } from "react";
-import type { WorldDeepeningQuestion } from "@ai-novel/shared/types/world";
+import {readWorldAnswerIntegration, type WorldDeepeningQuestion} from "@ai-novel/shared/types/world";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 
 interface WorldDeepeningTabProps {
   questions: WorldDeepeningQuestion[];
@@ -14,7 +15,16 @@ interface WorldDeepeningTabProps {
   onSubmit: () => void;
 }
 
+export function collectWorldAnswerDrafts(questions: WorldDeepeningQuestion[], drafts: Record<string, string>) {
+  return Object.fromEntries(questions.map(question => [question.id, drafts[question.id] ?? question.answer ?? ""])
+    .filter(([id, answer]) => {
+      const question = questions.find(row => row.id === id)!;
+      return answer.trim() && (question.status !== "integrated" || answer.trim() !== question.answer?.trim() || !readWorldAnswerIntegration(question.integratedSummary));
+    }));
+}
+
 export default function WorldDeepeningTab(props: WorldDeepeningTabProps) {
+  useUiTranslation("worlds");
   const {
     questions,
     answerDrafts,
@@ -38,50 +48,52 @@ export default function WorldDeepeningTab(props: WorldDeepeningTabProps) {
       .filter(Boolean)
       .slice(0, 4)
     : [];
-  const answeredCount = questions.filter((question) => answerDrafts[question.id]?.trim()).length;
+  const answeredCount = Object.keys(collectWorldAnswerDrafts(questions, answerDrafts)).length;
+  const activeIntegration = readWorldAnswerIntegration(activeQuestion?.integratedSummary);
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>补齐世界手册</CardTitle>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        <div className="flex flex-col gap-3 rounded-md border p-3 lg:flex-row lg:items-center lg:justify-between">
+    <section className="space-y-6">
+        <div>
+          <h2 className="text-xl font-semibold tracking-tight">{uiI18n.t("fillKeyWorldDetails", {ns: "worlds"})}</h2>
+          <p className="mt-1 text-sm leading-6 text-muted-foreground">{uiI18n.t("aiFindsTheGapsThatMatterMostToThe", {ns: "worlds"})}</p>
+        </div>
+
+        <div className="flex flex-col gap-4 rounded-3xl bg-primary/[0.055] p-5 lg:flex-row lg:items-center lg:justify-between">
           <div>
-            <div className="text-sm font-medium">补齐世界手册的关键空白</div>
-            <div className="mt-1 text-xs leading-5 text-muted-foreground">
-              系统会根据这份世界手册提出少量问题。回答后会整合进世界设定，帮助规则、势力、地点和冲突更清晰。
-            </div>
+            <div className="font-medium">{uiI18n.t("findTheNextKeyQuestions", {ns: "worlds"})}</div>
+            <div className="mt-1 text-xs leading-5 text-muted-foreground">{uiI18n.t("focusOnAFewHighImpactQuestionsAtA", {ns: "worlds"})}</div>
           </div>
-          <Button onClick={onGenerate} disabled={generatePending}>
-            {generatePending ? "生成中..." : "生成补齐问题"}
+          <Button className="shrink-0 rounded-full" onClick={onGenerate} disabled={generatePending}>
+            {generatePending ? uiI18n.t("generatingStatus_51d362", {ns: "worlds"}) : uiI18n.t("generateQuestions", {ns: "worlds"})}
           </Button>
         </div>
 
         {questions.length > 0 ? (
-          <div className="grid gap-3 lg:grid-cols-[260px_minmax(0,1fr)]">
-            <div className="space-y-2 rounded-md border p-3">
+          <div className="grid gap-4 lg:grid-cols-[250px_minmax(0,1fr)]">
+            <div className="space-y-2 rounded-3xl bg-muted/20 p-3">
               <div className="flex items-center justify-between gap-2">
-                <div className="text-sm font-medium">待补问题</div>
+                <div className="px-2 text-sm font-medium">{uiI18n.t("questionsToAnswer", {ns: "worlds"})}</div>
                 <div className="text-xs text-muted-foreground">{answeredCount}/{questions.length}</div>
               </div>
               {questions.map((question, index) => {
-                const answered = Boolean(answerDrafts[question.id]?.trim());
+                const answered = Boolean(answerDrafts[question.id]?.trim() || question.answer?.trim());
+                const integrated = question.status === "integrated" && readWorldAnswerIntegration(question.integratedSummary)
+                  && (answerDrafts[question.id] === undefined || answerDrafts[question.id].trim() === question.answer?.trim());
                 const selected = activeQuestion?.id === question.id;
                 return (
                   <button
                     key={question.id}
                     type="button"
                     className={[
-                      "w-full rounded-md border p-2 text-left text-sm transition-colors",
-                      selected ? "border-primary bg-primary/5" : "border-border/70 bg-background hover:bg-muted/40",
+                      "w-full rounded-2xl px-3 py-2.5 text-left text-sm transition-colors",
+                      selected ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:bg-background/60",
                     ].join(" ")}
                     onClick={() => setActiveQuestionId(question.id)}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium text-foreground">问题 {index + 1}</span>
+                      <span className="font-medium text-foreground"><UiText namespace="worlds" messageKey="question" values={{value1: (index + 1)}} /></span>
                       <span className={answered ? "text-xs text-primary" : "text-xs text-muted-foreground"}>
-                        {answered ? "有回答" : "待回答"}
+                        {integrated ? uiI18n.t("integrated", {ns: "worlds"}) : answered ? uiI18n.t("readyToIntegrate", {ns: "worlds"}) : uiI18n.t("unanswered", {ns: "worlds"})}
                       </span>
                     </div>
                     <div className="mt-1 line-clamp-2 text-xs leading-5 text-muted-foreground">
@@ -93,23 +105,25 @@ export default function WorldDeepeningTab(props: WorldDeepeningTabProps) {
             </div>
 
             {activeQuestion ? (
-              <div className="rounded-md border p-3 space-y-3">
+              <div className="space-y-4 rounded-3xl bg-muted/20 p-5">
                 <div>
                   <div className="text-sm font-medium text-foreground">{activeQuestion.question}</div>
-                  <div className="mt-1 text-xs text-muted-foreground">
-                    这条回答会用于补齐世界手册。
-                  </div>
+                  <div className="mt-1 text-xs text-muted-foreground">{uiI18n.t("thisAnswerHelpsCompleteTheWorldHandbook", {ns: "worlds"})}</div>
                 </div>
+                {activeIntegration ? <div role="status" className="rounded-2xl bg-primary/5 p-3 text-sm leading-6">
+                  <div className="font-medium">{uiI18n.t("handbookIntegrationResult", {ns: "worlds"})}</div>
+                  <p>{activeIntegration.summary}</p>
+                </div> : activeQuestion.answer ? <p className="text-sm text-muted-foreground">{uiI18n.t("yourAnswerIsSavedSubmitItToIntegrateIt", {ns: "worlds"})}</p> : null}
                 {activeQuickOptions.length > 0 ? (
                   <div className="space-y-2">
-                    <div className="text-xs text-muted-foreground">可直接采用的回答方向</div>
+                    <div className="text-xs text-muted-foreground">{uiI18n.t("suggestedAnswers", {ns: "worlds"})}</div>
                     <div className="flex flex-wrap gap-2">
                       {activeQuickOptions.map((option) => (
                         <Button
                           key={`${activeQuestion.id}-${option}`}
                           size="sm"
                           variant={answerDrafts[activeQuestion.id] === option ? "default" : "outline"}
-                          className="h-auto whitespace-normal text-left"
+                          className="h-auto rounded-2xl whitespace-normal text-left"
                           onClick={() =>
                             setAnswerDrafts((prev) => ({ ...prev, [activeQuestion.id]: option }))
                           }
@@ -120,35 +134,34 @@ export default function WorldDeepeningTab(props: WorldDeepeningTabProps) {
                     </div>
                   </div>
                 ) : (
-                  <div className="rounded-md border border-dashed p-3 text-xs text-muted-foreground">
-                    可以直接写你的设定答案，也可以先用一句话描述方向。
-                  </div>
+                  <div className="rounded-2xl bg-muted/20 p-3 text-xs text-muted-foreground">{uiI18n.t("writeYourSettingDirectlyOrDescribeADirectionIn", {ns: "worlds"})}</div>
                 )}
                 <textarea
-                  className="min-h-[100px] w-full rounded-md border bg-background p-2 text-sm"
-                  value={answerDrafts[activeQuestion.id] ?? ""}
+                  className="min-h-[120px] w-full rounded-2xl border border-border/45 bg-background/80 p-3 text-sm leading-6"
+                  value={answerDrafts[activeQuestion.id] ?? activeQuestion.answer ?? ""}
                   onChange={(event) =>
                     setAnswerDrafts((prev) => ({ ...prev, [activeQuestion.id]: event.target.value }))
                   }
-                  placeholder="填写这条设定补充"
+                  placeholder={uiI18n.t("addThisSettingDetail", {ns: "worlds"})}
                 />
               </div>
             ) : null}
           </div>
         ) : (
-          <div className="rounded-md border border-dashed p-4 text-sm text-muted-foreground">
-            这里会展示能帮助世界成型的问题。生成问题后，逐条补充即可。
+          <div className="flex min-h-48 flex-col items-center justify-center rounded-3xl bg-muted/20 px-6 text-center">
+            <div className="font-medium">{uiI18n.t("findTheWorldSKeyGaps", {ns: "worlds"})}</div>
+            <div className="mt-1 text-sm text-muted-foreground">{uiI18n.t("generateQuestionsThenChooseSuggestedAnswersOrAddYour", {ns: "worlds"})}</div>
           </div>
         )}
         <div className="flex justify-end">
           <Button
+            className="rounded-full"
             onClick={onSubmit}
             disabled={submitPending || answeredCount === 0 || questions.length === 0}
           >
-            {submitPending ? "整合中..." : "提交并整合回答"}
+            {submitPending ? uiI18n.t("integrating", {ns: "worlds"}) : uiI18n.t("submitAndIntegrateAnswers", {ns: "worlds"})}
           </Button>
         </div>
-      </CardContent>
-    </Card>
+    </section>
   );
 }

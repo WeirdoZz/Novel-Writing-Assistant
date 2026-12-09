@@ -1,3 +1,7 @@
+import fs from "fs/promises";
+import path from "path";
+import { modelFetch } from "../settings/modelProxy";
+
 import type { LLMProvider } from "@ai-novel/shared/types/llm";
 import { prisma } from "../../db/prisma";
 import { imageGenerationConfig } from "../../config/imageGeneration";
@@ -185,6 +189,13 @@ export function buildImageGenerationRequestBody(input: ImageProviderGenerateInpu
     }
   }
 
+  // 参考图注入（OpenAI images/edits 兼容格式）
+  // grok 暂不支持参考图，静默跳过；其他 provider 按 input_image_url 格式透传，
+  // 若 provider 实际不支持，API 层会返回错误，由上层处理。
+  if (input.refImages && input.refImages.length > 0 && input.provider !== "grok") {
+    requestBody.input_image_url = input.refImages[0];
+  }
+
   return requestBody;
 }
 
@@ -202,6 +213,68 @@ export async function resolveImageModel(provider: LLMProvider, model?: string): 
   return resolved;
 }
 
+function inferMimeType(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
+  if (ext === ".webp") return "image/webp";
+  return "image/png";
+}
+
+/**
+ * 当 refImagePaths 存在时，用 multipart/form-data 上传本地文件到 /images/edits。
+ * 避免 base64 字符串膨胀（1MB 图片 → 1.33MB base64 字符串 → 占用 Node 堆）。
+ */
+async function generateWithFileRef(
+  input: ImageProviderGenerateInput,
+  refImagePath: string,
+  apiKey: string | undefined,
+  baseURL: string,
+  controller: AbortController,
+): Promise<ImageProviderGenerateResult> {
+  const fileBuffer = await fs.readFile(refImagePath);
+  const mimeType = inferMimeType(refImagePath);
+  const blob = new Blob([fileBuffer], { type: mimeType });
+
+  const form = new FormData();
+  form.append("model", input.model);
+  form.append("prompt", buildPrompt(input.prompt, input.negativePrompt));
+  form.append("n", String(input.count));
+  if (input.provider !== "grok") {
+    form.append("size", input.size);
+  }
+  // 将文件以 image 字段上传，OpenAI /images/edits 兼容格式
+  form.append("image", blob, path.basename(refImagePath));
+
+  const response = await modelFetch(`${baseURL}/images/edits`, {
+    method: "POST",
+    headers: {
+      // FormData 自动设置 Content-Type: multipart/form-data; boundary=...
+      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+    },
+    body: form,
+    signal: controller.signal,
+  });
+
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`Image API (edits) request failed (${response.status}): ${detail || "unknown error"}`);
+  }
+
+  const payload = (await response.json()) as unknown;
+  const images = parseImagesFromPayload(payload);
+  if (images.length === 0) {
+    throw new Error("Image API returned empty data.");
+  }
+  return {
+    provider: input.provider,
+    model: input.model,
+    images: images.map((item, index) => ({
+      ...item,
+      seed: typeof input.seed === "number" ? input.seed + index : undefined,
+    })),
+  };
+}
+
 export async function generateImagesByProvider(input: ImageProviderGenerateInput): Promise<ImageProviderGenerateResult> {
   if (!isImageProviderSupported(input.provider)) {
     throw new Error(`Provider ${input.provider} does not support image generation currently.`);
@@ -209,6 +282,9 @@ export async function generateImagesByProvider(input: ImageProviderGenerateInput
 
   const { apiKey, baseURL } = await resolveProviderSecret(input.provider);
   const controller = new AbortController();
+  const onAbort = () => controller.abort(input.signal?.reason);
+  input.signal?.addEventListener("abort", onAbort, { once: true });
+  if (input.signal?.aborted) onAbort();
   const timeoutMs = imageGenerationConfig.httpTimeoutMs;
   const timeout = setTimeout(
     () => controller.abort(new Error(`Image generation request timed out after ${timeoutMs}ms.`)),
@@ -216,9 +292,15 @@ export async function generateImagesByProvider(input: ImageProviderGenerateInput
   );
 
   try {
+    // 优先使用本地文件路径（multipart 上传，避免 base64 膨胀）
+    const refImagePath = input.refImagePaths?.[0];
+    if (refImagePath && input.provider !== "grok") {
+      return await generateWithFileRef(input, refImagePath, apiKey, baseURL, controller);
+    }
+
     const requestBody = buildImageGenerationRequestBody(input);
 
-    const response = await fetch(`${baseURL}/images/generations`, {
+    const response = await modelFetch(`${baseURL}/images/generations`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -249,5 +331,6 @@ export async function generateImagesByProvider(input: ImageProviderGenerateInput
     };
   } finally {
     clearTimeout(timeout);
+    input.signal?.removeEventListener("abort", onAbort);
   }
 }

@@ -85,6 +85,28 @@ const chapterCountSchema = z.preprocess((value) => {
   return value;
 }, z.number().int().min(DIRECTOR_MIN_TARGET_CHAPTER_COUNT).max(DIRECTOR_MAX_TARGET_CHAPTER_COUNT));
 
+const productionFoundationOptionSchema = z.object({
+  id: nonEmptyString,
+  name: nonEmptyString,
+  path: nonEmptyString,
+  reason: nonEmptyString,
+  source: z.enum(["user_selected", "ai_recommended", "market_recommended"]).optional(),
+});
+
+const productionFoundationSchema = z.object({
+  summary: nonEmptyString,
+  genre: productionFoundationOptionSchema,
+  primaryStoryMode: productionFoundationOptionSchema,
+  secondaryStoryMode: productionFoundationOptionSchema.nullable().optional(),
+  powerSystem: z.object({
+    mode: z.enum(["none", "soft", "ranked"]),
+    reason: nonEmptyString,
+    source: z.enum(["user_selected", "ai_recommended", "market_recommended"]).optional(),
+  }).optional(),
+  caution: z.string().nullable().optional(),
+  recommendedAt: nonEmptyString,
+});
+
 export const directorCandidateSchema = z.object({
   id: nonEmptyString.optional(),
   workingTitle: nonEmptyString,
@@ -92,8 +114,8 @@ export const directorCandidateSchema = z.object({
     title: nonEmptyString,
     clickRate: z.coerce.number().int().min(35).max(99),
     style: titleStyleSchema,
-    angle: z.string().trim().max(20).nullable().optional(),
-    reason: z.string().trim().max(72).nullable().optional(),
+    angle: z.string().trim().max(60).nullable().optional(),
+    reason: z.string().trim().max(220).nullable().optional(),
   })).max(4).optional().default([]),
   logline: nonEmptyString,
   positioning: nonEmptyString,
@@ -104,16 +126,37 @@ export const directorCandidateSchema = z.object({
   hookStrategy: nonEmptyString,
   progressionLoop: nonEmptyString,
   whyItFits: nonEmptyString,
+  recommendedWritingPlatform: z.enum(["fanqie_free", "qidian_male", "jinjiang_female"]).optional(),
+  writingPlatformReason: nonEmptyString.optional(),
   toneKeywords: keywordArraySchema,
   targetChapterCount: chapterCountSchema,
+  productionFoundation: productionFoundationSchema.optional(),
 });
 
 export const directorPersistedCandidateSchema = directorCandidateSchema.extend({
   id: nonEmptyString,
+  reviewRevision: z.number().int().nonnegative().optional(),
+  plannedDirection: nonEmptyString.optional(),
+});
+
+const generatedCandidateSchema = directorCandidateSchema.extend({
+  recommendedWritingPlatform: z.enum(["fanqie_free", "qidian_male", "jinjiang_female"]),
+  writingPlatformReason: nonEmptyString,
 });
 
 export const directorCandidateResponseSchema = z.object({
-  candidates: z.array(directorCandidateSchema).length(2),
+  candidates: z.array(generatedCandidateSchema).length(2),
+});
+
+const directionBrief = z.object({
+  choice: nonEmptyString,
+  engine: nonEmptyString,
+});
+
+export const directorDirectionPairSchema = z.strictObject({ A: directionBrief, B: directionBrief });
+export const directorPlannedCandidatesSchema = z.strictObject({
+  A: generatedCandidateSchema,
+  B: generatedCandidateSchema,
 });
 
 export const directorBookContractSchema = z.object({

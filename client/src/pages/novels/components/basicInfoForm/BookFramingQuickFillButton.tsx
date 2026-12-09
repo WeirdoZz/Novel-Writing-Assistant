@@ -1,5 +1,8 @@
+import { i18n as uiI18n, useTranslation as useUiTranslation, toUiText as uiTextValue } from "@/i18n";
 import { useMemo } from "react";
 import { useMutation } from "@tanstack/react-query";
+import type { BookAnalysisSectionKey } from "@ai-novel/shared/types/bookAnalysis";
+import type { BookFramingReferenceIntent } from "@ai-novel/shared/types/novelFraming";
 import { formatCommercialTagsInput, type NovelBasicFormState } from "../../novelBasicInfo.shared";
 import { suggestBookFraming } from "@/api/novelFraming";
 import AiButton from "@/components/common/AiButton";
@@ -29,10 +32,38 @@ function hasExistingFramingContent(basicForm: NovelBasicFormState): boolean {
   );
 }
 
+function resolveReferenceBinding(basicForm: NovelBasicFormState): {
+  bookAnalysisId?: string;
+  referenceIntent?: BookFramingReferenceIntent;
+  bookAnalysisSections?: BookAnalysisSectionKey[];
+} {
+  if (basicForm.writingMode === "continuation" && basicForm.continuationBookAnalysisId.trim()) {
+    return {
+      bookAnalysisId: basicForm.continuationBookAnalysisId.trim(),
+      referenceIntent: "continuation",
+      bookAnalysisSections: basicForm.continuationBookAnalysisSections.length > 0
+        ? basicForm.continuationBookAnalysisSections
+        : undefined,
+    };
+  }
+  if (basicForm.referenceBookAnalysisId.trim()) {
+    return {
+      bookAnalysisId: basicForm.referenceBookAnalysisId.trim(),
+      referenceIntent: "adaptation",
+      bookAnalysisSections: basicForm.referenceBookAnalysisSections.length > 0
+        ? basicForm.referenceBookAnalysisSections
+        : undefined,
+    };
+  }
+  return {};
+}
+
 export function BookFramingQuickFillButton(props: BookFramingQuickFillButtonProps) {
+  useUiTranslation("novelBasicInfoForm");
   const { basicForm, genreOptions, onApplySuggestion, descriptionOverride } = props;
   const llm = useLLMStore();
   const effectiveDescription = basicForm.description.trim() || descriptionOverride?.trim() || "";
+  const referenceBinding = useMemo(() => resolveReferenceBinding(basicForm), [basicForm]);
   const selectedGenreLabel = useMemo(
     () => genreOptions.find((item) => item.id === basicForm.genreId)?.path
       ?? genreOptions.find((item) => item.id === basicForm.genreId)?.label
@@ -42,10 +73,14 @@ export function BookFramingQuickFillButton(props: BookFramingQuickFillButtonProp
 
   const suggestionMutation = useMutation({
     mutationFn: () => suggestBookFraming({
+      writingLanguage: basicForm.writingLanguage,
       title: basicForm.title.trim() || undefined,
       description: effectiveDescription || undefined,
       genreLabel: selectedGenreLabel || undefined,
       styleTone: basicForm.styleTone.trim() || undefined,
+      bookAnalysisId: referenceBinding.bookAnalysisId,
+      referenceIntent: referenceBinding.referenceIntent,
+      bookAnalysisSections: referenceBinding.bookAnalysisSections,
       provider: llm.provider,
       model: llm.model,
       temperature: llm.temperature,
@@ -53,7 +88,7 @@ export function BookFramingQuickFillButton(props: BookFramingQuickFillButtonProp
     onSuccess: (response) => {
       const suggestion = response.data;
       if (!suggestion) {
-        toast.error("AI 没有返回可用的书级 framing 建议。");
+        toast.error(uiI18n.t("presentation.aiReturnedNoUsableAudienceOrSellingPointSuggestions", {ns: "novelBasicInfoForm"}));
         return;
       }
       onApplySuggestion({
@@ -63,20 +98,24 @@ export function BookFramingQuickFillButton(props: BookFramingQuickFillButtonProp
         bookSellingPoint: suggestion.bookSellingPoint,
         first30ChapterPromise: suggestion.first30ChapterPromise,
       });
-      toast.success("已根据当前书名和概述填入书级 framing 建议。");
+      toast.success(
+        referenceBinding.bookAnalysisId
+          ? uiI18n.t("presentation.audienceAndSellingPointSuggestionsFilledFromTheBook", {ns: "novelBasicInfoForm"})
+          : uiI18n.t("presentation.audienceAndSellingPointSuggestionsFilledFromTheTitle", {ns: "novelBasicInfoForm"}),
+      );
     },
     onError: (error) => {
-      toast.error(error instanceof Error ? error.message : "书级 framing 自动填写失败，请稍后再试。");
+      toast.error(error instanceof Error ? error.message : uiI18n.t("presentation.couldNotFillInTheAudienceAndSellingPoint", {ns: "novelBasicInfoForm"}));
     },
   });
 
   const handleGenerate = () => {
-    if (!basicForm.title.trim() && !effectiveDescription) {
-      toast.error("请先填写书名或一句话概述，再让 AI 帮你填写。");
+    if (!basicForm.title.trim() && !effectiveDescription && !referenceBinding.bookAnalysisId) {
+      toast.error(uiI18n.t("presentation.enterATitleOrOneLinePremiseBeforeAsking", {ns: "novelBasicInfoForm"}));
       return;
     }
     if (hasExistingFramingContent(basicForm)) {
-      const confirmed = window.confirm("将用 AI 建议覆盖当前书级 framing 填写，是否继续？");
+      const confirmed = window.confirm(uiI18n.t("presentation.replaceTheExistingAudienceAndSellingPointDetailsWith", {ns: "novelBasicInfoForm"}));
       if (!confirmed) {
         return;
       }
@@ -92,7 +131,7 @@ export function BookFramingQuickFillButton(props: BookFramingQuickFillButtonProp
       onClick={handleGenerate}
       disabled={suggestionMutation.isPending}
     >
-      {suggestionMutation.isPending ? "填写中..." : "帮我填写"}
+      {suggestionMutation.isPending ? uiI18n.t("fillingIn", {ns: "novelBasicInfoForm"}) : uiI18n.t("helpMeFillThisIn", {ns: "novelBasicInfoForm"})}
     </AiButton>
   );
 }

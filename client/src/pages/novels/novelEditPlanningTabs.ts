@@ -91,6 +91,7 @@ interface BuildNovelEditPlanningTabsInput {
   isGeneratingSkeleton: boolean;
   onGenerateSkeleton: () => void;
   onGoToCharacterTab: () => void;
+  onGoToStructuredTab: () => void;
   latestStateSnapshot?: OutlineTabViewProps["latestStateSnapshot"];
   payoffLedger?: OutlineTabViewProps["payoffLedger"];
   characterResources?: OutlineTabViewProps["characterResources"];
@@ -128,6 +129,7 @@ interface BuildNovelEditPlanningTabsInput {
   isGeneratingBeatSheet: boolean;
   onGenerateBeatSheet: (volumeId: string) => void;
   isGeneratingChapterList: boolean;
+  chapterListProgress: StructuredTabViewProps["chapterListProgress"];
   generatingChapterListVolumeId: string;
   generatingChapterListBeatKey: string;
   generatingChapterListMode: StructuredTabViewProps["generatingChapterListMode"];
@@ -136,8 +138,10 @@ interface BuildNovelEditPlanningTabsInput {
   isGeneratingChapterDetailBundle: boolean;
   generatingChapterDetailMode: StructuredTabViewProps["generatingChapterDetailMode"];
   generatingChapterDetailChapterId: string;
+  chapterDetailFailure: StructuredTabViewProps["chapterDetailFailure"];
   onGenerateChapterDetail: StructuredTabViewProps["onGenerateChapterDetail"];
   onGenerateChapterDetailBundle: StructuredTabViewProps["onGenerateChapterDetailBundle"];
+  onRetryFailedChapterDetail: StructuredTabViewProps["onRetryFailedChapterDetail"];
   syncPreview: VolumeSyncPreview;
   syncOptions: VolumeSyncOptions;
   onSyncOptionsChange: (patch: Partial<VolumeSyncOptions>) => void;
@@ -221,6 +225,7 @@ export function buildNovelEditPlanningTabs(input: BuildNovelEditPlanningTabsInpu
     isGeneratingSkeleton: input.isGeneratingSkeleton,
     onGenerateSkeleton: input.onGenerateSkeleton,
     onGoToCharacterTab: input.onGoToCharacterTab,
+    onGoToStructuredTab: input.onGoToStructuredTab,
     latestStateSnapshot: input.latestStateSnapshot,
     payoffLedger: input.payoffLedger,
     characterResources: input.characterResources,
@@ -265,6 +270,7 @@ export function buildNovelEditPlanningTabs(input: BuildNovelEditPlanningTabsInpu
     isGeneratingBeatSheet: input.isGeneratingBeatSheet,
     onGenerateBeatSheet: input.onGenerateBeatSheet,
     isGeneratingChapterList: input.isGeneratingChapterList,
+    chapterListProgress: input.chapterListProgress,
     generatingChapterListVolumeId: input.generatingChapterListVolumeId,
     generatingChapterListBeatKey: input.generatingChapterListBeatKey,
     generatingChapterListMode: input.generatingChapterListMode,
@@ -273,8 +279,10 @@ export function buildNovelEditPlanningTabs(input: BuildNovelEditPlanningTabsInpu
     isGeneratingChapterDetailBundle: input.isGeneratingChapterDetailBundle,
     generatingChapterDetailMode: input.generatingChapterDetailMode,
     generatingChapterDetailChapterId: input.generatingChapterDetailChapterId,
+    chapterDetailFailure: input.chapterDetailFailure,
     onGenerateChapterDetail: input.onGenerateChapterDetail,
     onGenerateChapterDetailBundle: input.onGenerateChapterDetailBundle,
+    onRetryFailedChapterDetail: input.onRetryFailedChapterDetail,
     syncPreview: input.syncPreview,
     syncOptions: input.syncOptions,
     onSyncOptionsChange: input.onSyncOptionsChange,

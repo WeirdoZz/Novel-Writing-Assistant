@@ -37,6 +37,11 @@ export interface CharacterPrepOptions {
   storyInput?: string;
   useWorldContext?: boolean;
   worldFocusHints?: CharacterWorldFocusHints;
+  novelId?: string;
+  taskId?: string;
+  stage?: string;
+  itemKey?: string;
+  entrypoint?: string;
 }
 
 type CharacterCastGenerationContextBlocks = ReturnType<typeof buildCharacterCastContextBlocks>;
@@ -44,6 +49,16 @@ type CharacterCastGenerationContextBlocks = ReturnType<typeof buildCharacterCast
 interface CharacterCastGenerationContext {
   storyInput: string;
   contextBlocks: CharacterCastGenerationContextBlocks;
+}
+
+function buildLivePromptContext(options: CharacterPrepOptions) {
+  return {
+    novelId: options.novelId,
+    taskId: options.taskId,
+    stage: options.stage,
+    itemKey: options.itemKey,
+    entrypoint: options.entrypoint,
+  };
 }
 
 function toOptionalText(value: string | null | undefined): string | null {
@@ -56,7 +71,8 @@ function shouldFallbackToStagedAutoCast(error: unknown): error is StructuredOutp
     return false;
   }
 
-  return error.category === "incomplete_json"
+  return error.category === "output_budget_exhausted"
+    || error.category === "incomplete_json"
     || error.category === "malformed_json"
     || error.category === "schema_mismatch";
 }
@@ -168,6 +184,7 @@ async function loadCastGenerationContext(
   });
   const contextBlocks = buildCharacterCastContextBlocks({
     projectTitle: novel.title,
+    estimatedChapterCount: novel.estimatedChapterCount,
     storyInput: storyInput || "暂无直接故事输入，请结合书级约束补齐真实可入戏角色。",
     genreName: novel.genre?.name ?? null,
     storyModeBlock,
@@ -203,6 +220,7 @@ async function normalizeCharacterCastOptions(
       payloadJson: JSON.stringify(parsed, null, 2),
     },
     options: {
+      ...buildLivePromptContext(options),
       provider: options.provider,
       model: options.model,
       temperature: 0.2,
@@ -225,6 +243,7 @@ async function repairCharacterCastOptions(input: {
     },
     contextBlocks: input.contextBlocks,
     options: {
+      ...buildLivePromptContext(input.options),
       provider: input.options.provider,
       model: input.options.model,
       temperature: Math.max(0.2, Math.min(input.options.temperature ?? 0.55, 0.6)),
@@ -243,6 +262,7 @@ async function normalizeAutoCharacterCastOption(
       payloadJson: JSON.stringify(parsed, null, 2),
     },
     options: {
+      ...buildLivePromptContext(options),
       provider: options.provider,
       model: options.model,
       temperature: 0.2,
@@ -261,27 +281,29 @@ async function generateAutoCharacterCastDraftViaStagedPrompts(
     promptInput: {},
     contextBlocks: context.contextBlocks,
     options: {
+      ...buildLivePromptContext(options),
       provider: options.provider,
       model: options.model,
       temperature: memberTemperature,
     },
   });
 
-  const memberRosterText = buildAutoCastMemberRosterText(membersGeneration.output);
-  const protagonistName = membersGeneration.output.members.find((member) => member.castRole === "protagonist")?.name
-    ?? membersGeneration.output.members[0]?.name
-    ?? "";
+  const roster = membersGeneration.output;
+  if (roster.members.length === 1) return {option: {...roster, relations: []}};
+  const memberRosterText = buildAutoCastMemberRosterText(roster);
+  const protagonistNames = roster.members.filter(member => member.castRole === "protagonist").map(member => member.name);
   const relationsGeneration = await runStructuredPrompt({
     asset: characterCastAutoRelationsPrompt,
     promptInput: {
       storyInput: context.storyInput,
       optionTitle: membersGeneration.output.title,
       optionSummary: membersGeneration.output.summary,
-      protagonistName,
+      protagonistNames,
       memberNames: membersGeneration.output.members.map((member) => member.name),
       memberRosterText,
     },
     options: {
+      ...buildLivePromptContext(options),
       provider: options.provider,
       model: options.model,
       temperature: 0.3,
@@ -310,6 +332,7 @@ async function repairAutoCharacterCastOption(input: {
     },
     contextBlocks: input.contextBlocks,
     options: {
+      ...buildLivePromptContext(input.options),
       provider: input.options.provider,
       model: input.options.model,
       temperature: Math.max(0.2, Math.min(input.options.temperature ?? 0.55, 0.6)),
@@ -322,6 +345,7 @@ export async function generateCharacterCastOptionsDraft(
   novelId: string,
   options: CharacterPrepOptions = {},
 ): Promise<{ storyInput: string; parsed: CharacterCastOptionResponseParsed }> {
+  options = { ...options, novelId };
   const context = await loadCastGenerationContext(novelId, options);
   const generation = await runStructuredPrompt({
     asset: characterCastOptionPrompt,
@@ -330,6 +354,7 @@ export async function generateCharacterCastOptionsDraft(
     },
     contextBlocks: context.contextBlocks,
     options: {
+      ...buildLivePromptContext(options),
       provider: options.provider,
       model: options.model,
       temperature: options.temperature ?? 0.5,
@@ -359,6 +384,7 @@ export async function generateAutoCharacterCastDraft(
   novelId: string,
   options: CharacterPrepOptions = {},
 ): Promise<{ storyInput: string; parsed: CharacterCastAutoResponseParsed }> {
+  options = { ...options, novelId };
   const context = await loadCastGenerationContext(novelId, options);
   let parsed: CharacterCastAutoResponseParsed;
   try {
@@ -367,6 +393,7 @@ export async function generateAutoCharacterCastDraft(
       promptInput: {},
       contextBlocks: context.contextBlocks,
       options: {
+        ...buildLivePromptContext(options),
         provider: options.provider,
         model: options.model,
         temperature: options.temperature ?? 0.5,
@@ -412,10 +439,20 @@ export async function persistCharacterCastOptionsDraft(
   storyInput: string,
   parsed: CharacterCastOptionResponseParsed,
 ): Promise<void> {
-  await prisma.$transaction(async (tx) => {
-    await tx.characterCastOption.deleteMany({ where: { novelId } });
+  await saveCharacterCastOptionsDraft(novelId, storyInput, parsed, true);
+}
+
+/** Append candidates without replacing any previous creative assets. */
+export function appendCharacterCastOptionsDraft(novelId: string, storyInput: string, parsed: CharacterCastOptionResponseParsed): Promise<string[]> {
+  return saveCharacterCastOptionsDraft(novelId, storyInput, parsed, false);
+}
+
+async function saveCharacterCastOptionsDraft(novelId: string, storyInput: string, parsed: CharacterCastOptionResponseParsed, replaceExisting: boolean): Promise<string[]> {
+  return prisma.$transaction(async (tx) => {
+    if (replaceExisting) await tx.characterCastOption.deleteMany({ where: { novelId } });
+    const ids: string[] = [];
     for (const option of parsed.options) {
-      await tx.characterCastOption.create({
+      const saved = await tx.characterCastOption.create({
         data: {
           novelId,
           title: option.title,
@@ -469,6 +506,8 @@ export async function persistCharacterCastOptionsDraft(
           },
         },
       });
+      ids.push(saved.id);
     }
+    return ids;
   });
 }

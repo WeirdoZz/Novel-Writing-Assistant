@@ -1,3 +1,4 @@
+import { initSSE } from "../../../../llm/streaming";
 import type { Router } from "express";
 import type { ApiResponse } from "@ai-novel/shared/types/api";
 import { z } from "zod";
@@ -54,6 +55,7 @@ function buildSlimVolumeGenerationResponse(
   derivedStructuredOutline: "";
   source: VolumePlanDocument["source"];
   activeVersionId: VolumePlanDocument["activeVersionId"];
+  warnings?: string[];
   slimmed: true;
 } {
   return {
@@ -69,6 +71,7 @@ function buildSlimVolumeGenerationResponse(
     derivedStructuredOutline: "",
     source: document.source,
     activeVersionId: document.activeVersionId,
+    ...(document.warnings?.length ? {warnings: document.warnings} : {}),
     slimmed: true,
   };
 }
@@ -81,12 +84,19 @@ function shouldUseSlimVolumeGenerationResponse(body: unknown): boolean {
   return input.slimResponse === true && isHighMemoryVolumeScope(input.scope);
 }
 
-function shouldPersistBeforeSlimVolumeResponse(body: unknown): boolean {
+export function shouldPersistBeforeSlimVolumeResponse(body: unknown): boolean {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return false;
   }
   const scope = (body as { scope?: unknown }).scope;
-  return scope === "beat_sheet" || scope === "rebalance" || scope === "chapter_detail";
+  // chapter_list / volume 生成的结果体量大所以走 slim 响应，但客户端拿到 slim 后会
+  // 重新读取已落盘的工作区；若此处不先落盘，客户端重读到的就是旧文档，
+  // 生成的新标题会被随后的一次“保存旧文档”丢弃（issue #171）。
+  return scope === "beat_sheet"
+    || scope === "rebalance"
+    || scope === "chapter_detail"
+    || scope === "chapter_list"
+    || scope === "volume";
 }
 
 function shouldSyncSlimVolumeResponseToChapterExecution(body: unknown): boolean {
@@ -94,7 +104,8 @@ function shouldSyncSlimVolumeResponseToChapterExecution(body: unknown): boolean 
     return false;
   }
   const scope = (body as { scope?: unknown }).scope;
-  return scope === "chapter_detail";
+  // 客户端随后会重读工作区；先同步执行章节，避免读取时由旧章节标题覆盖生成结果。
+  return scope === "chapter_detail" || scope === "chapter_list" || scope === "volume";
 }
 
 export function registerNovelVolumeRoutes(input: RegisterNovelVolumeRoutesInput): void {
@@ -151,31 +162,47 @@ export function registerNovelVolumeRoutes(input: RegisterNovelVolumeRoutesInput)
     "/:id/volumes/generate",
     validate({ params: idParamsSchema, body: volumeGenerateSchema }),
     async (req, res, next) => {
+      const streaming = req.get("accept") === "text/event-stream";
+      const disposeHeartbeat = streaming ? initSSE(res) : undefined;
       try {
         const { id } = req.params as z.infer<typeof idParamsSchema>;
-        const data = await novelService.generateVolumes(id, req.body as any);
-        if (shouldUseSlimVolumeGenerationResponse(req.body)) {
-          const persistedData = shouldPersistBeforeSlimVolumeResponse(req.body)
-            ? await novelService.updateVolumes(id, {
-              ...data,
-              syncToChapterExecution: shouldSyncSlimVolumeResponseToChapterExecution(req.body),
-            })
-            : data;
-          const responseData = buildSlimVolumeGenerationResponse(persistedData);
-          res.status(200).json({
-            success: true,
-            data: responseData,
-            message: "Volume workspace generated.",
-          } satisfies ApiResponse<typeof responseData>);
-          return;
-        }
-        res.status(200).json({
+        const data = await novelService.generateVolumes(id, {
+          ...req.body,
+          ...((req.body.scope === "chapter_list" || req.body.scope === "volume")
+            && (req.body.generationMode ?? "full_volume") === "full_volume"
+            ? { persistIntermediateDocuments: true } : {}),
+          ...(streaming ? { onPhaseStart: (event: unknown) => {
+            res.write(`data: ${JSON.stringify({ type: "progress", event })}\n\n`);
+          } } : {}),
+        });
+        const persistedData = shouldUseSlimVolumeGenerationResponse(req.body)
+          && shouldPersistBeforeSlimVolumeResponse(req.body)
+          ? await novelService.updateVolumes(id, {
+            ...data,
+            syncToChapterExecution: shouldSyncSlimVolumeResponseToChapterExecution(req.body),
+          })
+          : data;
+        const responseData = shouldUseSlimVolumeGenerationResponse(req.body)
+          ? buildSlimVolumeGenerationResponse(persistedData)
+          : data;
+        const response = {
           success: true,
-          data,
+          data: responseData,
           message: "Volume workspace generated.",
-        } satisfies ApiResponse<typeof data>);
+        } satisfies ApiResponse<typeof responseData>;
+        if (streaming) {
+          res.end(`data: ${JSON.stringify({ type: "done", response })}\n\n`);
+        } else {
+          res.status(200).json(response);
+        }
       } catch (error) {
-        next(error);
+        if (streaming) {
+          res.end(`data: ${JSON.stringify({ type: "error", error: error instanceof Error ? error.message : "章节列表生成失败。" })}\n\n`);
+        } else {
+          next(error);
+        }
+      } finally {
+        disposeHeartbeat?.();
       }
     },
   );

@@ -3,12 +3,30 @@ const test = require("node:test");
 const promptRunner = require("../dist/prompting/core/promptRunner.js");
 const { prisma } = require("../dist/db/prisma.js");
 const { ChapterRuntimeCoordinator } = require("../dist/services/novel/runtime/ChapterRuntimeCoordinator.js");
+const { mergeKnowledgeBoundaryState } = require("../dist/services/novel/runtime/ChapterArtifactDeltaService.js");
+const { directorAutomationLedgerEventService } = require("../dist/services/novel/director/runtime/DirectorAutomationLedgerEventService.js");
 const { PostGenerationStyleReviewRunner } = require("../dist/services/novel/runtime/PostGenerationStyleReviewRunner.js");
 const { openConflictService } = require("../dist/services/state/OpenConflictService.js");
 
 function createEmptyStream() {
   return {
     async *[Symbol.asyncIterator]() {},
+  };
+}
+
+function createTimelineFinalizer(calls = []) {
+  return {
+    async finalizeCurrentContent(input) {
+      calls.push(input);
+      return {
+        syncMode: input.mode ?? "stable",
+        contentHash: "test-content-hash",
+        extractorSucceeded: input.mode !== "degraded",
+        eventCount: 0,
+        hookCount: 0,
+        checkpointWritten: true,
+      };
+    },
   };
 }
 
@@ -216,6 +234,10 @@ function createRepairAssembledChapter() {
         recentChapterSummaries: [],
         openingAntiRepeatHint: "Recent openings: none.",
         styleConstraints: [],
+        continuationConstraints: [],
+        completedMilestones: [],
+        recentScenePatterns: [],
+        characterHardFacts: [],
       },
     },
   };
@@ -231,6 +253,16 @@ function createAgentRuntime() {
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+test("mergeKnowledgeBoundaryState preserves boundary line when current state is long", () => {
+  const base = "甲".repeat(1190);
+  const boundary = "【信息边界】已知：铜钥匙用途；未知/不应超前知情：库房守卫布置";
+  const merged = mergeKnowledgeBoundaryState(base, boundary);
+
+  assert.ok(merged.length <= 1200);
+  assert.ok(merged.includes(boundary));
+  assert.equal(mergeKnowledgeBoundaryState("", boundary), boundary);
+});
 
 test("createChapterStream uses lightweight readiness without forcing execution contract", async () => {
   const calls = [];
@@ -252,6 +284,11 @@ test("createChapterStream uses lightweight readiness without forcing execution c
     },
     ensureChapterExecutionContract: async (novelId, chapterId, options) => {
       calls.push(["ensure_contract", novelId, chapterId, options]);
+    },
+    preparationService: {
+      prepare: async (novelId, chapterId, options) => {
+        calls.push(["prepare", novelId, chapterId, options]);
+      },
     },
     assembler: {
       assemble: async (novelId, chapterId, options) => {
@@ -275,16 +312,19 @@ test("createChapterStream uses lightweight readiness without forcing execution c
   await coordinator.createChapterStream("novel-1", "chapter-1", { provider: "openai" });
 
   const ensureContractIndex = calls.findIndex((item) => Array.isArray(item) && item[0] === "ensure_contract");
+  const prepareIndex = calls.findIndex((item) => Array.isArray(item) && item[0] === "prepare");
   const assembleIndex = calls.findIndex((item) => Array.isArray(item) && item[0] === "assemble");
   const writerIndex = calls.findIndex((item) => Array.isArray(item) && item[0] === "writer");
 
   assert.notEqual(assembleIndex, -1);
   assert.notEqual(writerIndex, -1);
   assert.equal(ensureContractIndex, -1);
+  assert.ok(prepareIndex < assembleIndex);
   assert.ok(assembleIndex < writerIndex);
 });
 
-test("finalizeChapterContent runs acceptance and timeline gates in parallel and caches repeated content", async () => {
+test("finalizeChapterContent runs acceptance gate once and finalizes the current timeline", async () => {
+  const timelineFinalizationCalls = [];
   const coordinator = new ChapterRuntimeCoordinator({
     acceptanceAssessmentService: {
       assess: async () => {
@@ -330,31 +370,20 @@ test("finalizeChapterContent runs acceptance and timeline gates in parallel and 
         };
       },
     },
-    timelineFinalizer: {
-      finalizeCurrentContent: async () => undefined,
-      ensurePreviousChapterFinalized: async () => null,
-    },
+    timelineFinalizer: createTimelineFinalizer(timelineFinalizationCalls),
   });
   coordinator.contentFinalizationService.markChapterStatus = async () => undefined;
   coordinator.contentFinalizationService.finishTraceRun = async () => undefined;
 
   const gateCalls = [];
   let acceptanceCalls = 0;
-  let timelineCalls = 0;
   const originalListOpenConflicts = openConflictService.listOpenConflicts;
+  const originalCheckpointFindUnique = prisma.chapterArtifactSyncCheckpoint.findUnique;
+  const originalCheckpointUpsert = prisma.chapterArtifactSyncCheckpoint.upsert;
   openConflictService.listOpenConflicts = async () => [];
+  prisma.chapterArtifactSyncCheckpoint.findUnique = async () => null;
+  prisma.chapterArtifactSyncCheckpoint.upsert = async () => undefined;
   try {
-    coordinator.qualityGateService.executeTimelineGate = async () => {
-      timelineCalls += 1;
-      gateCalls.push(["timeline-start", Date.now()]);
-      await sleep(70);
-      gateCalls.push(["timeline-end", Date.now()]);
-      return {
-        status: "passed",
-        score: 0.98,
-        issues: [],
-      };
-    };
     coordinator.buildRuntimePackage = () => ({
       audit: {
         score: {
@@ -382,7 +411,7 @@ test("finalizeChapterContent runs acceptance and timeline gates in parallel and 
     });
 
     const start = Date.now();
-    await coordinator.contentFinalizationService.finalizeChapterContent({
+    const deferredInput = {
       novelId: "novel-1",
       chapterId: "chapter-1",
       request: {},
@@ -393,18 +422,25 @@ test("finalizeChapterContent runs acceptance and timeline gates in parallel and 
       content: "正文",
       runId: null,
       startMs: null,
-    });
+      deferTerminalCommit: true,
+    };
+    const deferredEvaluation = await coordinator.contentFinalizationService.finalizeChapterContent(deferredInput);
     const duration = Date.now() - start;
 
     const firstAcceptanceStart = gateCalls.find((item) => item[0] === "acceptance-start")[1];
-    const firstTimelineStart = gateCalls.find((item) => item[0] === "timeline-start")[1];
     const firstAcceptanceEnd = gateCalls.find((item) => item[0] === "acceptance-end")[1];
-    const firstTimelineEnd = gateCalls.find((item) => item[0] === "timeline-end")[1];
 
     assert.equal(acceptanceCalls, 1);
-    assert.equal(timelineCalls, 1);
-    assert.ok(Math.abs(firstAcceptanceStart - firstTimelineStart) < 50);
-    assert.ok(duration < 180);
+    assert.equal(timelineFinalizationCalls.length, 0);
+    await coordinator.contentFinalizationService.commitFinalizedChapterContent({
+      ...deferredInput,
+      evaluation: deferredEvaluation,
+    });
+    assert.equal(timelineFinalizationCalls.length, 1);
+    assert.equal(timelineFinalizationCalls[0].mode, "stable");
+    assert.equal(timelineFinalizationCalls[0].sourceStage, "chapter_content_finalization");
+    assert.equal(timelineFinalizationCalls[0].qualityDebt, false);
+    assert.ok(duration < 160);
 
     await coordinator.contentFinalizationService.finalizeChapterContent({
       novelId: "novel-1",
@@ -419,19 +455,20 @@ test("finalizeChapterContent runs acceptance and timeline gates in parallel and 
       startMs: null,
     });
 
-    assert.equal(acceptanceCalls, 1);
-    assert.equal(timelineCalls, 1);
+    assert.equal(acceptanceCalls, 2);
+    assert.equal(timelineFinalizationCalls.length, 2);
     assert.ok(firstAcceptanceEnd >= firstAcceptanceStart);
-    assert.ok(firstTimelineEnd >= firstTimelineStart);
   } finally {
     openConflictService.listOpenConflicts = originalListOpenConflicts;
+    prisma.chapterArtifactSyncCheckpoint.findUnique = originalCheckpointFindUnique;
+    prisma.chapterArtifactSyncCheckpoint.upsert = originalCheckpointUpsert;
   }
 });
 
-test("finalizeChapterContent commits timeline only after chapter reaches a stable review result", async () => {
+test("finalizeChapterContent syncs accepted artifacts only after chapter reaches a stable review result", async () => {
   let acceptanceMode = "repairable";
   const syncCalls = [];
-  const finalizationCalls = [];
+  const timelineFinalizationCalls = [];
   const coordinator = new ChapterRuntimeCoordinator({
     acceptanceAssessmentService: {
       assess: async () => ({
@@ -477,44 +514,10 @@ test("finalizeChapterContent commits timeline only after chapter reaches a stabl
         syncCalls.push(args);
       },
     },
-    timelineFinalizer: {
-      finalizeCurrentContent: async (input) => {
-        finalizationCalls.push(input);
-      },
-      ensurePreviousChapterFinalized: async () => null,
-    },
+    timelineFinalizer: createTimelineFinalizer(timelineFinalizationCalls),
   });
   coordinator.contentFinalizationService.markChapterStatus = async () => undefined;
   coordinator.contentFinalizationService.finishTraceRun = async () => undefined;
-  coordinator.qualityGateService.executeTimelineGate = async () => ({
-    result: {
-      status: "passed",
-      score: 0.96,
-      issues: [],
-    },
-    extractedEvents: [{
-      title: "主角完成行动",
-      summary: "本章关键推进",
-      type: "plot",
-      occurred: true,
-      confidence: 0.96,
-      stateChanges: [],
-      possibleHooks: [],
-    }],
-    extractedHooks: [],
-    timelineContext: {
-      currentTime: {
-        storyDayIndex: 1,
-        label: "第一天",
-      },
-      openHooks: [],
-      plannedEvents: [],
-      forbiddenEvents: [],
-      chapterObjective: null,
-      mustAddressHooks: [],
-      optionalHooks: [],
-    },
-  });
   coordinator.buildRuntimePackage = (input) => ({
     audit: {
       score: input.auditResult.score,
@@ -533,7 +536,11 @@ test("finalizeChapterContent commits timeline only after chapter reaches a stabl
   });
 
   const originalListOpenConflicts = openConflictService.listOpenConflicts;
+  const originalCheckpointFindUnique = prisma.chapterArtifactSyncCheckpoint.findUnique;
+  const originalCheckpointUpsert = prisma.chapterArtifactSyncCheckpoint.upsert;
   openConflictService.listOpenConflicts = async () => [];
+  prisma.chapterArtifactSyncCheckpoint.findUnique = async () => null;
+  prisma.chapterArtifactSyncCheckpoint.upsert = async () => undefined;
 
   try {
     await coordinator.contentFinalizationService.finalizeChapterContent({
@@ -561,8 +568,10 @@ test("finalizeChapterContent commits timeline only after chapter reaches a stabl
       startMs: null,
       deferArtifactBackgroundSync: true,
     });
-    assert.equal(finalizationCalls.length, 0);
     assert.equal(syncCalls.length, 0);
+    assert.equal(timelineFinalizationCalls.length, 1);
+    assert.equal(timelineFinalizationCalls[0].mode, "degraded");
+    assert.equal(timelineFinalizationCalls[0].qualityDebt, true);
 
     acceptanceMode = "accepted";
     await coordinator.contentFinalizationService.finalizeChapterContent({
@@ -590,30 +599,162 @@ test("finalizeChapterContent commits timeline only after chapter reaches a stabl
       startMs: null,
       deferArtifactBackgroundSync: true,
     });
-    assert.equal(finalizationCalls.length, 1);
     assert.equal(syncCalls.length, 1);
-    assert.equal(finalizationCalls[0].chapterId, "chapter-1");
-    assert.equal(finalizationCalls[0].content, "正文版本二");
-    assert.equal(finalizationCalls[0].sourceStage, "draft_accepted");
-    assert.equal(finalizationCalls[0].timelineGate.extractedEvents.length, 1);
+    assert.equal(syncCalls[0][1], "chapter-1");
+    assert.equal(syncCalls[0][2], "正文版本二");
+    assert.equal(syncCalls[0][3].awaitArtifactDelta, true);
+    assert.equal(syncCalls[0][3].skipLegacySummaryAndFacts, true);
+    assert.equal(timelineFinalizationCalls.length, 2);
+    assert.equal(timelineFinalizationCalls[1].mode, "stable");
+    assert.equal(timelineFinalizationCalls[1].qualityDebt, false);
   } finally {
     openConflictService.listOpenConflicts = originalListOpenConflicts;
+    prisma.chapterArtifactSyncCheckpoint.findUnique = originalCheckpointFindUnique;
+    prisma.chapterArtifactSyncCheckpoint.upsert = originalCheckpointUpsert;
   }
 });
 
-test("createRepairStream escalates patch schema failures to a single heavy repair stream", async () => {
+test("finalizeChapterContent writes only acceptance-covered mustHitNow facts before unified artifact sync", async () => {
+  const calls = [];
+  const eventCalls = [];
+  const createdFacts = [];
+  const syncCalls = [];
+  const timelineFinalizationCalls = [];
+  const assembled = createRepairAssembledChapter();
+  const contextPackage = JSON.parse(JSON.stringify(assembled.contextPackage));
+  contextPackage.chapterWriteContext.obligationContract = {
+    mustHitNow: [
+      "主角当众拒绝婚约，明确站到家族对立面。",
+      "拿到青铜钥匙，并发现钥匙来自失踪师父。",
+    ],
+    mustPreserve: [],
+    requiredPayoffTouches: [],
+    requiredCharacterAppearances: [],
+    requiredGoalChanges: [],
+    canDefer: [],
+    forbiddenCrossings: [],
+  };
+  contextPackage.chapterWriteContext.payoffDirectives = [{
+    title: "旧伏笔提前揭示",
+    ledgerKey: "hook-1",
+    operation: "payoff",
+    reason: "测试写前指令不应入账。",
+    forbiddenReveal: null,
+  }];
+
+  const coordinator = new ChapterRuntimeCoordinator({
+    acceptanceAssessmentService: {
+      assess: async () => ({
+        assessment: {
+          status: "continue_with_risk",
+          score: {
+            coherence: 95,
+            pacing: 95,
+            repetition: 95,
+            engagement: 95,
+            voice: 95,
+            overall: 95,
+          },
+          blockingIssues: [],
+          repairDirectives: [],
+          missingObligations: [{
+            kind: "must_hit_now",
+            summary: "拿到青铜钥匙，并发现钥匙来自失踪师父。",
+            evidence: "正文只提到钥匙，没有拿到。",
+          }],
+          repairability: "patchable_obligation_gap",
+          decisionReason: "一条本章义务未兑现，但不阻断后续章节。",
+          riskTags: [],
+          assetSyncRecommendation: {
+            priority: "normal",
+            reason: "ok",
+            requiresFullPayoffReconcile: false,
+          },
+          continuePolicy: "continue",
+          summary: "partial",
+        },
+        score: {
+          coherence: 95,
+          pacing: 95,
+          repetition: 95,
+          engagement: 95,
+          voice: 95,
+          overall: 95,
+        },
+        issues: [],
+        auditReports: [],
+      }),
+    },
+    artifactSyncService: {
+      saveDraftAndArtifacts: async () => undefined,
+      syncChapterArtifacts: async (...args) => {
+        calls.push("artifact");
+        syncCalls.push(args);
+      },
+    },
+    timelineFinalizer: createTimelineFinalizer(timelineFinalizationCalls),
+  });
+
+  const originalChapterUpdate = prisma.chapter.update;
+  const originalFactFindMany = prisma.novelFactEntry.findMany;
+  const originalFactCreateMany = prisma.novelFactEntry.createMany;
+  const originalListOpenConflicts = openConflictService.listOpenConflicts;
+  const originalRecordEvent = directorAutomationLedgerEventService.recordEvent;
+
+  prisma.chapter.update = async () => undefined;
+  prisma.novelFactEntry.findMany = async () => [];
+  prisma.novelFactEntry.createMany = async ({ data }) => {
+    calls.push("facts");
+    createdFacts.push(...data);
+    return { count: data.length };
+  };
+  openConflictService.listOpenConflicts = async () => [];
+  directorAutomationLedgerEventService.recordEvent = async (input) => {
+    eventCalls.push(input);
+  };
+
+  try {
+    await coordinator.contentFinalizationService.finalizeChapterContent({
+      novelId: "novel-1",
+      chapterId: "chapter-1",
+      request: {},
+      contextPackage,
+      content: "正文写出了主角当众拒绝婚约，但没有拿到钥匙。",
+      runId: null,
+      startMs: null,
+      deferArtifactBackgroundSync: true,
+    });
+
+    assert.deepEqual(calls, ["facts", "artifact"]);
+    assert.equal(syncCalls.length, 1);
+    assert.equal(syncCalls[0][3].awaitArtifactDelta, true);
+    assert.equal(syncCalls[0][3].skipLegacySummaryAndFacts, true);
+    assert.deepEqual(createdFacts.map((item) => item.text), [
+      "第1章已完成：主角当众拒绝婚约，明确站到家族对立面。",
+    ]);
+    assert.deepEqual(createdFacts.map((item) => item.category), ["completed"]);
+    assert.equal(createdFacts.some((item) => item.text.includes("已完全揭示")), false);
+    assert.equal(eventCalls.length, 1);
+    assert.equal(eventCalls[0].type, "continue_with_risk");
+    assert.equal(eventCalls[0].metadata.excludedObligations.length, 1);
+    assert.equal(eventCalls[0].metadata.excludedObligations[0].text, "拿到青铜钥匙，并发现钥匙来自失踪师父。");
+    assert.equal(timelineFinalizationCalls.length, 1);
+    assert.equal(timelineFinalizationCalls[0].mode, "stable");
+  } finally {
+    prisma.chapter.update = originalChapterUpdate;
+    prisma.novelFactEntry.findMany = originalFactFindMany;
+    prisma.novelFactEntry.createMany = originalFactCreateMany;
+    openConflictService.listOpenConflicts = originalListOpenConflicts;
+    directorAutomationLedgerEventService.recordEvent = originalRecordEvent;
+  }
+});
+
+test("createRepairStream discovers fallback issues through read-only audit", async () => {
   const originalNovelFindUnique = prisma.novel.findUnique;
   const originalChapterFindFirst = prisma.chapter.findFirst;
   const originalBibleFindUnique = prisma.novelBible.findUnique;
-  const originalChapterUpdate = prisma.chapter.update;
   const originalRunStructuredPrompt = promptRunner.runStructuredPrompt;
-  const originalStreamTextPrompt = promptRunner.streamTextPrompt;
-
-  const chapterUpdates = [];
-  const syncedContents = [];
-  const reviewCalls = [];
-  const resolvedIssues = [];
-  const frames = [];
+  const auditCalls = [];
 
   prisma.novel.findUnique = async () => ({ id: "novel-1", title: "测试小说" });
   prisma.chapter.findFirst = async () => ({
@@ -622,98 +763,148 @@ test("createRepairStream escalates patch schema failures to a single heavy repai
     content: "旧正文里有一段需要修复的内容。",
   });
   prisma.novelBible.findUnique = async () => ({ rawContent: "作品圣经" });
-  prisma.chapter.update = async ({ data }) => {
-    chapterUpdates.push(data);
-    return { id: "chapter-1", ...data };
-  };
+  promptRunner.runStructuredPrompt = async () => ({
+    output: {
+      strategy: "patch_first",
+      summary: "修复承接问题。",
+      patches: [{
+        id: "patch-1",
+        targetExcerpt: "一段需要修复的内容",
+        replacement: "一段完成修复并顺利承接的内容",
+        reason: "补足承接。",
+        issueIds: [],
+      }],
+      requiresFullRewrite: false,
+      escalationReason: null,
+    },
+  });
+
+  try {
+    const assembledChapter = createRepairAssembledChapter();
+    const contextPackage = assembledChapter.contextPackage;
+    const coordinator = new ChapterRuntimeCoordinator({
+      assembler: {
+        assemble: async () => assembledChapter,
+      },
+      auditService: {
+        auditChapter: async (...args) => {
+          auditCalls.push(args);
+          return {
+            score: {
+              coherence: 70,
+              repetition: 90,
+              pacing: 75,
+              voice: 85,
+              engagement: 80,
+              overall: 78,
+            },
+            issues: [{
+              severity: "high",
+              category: "coherence",
+              evidence: "前后承接不足。",
+              fixSuggestion: "补足承接。",
+            }],
+            auditReports: [],
+          };
+        },
+      },
+      artifactSyncService: {
+        async syncChapterArtifacts() {
+          return { status: "completed", contentHash: "test", completedArtifacts: ["artifact_delta"] };
+        },
+      },
+      timelineFinalizer: createTimelineFinalizer(),
+    });
+
+    const streamResult = await coordinator.createRepairStream("novel-1", "chapter-1", {
+      repairMode: "light_repair",
+    });
+    let streamedContent = "";
+    for await (const chunk of streamResult.stream) {
+      streamedContent += chunk.content ?? "";
+    }
+
+    assert.equal(auditCalls.length, 1);
+    assert.deepEqual(auditCalls[0].slice(0, 3), ["novel-1", "chapter-1", "full"]);
+    assert.equal(auditCalls[0][3].content, "旧正文里有一段需要修复的内容。");
+    assert.deepEqual(auditCalls[0][3].contextPackage, contextPackage);
+    assert.equal(streamedContent, "旧正文里有一段完成修复并顺利承接的内容。");
+  } finally {
+    prisma.novel.findUnique = originalNovelFindUnique;
+    prisma.chapter.findFirst = originalChapterFindFirst;
+    prisma.novelBible.findUnique = originalBibleFindUnique;
+    promptRunner.runStructuredPrompt = originalRunStructuredPrompt;
+  }
+});
+
+test("createRepairStream does not escalate patch schema failures to a heavy repair stream", async () => {
+  const originalNovelFindUnique = prisma.novel.findUnique;
+  const originalChapterFindFirst = prisma.chapter.findFirst;
+  const originalBibleFindUnique = prisma.novelBible.findUnique;
+  const originalRunStructuredPrompt = promptRunner.runStructuredPrompt;
+  const originalStreamTextPrompt = promptRunner.streamTextPrompt;
+
+  let patchPlanCalls = 0;
+  let heavyRepairCalls = 0;
+
+  prisma.novel.findUnique = async () => ({ id: "novel-1", title: "测试小说" });
+  prisma.chapter.findFirst = async () => ({
+    id: "chapter-1",
+    title: "第1章",
+    content: "旧正文里有一段需要修复的内容。",
+  });
+  prisma.novelBible.findUnique = async () => ({ rawContent: "作品圣经" });
   promptRunner.runStructuredPrompt = async () => {
+    patchPlanCalls += 1;
     throw new Error("[{\"origin\":\"string\",\"code\":\"too_small\",\"minimum\":6,\"inclusive\":true,\"path\":[\"patches\",0,\"targetExcerpt\"],\"message\":\"Too small: expected string to have >=6 characters\"}]");
   };
-  promptRunner.streamTextPrompt = async () => ({
-    stream: {
-      async *[Symbol.asyncIterator]() {
-        yield { content: "全文修复片段" };
+  promptRunner.streamTextPrompt = async () => {
+    heavyRepairCalls += 1;
+    return {
+      stream: {
+        async *[Symbol.asyncIterator]() {
+          yield { content: "全文修复片段" };
+        },
       },
-    },
-    complete: Promise.resolve({ output: "全文修复后的正文" }),
-  });
+      complete: Promise.resolve({ output: "全文修复后的正文" }),
+    };
+  };
 
   try {
     const coordinator = new ChapterRuntimeCoordinator({
       assembler: {
         assemble: async () => createRepairAssembledChapter(),
       },
-      artifactSyncService: {
-        async syncChapterArtifacts(_novelId, _chapterId, content) {
-          syncedContents.push(content);
-        },
-      },
-      reviewChapterAfterRepair: async (_novelId, _chapterId, options) => {
-        reviewCalls.push(options.content);
-        return {
-          score: {
-            coherence: 92,
-            repetition: 93,
-            pacing: 91,
-            voice: 90,
-            engagement: 94,
-            overall: 92,
-          },
-          issues: [],
-        };
-      },
-      resolveAuditIssues: async (_novelId, issueIds) => {
-        resolvedIssues.push(issueIds);
-      },
-      timelineFinalizer: {
-        finalizeCurrentContent: async () => undefined,
-        ensurePreviousChapterFinalized: async () => null,
-      },
     });
 
-    const streamResult = await coordinator.createRepairStream("novel-1", "chapter-1", {
-      repairMode: "light_repair",
-      auditIssueIds: ["issue-1"],
-      reviewIssues: [{
-        severity: "high",
-        category: "pacing",
-        evidence: "第一次反压没有真正落地。",
-        fixSuggestion: "让主角在本章拿到明确反压结果。",
-      }],
-    });
-
-    let streamedContent = "";
-    for await (const chunk of streamResult.stream) {
-      streamedContent += chunk.content ?? "";
-    }
-    await streamResult.onDone(streamedContent, {
-      writeFrame(frame) {
-        frames.push(frame);
-      },
-    });
-
-    assert.equal(streamedContent, "全文修复片段");
-    assert.deepEqual(reviewCalls, ["全文修复后的正文"]);
-    assert.deepEqual(syncedContents, ["全文修复后的正文"]);
-    assert.deepEqual(resolvedIssues, [["issue-1"]]);
-    assert.deepEqual(chapterUpdates.map((item) => item.generationState), ["repaired", "approved"]);
-    assert.equal(frames.at(-1)?.status, "succeeded");
-    assert.equal(frames.at(-1)?.phase, "completed");
+    await assert.rejects(
+      coordinator.createRepairStream("novel-1", "chapter-1", {
+        repairMode: "light_repair",
+        auditIssueIds: ["issue-1"],
+        reviewIssues: [{
+          severity: "high",
+          category: "pacing",
+          evidence: "第一次反压没有真正落地。",
+          fixSuggestion: "让主角在本章拿到明确反压结果。",
+        }],
+      }),
+      (error) => error?.name === "ChapterPatchRepairFailedError",
+    );
+    assert.equal(patchPlanCalls, 1);
+    assert.equal(heavyRepairCalls, 0);
   } finally {
     prisma.novel.findUnique = originalNovelFindUnique;
     prisma.chapter.findFirst = originalChapterFindFirst;
     prisma.novelBible.findUnique = originalBibleFindUnique;
-    prisma.chapter.update = originalChapterUpdate;
     promptRunner.runStructuredPrompt = originalRunStructuredPrompt;
     promptRunner.streamTextPrompt = originalStreamTextPrompt;
   }
 });
 
-test("createChapterStream does not block hot path on execution contract failure", async () => {
+test("createChapterStream stops before context assembly when explicit preparation fails", async () => {
   const warnings = [];
   const originalWarn = console.warn;
   let assembledCalled = false;
-  let contractCalled = false;
 
   console.warn = (...args) => {
     warnings.push(args);
@@ -723,9 +914,10 @@ test("createChapterStream does not block hot path on execution contract failure"
     const coordinator = new ChapterRuntimeCoordinator({
       validateRequest: (input) => input,
       ensureNovelCharacters: async () => undefined,
-      ensureChapterExecutionContract: async () => {
-        contractCalled = true;
-        throw new Error("contract invalid");
+      preparationService: {
+        prepare: async () => {
+          throw new Error("contract invalid");
+        },
       },
       assembler: {
         assemble: async () => {
@@ -743,9 +935,11 @@ test("createChapterStream does not block hot path on execution contract failure"
     });
     coordinator.streamOrchestrator.markChapterStatus = async () => undefined;
 
-    await coordinator.createChapterStream("novel-1", "chapter-1", {});
-    assert.equal(contractCalled, false);
-    assert.equal(assembledCalled, true);
+    await assert.rejects(
+      coordinator.createChapterStream("novel-1", "chapter-1", {}),
+      /contract invalid/,
+    );
+    assert.equal(assembledCalled, false);
     assert.equal(warnings.length, 0);
   } finally {
     console.warn = originalWarn;
@@ -765,6 +959,7 @@ test("createChapterStream blocks when state-driven decision requires review firs
     validateRequest: (input) => input,
     ensureNovelCharacters: async () => undefined,
     ensureChapterExecutionContract: async () => undefined,
+    preparationService: { prepare: async () => undefined },
     assembler: {
       assemble: async () => assembled,
     },
@@ -798,6 +993,7 @@ test("createChapterStream lets full_book_autopilot continue past pending state p
     validateRequest: (input) => input,
     ensureNovelCharacters: async () => undefined,
     ensureChapterExecutionContract: async () => undefined,
+    preparationService: { prepare: async () => undefined },
     assembler: {
       assemble: async () => assembled,
     },
@@ -839,6 +1035,7 @@ test("createChapterStream retries once before failing empty generated content", 
     validateRequest: (input) => input,
     ensureNovelCharacters: async () => undefined,
     ensureChapterExecutionContract: async () => undefined,
+    preparationService: { prepare: async () => undefined },
     assembler: {
       assemble: async () => assembled,
     },
@@ -892,6 +1089,7 @@ test("runPipelineChapter does not leave a blocked chapter in generating status",
     validateRequest: (input) => input,
     ensureNovelCharacters: async () => undefined,
     ensureChapterExecutionContract: async () => undefined,
+    preparationService: { prepare: async () => undefined },
     assembler: {
       assemble: async () => assembled,
     },

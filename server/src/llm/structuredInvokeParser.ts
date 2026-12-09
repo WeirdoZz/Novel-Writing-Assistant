@@ -1,3 +1,6 @@
+import { recordInvocationParseFailure } from "./compatibility";
+import { classifyResponseEvidence, terminalResponseReason } from "../platform/llm/diagnostics/structuredEvidence";
+import type { StructuredResponseEvidence } from "@ai-novel/shared/types/structuredDiagnostics";
 import { z, type ZodError, type ZodType } from "zod";
 import type { LLMProvider } from "@ai-novel/shared/types/llm";
 import type { ModelRouteRequestProtocol } from "@ai-novel/shared/types/novel";
@@ -9,6 +12,7 @@ import {
   resolveStructuredOutputProfile,
   schemaAllowsTopLevelArray,
   selectStructuredOutputStrategy,
+  describeStructuredResponseFailure,
   StructuredOutputError,
   type StructuredOutputDiagnostics,
   type StructuredOutputErrorCategory,
@@ -17,17 +21,22 @@ import {
 } from "./structuredOutput";
 import { extractJSONValue } from "../services/novel/novelP0Utils";
 import type { PromptInvocationMeta } from "../prompting/core/promptTypes";
+import type { LlmTokenUsageSnapshot } from "./usageTracking";
 
 export interface StructuredInvokeResult<T> {
   data: T;
   repairUsed: boolean;
   repairAttempts: number;
   diagnostics: StructuredOutputDiagnostics;
+  tokenUsage?: LlmTokenUsageSnapshot | null;
 }
 
 export interface StructuredInvokeRawParseInput<T> {
+  diagnosticContext?: import("../platform/llm/diagnostics/StructuredDiagnosticStore").StructuredDiagnosticContext;
   rawContent: string;
+  responseEvidence?: StructuredResponseEvidence;
   schema: ZodType<T>;
+  tokenUsage?: LlmTokenUsageSnapshot | null;
   provider?: LLMProvider;
   model?: string;
   apiKey?: string;
@@ -40,7 +49,10 @@ export interface StructuredInvokeRawParseInput<T> {
   requestProtocol?: ModelRouteRequestProtocol;
   label: string;
   maxRepairAttempts?: number;
+  repairGuidance?: string;
   promptMeta?: PromptInvocationMeta;
+  onRepairOutputDelta?: (content: string) => void;
+  repairMessages?: import("@langchain/core/messages").BaseMessage[];
   strategy: StructuredOutputStrategy;
   profile: StructuredOutputProfile;
   fallbackAvailable?: boolean;
@@ -228,8 +240,10 @@ function buildDiagnostics(input: {
   fallbackAvailable?: boolean;
   fallbackUsed?: boolean;
   errorCategory?: StructuredOutputErrorCategory | null;
+  response?: StructuredResponseEvidence;
 }): StructuredOutputDiagnostics {
   return {
+    response: input.response,
     strategy: input.strategy,
     profile: input.profile,
     reasoningForcedOff: input.reasoningForcedOff ?? false,
@@ -277,13 +291,18 @@ export function buildStructuredError(input: {
   category: StructuredOutputErrorCategory;
   strategy: StructuredOutputStrategy;
   profile: StructuredOutputProfile;
+  retryWithNextStrategy?: boolean;
   reasoningForcedOff?: boolean;
   fallbackAvailable?: boolean;
   fallbackUsed?: boolean;
+  response?: StructuredResponseEvidence;
+  cause?: unknown;
 }): StructuredOutputError {
   return new StructuredOutputError({
     message: input.message,
     category: input.category,
+    retryWithNextStrategy: input.retryWithNextStrategy,
+    cause: input.cause,
     diagnostics: buildDiagnostics({
       strategy: input.strategy,
       profile: input.profile,
@@ -291,6 +310,7 @@ export function buildStructuredError(input: {
       fallbackAvailable: input.fallbackAvailable,
       fallbackUsed: input.fallbackUsed,
       errorCategory: input.category,
+      response: input.response,
     }),
   });
 }
@@ -319,6 +339,7 @@ export function wrapStructuredInvokeError(input: {
       : `[${input.label}] Structured output failed.`;
   return buildStructuredError({
     message,
+    cause: input.error,
     category,
     strategy: input.strategy,
     profile: input.profile,
@@ -364,12 +385,31 @@ export async function parseStructuredLlmRawContentDetailed<T>(
     fallbackAvailable: input.fallbackAvailable,
     fallbackUsed: input.fallbackUsed,
   });
+  const responseFailureReason = input.responseEvidence
+    ? classifyResponseEvidence(input.responseEvidence)
+    : input.rawContent.trim() ? null : "empty_response";
+  if (input.responseEvidence) input.responseEvidence.failureReason = responseFailureReason;
+  if (terminalResponseReason(responseFailureReason)) {
+    const failure = describeStructuredResponseFailure(responseFailureReason!, input.responseEvidence);
+    throw buildStructuredError({
+      message: `[${input.label}] ${failure.message}`,
+      category: failure.category,
+      retryWithNextStrategy: responseFailureReason === "empty_response" && input.strategy !== "prompt_json",
+      strategy: input.strategy,
+      profile: input.profile,
+      reasoningForcedOff: input.reasoningForcedOff,
+      fallbackAvailable: input.fallbackAvailable,
+      fallbackUsed: input.fallbackUsed,
+      response: input.responseEvidence,
+    });
+  }
   const initialParse = tryParseStructuredJsonValue(input.rawContent);
   const parseErrorMessage = "error" in initialParse ? initialParse.error : "";
   const parsed = "parsed" in initialParse ? initialParse.parsed : null;
 
   const maxRepairAttempts = input.maxRepairAttempts ?? 1;
   if (parseErrorMessage) {
+    await recordInvocationParseFailure(parseErrorMessage);
     for (let attempt = 1; attempt <= maxRepairAttempts; attempt += 1) {
       try {
         return {
@@ -380,11 +420,14 @@ export async function parseStructuredLlmRawContentDetailed<T>(
           repairUsed: true,
           repairAttempts: attempt,
           diagnostics,
+          tokenUsage: input.tokenUsage ?? null,
         };
       } catch (repairError) {
+        if (repairError instanceof StructuredOutputError && terminalResponseReason(repairError.diagnostics.response?.failureReason)) throw repairError;
         if (attempt >= maxRepairAttempts) {
           throw buildStructuredError({
             message: `[${input.label}] JSON 解析失败且修复未成功。错误：${repairError instanceof Error ? repairError.message : String(repairError)}`,
+            cause: repairError,
             category: classifyStructuredOutputFailure({
               error: repairError,
               rawContent: input.rawContent,
@@ -398,6 +441,12 @@ export async function parseStructuredLlmRawContentDetailed<T>(
         }
       }
     }
+    throw buildStructuredError({
+      message: `[${input.label}] JSON 解析未通过。`,
+      category: classifyStructuredOutputFailure({ error: parseErrorMessage }) === "incomplete_json" ? "incomplete_json" : "malformed_json",
+      strategy: input.strategy, profile: input.profile,
+      reasoningForcedOff: input.reasoningForcedOff, fallbackAvailable: input.fallbackAvailable, fallbackUsed: input.fallbackUsed,
+    });
   }
 
   const first = runtimeSchema.safeParse(parsed);
@@ -407,6 +456,7 @@ export async function parseStructuredLlmRawContentDetailed<T>(
       repairUsed: false,
       repairAttempts: 0,
       diagnostics,
+      tokenUsage: input.tokenUsage ?? null,
     };
   }
 
@@ -427,6 +477,7 @@ export async function parseStructuredLlmRawContentDetailed<T>(
       repairUsed: false,
       repairAttempts: 0,
       diagnostics,
+      tokenUsage: input.tokenUsage ?? null,
     };
   }
 
@@ -447,10 +498,12 @@ export async function parseStructuredLlmRawContentDetailed<T>(
       repairUsed: false,
       repairAttempts: 0,
       diagnostics,
+      tokenUsage: input.tokenUsage ?? null,
     };
   }
 
   let zodError: ZodError = first.error;
+  await recordInvocationParseFailure(formatZodErrors(zodError));
   for (let attempt = 1; attempt <= maxRepairAttempts; attempt += 1) {
     try {
       return {
@@ -461,12 +514,15 @@ export async function parseStructuredLlmRawContentDetailed<T>(
         repairUsed: true,
         repairAttempts: attempt,
         diagnostics,
+        tokenUsage: input.tokenUsage ?? null,
       };
     } catch (error) {
+      if (error instanceof StructuredOutputError && terminalResponseReason(error.diagnostics.response?.failureReason)) throw error;
       if (attempt >= maxRepairAttempts) {
         throw buildStructuredError({
           message: `[${input.label}] LLM 输出经修复后仍未通过 Schema 校验。错误：${error instanceof Error ? error.message : String(error)}`,
           category: "schema_mismatch",
+          cause: error,
           strategy: input.strategy,
           profile: input.profile,
           reasoningForcedOff: input.reasoningForcedOff,

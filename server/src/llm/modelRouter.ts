@@ -1,11 +1,12 @@
-import type { LLMProvider } from "@ai-novel/shared/types/llm";
+import {DEFAULT_MODEL_OUTPUT_TOKENS, type LLMProvider} from "@ai-novel/shared/types/llm";
 import type {
   ModelRouteRequestProtocol,
   ModelRouteStructuredResponseFormat,
   ModelRouteTaskType,
 } from "@ai-novel/shared/types/novel";
+import {demoModel, isDemoSandbox} from "../platform/deployment/demo/config";
 import { prisma } from "../db/prisma";
-import { isBuiltInProvider, PROVIDERS } from "./providers";
+import { PROVIDERS } from "./providers";
 import type { StructuredOutputStrategy } from "./structuredOutput";
 
 export type TaskType =
@@ -46,6 +47,7 @@ export interface ResolvedModel {
   model: string;
   temperature: number;
   maxTokens?: number;
+  routeMaxTokens?: number;
   requestProtocol: ModelRouteRequestProtocol;
   structuredResponseFormat: ModelRouteStructuredResponseFormat;
   routeKey: ModelRouteTaskType | "default";
@@ -153,21 +155,13 @@ function normalizeProviderId(value: string | null | undefined): LLMProvider {
   return trimmed || "deepseek";
 }
 
-function normalizeMaxTokens(provider: LLMProvider, maxTokens?: number): number | undefined {
+function normalizeMaxTokens(maxTokens?: number): number | undefined {
   if (typeof maxTokens !== "number" || !Number.isFinite(maxTokens)) {
     return undefined;
   }
   const normalized = Math.floor(maxTokens);
-  if (normalized < 1) {
+  if (!Number.isSafeInteger(normalized) || normalized < 1) {
     return undefined;
-  }
-  // Historical UI defaults persisted 4096 as a placeholder for "use provider defaults".
-  if (normalized === 4096) {
-    return undefined;
-  }
-  const providerLimit = isBuiltInProvider(provider) ? PROVIDERS[provider].maxTokens : undefined;
-  if (typeof providerLimit === "number") {
-    return Math.min(normalized, providerLimit);
   }
   return normalized;
 }
@@ -180,7 +174,7 @@ export function normalizeRequestProtocol(value?: string | null): ModelRouteReque
 }
 
 export function normalizeStructuredResponseFormat(value?: string | null): ModelRouteStructuredResponseFormat {
-  if (value === "json_schema" || value === "json_object" || value === "prompt_json") {
+  if (value === "json_schema" || value === "json_object" || value === "tool_calling" || value === "prompt_json") {
     return value;
   }
   return "auto";
@@ -238,7 +232,8 @@ function applyOverrides(
   return {
     ...merged,
     ...routePreferences,
-    maxTokens: normalizeMaxTokens(merged.provider, merged.maxTokens),
+    routeMaxTokens: normalizeMaxTokens(base.maxTokens),
+    maxTokens: normalizeMaxTokens(merged.maxTokens) ?? DEFAULT_MODEL_OUTPUT_TOKENS,
     routeKey: merged.routeKey,
     routeDegraded: merged.routeDegraded,
   };
@@ -271,6 +266,8 @@ export async function resolveModel(
 ): Promise<ResolvedModel> {
   const normalizedTaskType = normalizeTaskType(taskType);
   const base = DEFAULT_ROUTES[normalizedTaskType] ?? DEFAULT_ROUTES.default;
+  if (isDemoSandbox()) return applyOverrides({...base, ...demoModel(), requestProtocol: "openai_compatible",
+    routeKey: normalizedTaskType, routeDegraded: false}, {temperature: userOverride?.temperature, maxTokens: userOverride?.maxTokens});
 
   try {
     const row = await prisma.modelRouteConfig.findUnique({
@@ -286,7 +283,7 @@ export async function resolveModel(
         provider,
         model: row.model,
         temperature: row.temperature,
-        maxTokens: normalizeMaxTokens(provider, row.maxTokens ?? undefined),
+        maxTokens: normalizeMaxTokens(row.maxTokens ?? undefined),
         ...routePreferences,
         routeKey: normalizedTaskType,
         routeDegraded: false,
@@ -329,7 +326,7 @@ export async function listModelRouteConfigs(): Promise<Array<{
         taskType: r.taskType,
         model: r.model,
         temperature: r.temperature,
-        maxTokens: normalizeMaxTokens(provider, r.maxTokens ?? undefined) ?? null,
+        maxTokens: normalizeMaxTokens(r.maxTokens ?? undefined) ?? null,
         ...routePreferences,
       };
     });
@@ -351,7 +348,7 @@ export async function upsertModelRouteConfig(
 ): Promise<void> {
   const normalizedTaskType = normalizeTaskType(taskType as TaskType);
   const provider = normalizeProviderId(data.provider);
-  const normalizedMaxTokens = normalizeMaxTokens(provider, data.maxTokens ?? undefined) ?? null;
+  const normalizedMaxTokens = normalizeMaxTokens(data.maxTokens ?? undefined) ?? null;
   const {
     requestProtocol,
     structuredResponseFormat,

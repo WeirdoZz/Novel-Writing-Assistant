@@ -149,11 +149,11 @@ test("auto director follow-up service lists recent auto-approved records in auto
       updatedAt: new Date("2026-04-21T09:00:00.000Z"),
     }),
   ]);
-  prisma.autoDirectorAutoApprovalRecord.findMany = async ({ where, take }) => {
+  prisma.autoDirectorAutoApprovalRecord.findMany = async ({ where, orderBy }) => {
     assert.deepEqual(where, {
-      novelId: "novel_a",
+      novelId: { in: ["novel_a"] },
     });
-    assert.equal(take, 10);
+    assert.deepEqual(orderBy, [{ createdAt: "desc" }, { id: "desc" }]);
     return [
       {
         id: "auto_approval_1",
@@ -309,7 +309,7 @@ test("auto director follow-up service lists actionable items with filters, count
       recoveredToday: 0,
       completedToday: 0,
     });
-    assert.deepEqual(response.availableFilters.channelTypes, ["dingtalk", "wecom"]);
+    assert.deepEqual(response.availableFilters.channelTypes, ["dingtalk", "wecom", "feishu"]);
     assert.equal(response.pagination.total, 1);
     assert.equal(response.pagination.page, 1);
     assert.equal(response.pagination.pageSize, 10);
@@ -365,6 +365,13 @@ test("auto director follow-up service returns section-first counts and filters s
         replacementReason: "由本任务替代",
       }),
       updatedAt: new Date("2026-04-21T11:00:00.000Z"),
+    }),
+    buildWorkflowRow({
+      id: "task_replaced_takeover",
+      status: "cancelled",
+      checkpointType: "chapter_batch_ready",
+      seedPayloadJson: JSON.stringify({ takeover: { replacementTaskId: "task_new" } }),
+      updatedAt: new Date("2026-04-21T11:30:00.000Z"),
     }),
     buildWorkflowRow({
       id: "task_new",
@@ -449,6 +456,7 @@ test("auto director follow-up service returns section-first counts and filters s
       "task_pending",
       "task_new",
       "task_running",
+      "task_replaced_takeover",
       "task_replaced",
     ]);
     assert.deepEqual(all.countersBySection, {
@@ -456,12 +464,13 @@ test("auto director follow-up service returns section-first counts and filters s
       exception: 1,
       pending: 1,
       auto_progress: 2,
-      replaced: 1,
+      replaced: 2,
     });
     assert.deepEqual(all.availableFilters.sections, ["needs_validation", "exception", "pending", "auto_progress", "replaced"]);
     assert.equal(all.items.find((item) => item.taskId === "task_running").section, "auto_progress");
     assert.equal(all.items.find((item) => item.taskId === "task_running").supportsBatch, false);
     assert.equal(all.items.find((item) => item.taskId === "task_replaced").section, "replaced");
+    assert.equal(all.items.find((item) => item.taskId === "task_replaced_takeover").section, "replaced");
     assert.equal(all.items.find((item) => item.taskId === "task_validation").reason, "validation_required");
     assert.equal(all.items.find((item) => item.taskId === "task_validation").section, "needs_validation");
     assert.equal(all.items.find((item) => item.taskId === "task_validation").supportsBatch, false);
@@ -559,7 +568,7 @@ test("auto director follow-up service detail reuses workflow detail and adds fol
       heartbeatAt: "2026-04-21T08:30:00.000Z",
       ownerId: "novel_detail",
       ownerLabel: "《雾港巡夜人》",
-      sourceRoute: "/novels/create?workflowTaskId=task_detail&mode=director",
+      sourceRoute: "/novels/auto-director?taskId=task_detail",
       checkpointType: "candidate_selection_required",
       checkpointSummary: "请先确认书级方向。",
       resumeTarget: {
@@ -615,7 +624,7 @@ test("auto director follow-up service detail reuses workflow detail and adds fol
     assert.equal(detail.followUpSummary, "请先确认书级方向。");
     assert.equal(detail.currentModel, "anthropic/claude-sonnet-4-6");
     assert.equal(detail.originDetailUrl, "/tasks?kind=novel_workflow&id=task_detail");
-    assert.equal(detail.candidateSelectionUrl, "/novels/create?workflowTaskId=task_detail&mode=director");
+    assert.equal(detail.candidateSelectionUrl, "/novels/auto-director?taskId=task_detail");
     assert.equal(detail.replanUrl, null);
     assert.deepEqual(detail.channelDeliveries, [{
       channelType: "dingtalk",

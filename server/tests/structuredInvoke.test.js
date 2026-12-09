@@ -1,7 +1,10 @@
+require("./fixtures/compatibilitySettings.cjs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { z } = require("zod");
 
+const compat = require("../dist/llm/compatibility/store.js");
+compat.recordFailedMode = async () => {}; // Persistence and cache invalidation are covered by modelCompatibility.test.js.
 const factory = require("../dist/llm/factory.js");
 const structuredFallbackSettings = require("../dist/llm/structuredFallbackSettings.js");
 const { buildStructuredResponseFormat, resolveStructuredOutputProfile } = require("../dist/llm/structuredOutput.js");
@@ -13,9 +16,9 @@ test("parseStructuredLlmRawContentDetailed recovers when repair output is trunca
   const originalGetLLM = factory.getLLM;
 
   factory.getLLM = async () => ({
-    invoke: async () => ({
-      content: "{\"value\":\"fixed\"",
-    }),
+    stream: async function* () {
+      yield { content: "{\"value\":\"fixed\"" };
+    },
   });
 
   try {
@@ -124,6 +127,38 @@ test("parseStructuredLlmRawContentDetailed accepts markdown fenced JSON without 
   assert.equal(result.repairAttempts, 0);
 });
 
+test("parseStructuredLlmRawContentDetailed rejects empty model output without invoking JSON repair", async () => {
+  const originalGetLLM = factory.getLLM;
+  let repairInvoked = false;
+
+  factory.getLLM = async () => {
+    repairInvoked = true;
+    throw new Error("repair should not run for an empty response");
+  };
+
+  try {
+    await assert.rejects(async () => structuredInvoke.parseStructuredLlmRawContentDetailed({
+      rawContent: "   ",
+      schema: z.object({
+        value: z.string(),
+      }),
+      provider: "deepseek",
+      model: "deepseek-v4-flash",
+      label: "structured.invoke.empty",
+      maxRepairAttempts: 1,
+      strategy: "json_object",
+      profile: resolveStructuredOutputProfile({
+        provider: "deepseek",
+        model: "deepseek-v4-flash",
+        executionMode: "structured",
+      }),
+    }), /STRUCTURED_OUTPUT:empty_response.*模型返回了空内容/i);
+    assert.equal(repairInvoked, false);
+  } finally {
+    factory.getLLM = originalGetLLM;
+  }
+});
+
 test("parseStructuredLlmRawContentDetailed preserves singleton arrays when schema expects a top-level array", async () => {
   const result = await structuredInvoke.parseStructuredLlmRawContentDetailed({
     rawContent: JSON.stringify([{ value: "wrapped" }]),
@@ -190,9 +225,9 @@ test("parseStructuredLlmRawContentDetailed reports schema mismatch when AI repai
   const originalGetLLM = factory.getLLM;
 
   factory.getLLM = async () => ({
-    invoke: async () => ({
-      content: "{\"value\":\"fixed\"}",
-    }),
+    stream: async function* () {
+      yield { content: "{\"value\":\"fixed\"}" };
+    },
   });
 
   try {
@@ -218,6 +253,45 @@ test("parseStructuredLlmRawContentDetailed reports schema mismatch when AI repai
   }
 });
 
+test("JSON repair receives the target schema when the original output cannot be parsed", async () => {
+  const originalGetLLM = factory.getLLM;
+  let capturedMessages = [];
+
+  factory.getLLM = async () => ({
+    stream: async function* (messages) {
+      capturedMessages = messages;
+      yield { content: '{"value":"fixed","requiredField":"restored"}' };
+    },
+  });
+
+  try {
+    const result = await structuredInvoke.parseStructuredLlmRawContentDetailed({
+      rawContent: '{"value":"broken"',
+      schema: z.object({
+        value: z.string(),
+        requiredField: z.string(),
+      }),
+      provider: "deepseek",
+      model: "deepseek-chat",
+      label: "structured.invoke.repair.schema-contract",
+      maxRepairAttempts: 1,
+      strategy: "prompt_json",
+      profile: resolveStructuredOutputProfile({
+        provider: "deepseek",
+        model: "deepseek-chat",
+        executionMode: "structured",
+      }),
+    });
+
+    const repairPrompt = capturedMessages.map((message) => String(message.content)).join("\n");
+    assert.deepEqual(result.data, { value: "fixed", requiredField: "restored" });
+    assert.match(repairPrompt, /目标 JSON Schema/);
+    assert.match(repairPrompt, /requiredField/);
+  } finally {
+    factory.getLLM = originalGetLLM;
+  }
+});
+
 test("summarizeStructuredOutputFailure tells users to retry or switch models for incomplete JSON", () => {
   const summary = structuredInvoke.summarizeStructuredOutputFailure({
     error: new Error("Unexpected end of JSON input"),
@@ -231,18 +305,27 @@ test("summarizeStructuredOutputFailure tells users to retry or switch models for
   assert.match(summary.summary, /更强模型|备用模型/);
 });
 
-test("invokeStructuredLlmDetailed degrades to prompt JSON before using fallback models", async () => {
+test("invokeStructuredLlmDetailed degrades through unsupported and empty native JSON before using fallback models", async () => {
   const originalResolveOptions = factory.resolveLLMClientOptions;
   const originalCreateLLM = factory.createLLMFromResolvedOptions;
   const originalGetFallbackSettings = structuredFallbackSettings.getStructuredFallbackSettings;
   const calls = [];
+  const providerDefaults = {
+    openai: ["gpt-5-mini", "https://api.openai.com/v1"],
+    gemini: ["gemini-2.5-flash", "https://generativelanguage.googleapis.com/v1beta/openai"],
+    glm: ["glm-4.5-air", "https://open.bigmodel.cn/api/paas/v4"],
+    qwen: ["qwen3.6-plus", "https://dashscope.aliyuncs.com/compatible-mode/v1"],
+    kimi: ["kimi-k2.5", "https://api.moonshot.cn/v1"],
+    grok: ["grok-4", "https://api.x.ai/v1"],
+    deepseek: ["deepseek-v4-flash", "https://api.deepseek.com/v1"],
+  };
 
   factory.resolveLLMClientOptions = async (provider, options = {}) => {
     const resolvedProvider = provider ?? "openai";
-    const resolvedModel = options.model ?? (resolvedProvider === "deepseek" ? "deepseek-chat" : "gpt-4o-mini");
-    const baseURL = options.baseURL ?? (resolvedProvider === "deepseek"
-      ? "https://api.deepseek.com/v1"
-      : "https://api.openai.com/v1");
+    const [defaultModel, defaultBaseURL] = providerDefaults[resolvedProvider]
+      ?? ["custom-model", "https://proxy.example.com/v1"];
+    const resolvedModel = options.model ?? defaultModel;
+    const baseURL = options.baseURL ?? defaultBaseURL;
     const structuredProfile = options.executionMode === "structured"
       ? resolveStructuredOutputProfile({
         provider: resolvedProvider,
@@ -271,17 +354,18 @@ test("invokeStructuredLlmDetailed degrades to prompt JSON before using fallback 
     };
   };
   factory.createLLMFromResolvedOptions = (resolved) => ({
-    invoke: async () => {
+    stream: async function* () {
       calls.push({
         provider: resolved.provider,
         strategy: resolved.structuredStrategy,
       });
-      if (resolved.provider === "openai" && resolved.structuredStrategy !== "prompt_json") {
+      if (resolved.provider === "openai" && resolved.structuredStrategy === "json_schema") {
         throw new Error("response_format is not supported");
       }
-      return {
-        content: "{\"value\":\"primary-prompt-json\"}",
-      };
+      if (resolved.structuredStrategy !== "prompt_json") {
+        return;
+      }
+      yield { content: "{\"value\":\"primary-prompt-json\"}" };
     },
   });
   structuredFallbackSettings.getStructuredFallbackSettings = async () => ({
@@ -290,6 +374,7 @@ test("invokeStructuredLlmDetailed degrades to prompt JSON before using fallback 
     model: "deepseek-chat",
     temperature: 0.2,
     maxTokens: null,
+    retryCount: 0,
   });
 
   try {
@@ -311,8 +396,39 @@ test("invokeStructuredLlmDetailed degrades to prompt JSON before using fallback 
     assert.deepEqual(calls, [
       { provider: "openai", strategy: "json_schema" },
       { provider: "openai", strategy: "json_object" },
+      { provider: "openai", strategy: "tool_calling" },
       { provider: "openai", strategy: "prompt_json" },
     ]);
+
+    const nativeJsonProviders = [
+      ["gemini", "gemini-2.5-flash", ["json_schema", "json_object", "tool_calling", "prompt_json"]],
+      ["glm", "glm-4.5-air", ["json_object", "tool_calling", "prompt_json"]],
+      ["qwen", "qwen3.6-plus", ["json_object", "tool_calling", "prompt_json"]],
+      ["kimi", "kimi-k2.5", ["json_object", "tool_calling", "prompt_json"]],
+      ["grok", "grok-4", ["json_object", "tool_calling", "prompt_json"]],
+      ["deepseek", "deepseek-v4-flash", ["json_object", "tool_calling", "prompt_json"]],
+    ];
+    for (const [provider, model, expectedStrategies] of nativeJsonProviders) {
+      calls.length = 0;
+      const providerResult = await structuredInvoke.invokeStructuredLlmDetailed({
+        provider,
+        model,
+        label: `structured.invoke.compat.${provider}-empty-json`,
+        taskType: "planner",
+        schema: z.object({
+          value: z.string(),
+        }),
+        systemPrompt: "只返回 JSON。",
+        userPrompt: "给我一个 value。",
+      });
+
+      assert.deepEqual(providerResult.data, { value: "primary-prompt-json" }, provider);
+      assert.deepEqual(
+        calls,
+        expectedStrategies.map((strategy) => ({ provider, strategy })),
+        provider,
+      );
+    }
   } finally {
     factory.resolveLLMClientOptions = originalResolveOptions;
     factory.createLLMFromResolvedOptions = originalCreateLLM;
@@ -360,7 +476,7 @@ test("invokeStructuredLlmDetailed switches to the configured fallback model afte
     };
   };
   factory.createLLMFromResolvedOptions = (resolved) => ({
-    invoke: async () => {
+    stream: async function* () {
       calls.push({
         provider: resolved.provider,
         strategy: resolved.structuredStrategy,
@@ -368,9 +484,7 @@ test("invokeStructuredLlmDetailed switches to the configured fallback model afte
       if (resolved.provider === "openai") {
         throw new Error("primary structured output failed");
       }
-      return {
-        content: "{\"value\":\"fallback-ok\"}",
-      };
+      yield { content: "{\"value\":\"fallback-ok\"}" };
     },
   });
   structuredFallbackSettings.getStructuredFallbackSettings = async () => ({
@@ -379,6 +493,7 @@ test("invokeStructuredLlmDetailed switches to the configured fallback model afte
     model: "deepseek-chat",
     temperature: 0.2,
     maxTokens: null,
+    retryCount: 0,
   });
 
   try {
@@ -400,6 +515,165 @@ test("invokeStructuredLlmDetailed switches to the configured fallback model afte
     assert.deepEqual(calls, [
       { provider: "openai", strategy: "json_schema" },
       { provider: "deepseek", strategy: "json_object" },
+    ]);
+  } finally {
+    factory.resolveLLMClientOptions = originalResolveOptions;
+    factory.createLLMFromResolvedOptions = originalCreateLLM;
+    structuredFallbackSettings.getStructuredFallbackSettings = originalGetFallbackSettings;
+  }
+});
+
+test("invokeStructuredLlmDetailed can disable repair replay on the fallback model", async () => {
+  const originalResolveOptions = factory.resolveLLMClientOptions;
+  const originalCreateLLM = factory.createLLMFromResolvedOptions;
+  const originalGetFallbackSettings = structuredFallbackSettings.getStructuredFallbackSettings;
+  const calls = [];
+
+  factory.resolveLLMClientOptions = async (provider, options = {}) => {
+    const resolvedProvider = provider ?? "openai";
+    const resolvedModel = options.model ?? (resolvedProvider === "deepseek" ? "deepseek-chat" : "gpt-4o-mini");
+    const baseURL = options.baseURL ?? (resolvedProvider === "deepseek"
+      ? "https://api.deepseek.com/v1"
+      : "https://api.openai.com/v1");
+    const structuredProfile = options.executionMode === "structured"
+      ? resolveStructuredOutputProfile({provider: resolvedProvider, model: resolvedModel, baseURL, executionMode: "structured"})
+      : null;
+    return {
+      provider: resolvedProvider,
+      providerName: resolvedProvider,
+      model: resolvedModel,
+      temperature: options.temperature ?? 0.3,
+      apiKey: "test-key",
+      baseURL,
+      maxTokens: options.maxTokens,
+      reasoningEnabled: !(structuredProfile?.requiresNonThinkingForStructured),
+      modelKwargs: undefined,
+      includeRawResponse: false,
+      executionMode: options.executionMode ?? "plain",
+      structuredProfile,
+      structuredStrategy: options.structuredStrategy ?? null,
+      reasoningForcedOff: Boolean(structuredProfile?.requiresNonThinkingForStructured),
+      taskType: options.taskType,
+      promptMeta: options.promptMeta,
+    };
+  };
+  factory.createLLMFromResolvedOptions = (resolved) => ({
+    stream: async function* () {
+      calls.push({provider: resolved.provider, strategy: resolved.structuredStrategy});
+      if (resolved.provider === "openai") throw new Error("primary structured output failed");
+      yield {content: "malformed fallback JSON"};
+    },
+  });
+  structuredFallbackSettings.getStructuredFallbackSettings = async () => ({
+    enabled: true,
+    provider: "deepseek",
+    model: "deepseek-chat",
+    temperature: 0.2,
+    maxTokens: null,
+    retryCount: 0,
+  });
+
+  try {
+    await assert.rejects(() => structuredInvoke.invokeStructuredLlmDetailed({
+      provider: "openai",
+      model: "gpt-4o-mini",
+      label: "structured.invoke.fallback.repair-budget",
+      taskType: "planner",
+      schema: z.object({value: z.string()}),
+      systemPrompt: "只返回 JSON。",
+      userPrompt: "给我一个 value。",
+      maxRepairAttempts: 1,
+      fallbackMaxRepairAttempts: 0,
+    }), /STRUCTURED_OUTPUT/);
+    assert.deepEqual(calls, [
+      {provider: "openai", strategy: "json_schema"},
+      {provider: "deepseek", strategy: "json_object"},
+      {provider: "deepseek", strategy: "tool_calling"},
+      {provider: "deepseek", strategy: "prompt_json"},
+    ]);
+  } finally {
+    factory.resolveLLMClientOptions = originalResolveOptions;
+    factory.createLLMFromResolvedOptions = originalCreateLLM;
+    structuredFallbackSettings.getStructuredFallbackSettings = originalGetFallbackSettings;
+  }
+});
+
+test("invokeStructuredLlmDetailed retries transport failures using the configured retry count", async () => {
+  const originalResolveOptions = factory.resolveLLMClientOptions;
+  const originalCreateLLM = factory.createLLMFromResolvedOptions;
+  const originalGetFallbackSettings = structuredFallbackSettings.getStructuredFallbackSettings;
+  const calls = [];
+
+  factory.resolveLLMClientOptions = async (provider, options = {}) => {
+    const resolvedProvider = provider ?? "openai";
+    const resolvedModel = options.model ?? "gpt-4o-mini";
+    const baseURL = options.baseURL ?? "https://api.openai.com/v1";
+    const structuredProfile = options.executionMode === "structured"
+      ? resolveStructuredOutputProfile({
+        provider: resolvedProvider,
+        model: resolvedModel,
+        baseURL,
+        executionMode: "structured",
+      })
+      : null;
+    return {
+      provider: resolvedProvider,
+      providerName: resolvedProvider,
+      model: resolvedModel,
+      temperature: options.temperature ?? 0.3,
+      apiKey: "test-key",
+      baseURL,
+      maxTokens: options.maxTokens,
+      reasoningEnabled: !(structuredProfile?.requiresNonThinkingForStructured),
+      modelKwargs: undefined,
+      includeRawResponse: false,
+      executionMode: options.executionMode ?? "plain",
+      structuredProfile,
+      structuredStrategy: options.structuredStrategy ?? null,
+      reasoningForcedOff: Boolean(structuredProfile?.requiresNonThinkingForStructured),
+      taskType: options.taskType,
+      promptMeta: options.promptMeta,
+    };
+  };
+  factory.createLLMFromResolvedOptions = (resolved) => ({
+    stream: async function* () {
+      calls.push({
+        provider: resolved.provider,
+        strategy: resolved.structuredStrategy,
+      });
+      if (calls.length === 1) {
+        throw new Error("Our servers are currently overloaded. Please try again later.");
+      }
+      yield { content: "{\"value\":\"retried-ok\"}" };
+    },
+  });
+  structuredFallbackSettings.getStructuredFallbackSettings = async () => ({
+    enabled: false,
+    provider: "deepseek",
+    model: "deepseek-chat",
+    temperature: 0.2,
+    maxTokens: null,
+    retryCount: 1,
+  });
+
+  try {
+    const result = await structuredInvoke.invokeStructuredLlmDetailed({
+      provider: "openai",
+      model: "gpt-4o-mini",
+      label: "structured.invoke.compat.transport-retry",
+      taskType: "planner",
+      schema: z.object({
+        value: z.string(),
+      }),
+      systemPrompt: "只返回 JSON。",
+      userPrompt: "给我一个 value。",
+    });
+
+    assert.deepEqual(result.data, { value: "retried-ok" });
+    assert.equal(result.diagnostics.fallbackUsed, false);
+    assert.deepEqual(calls, [
+      { provider: "openai", strategy: "json_schema" },
+      { provider: "openai", strategy: "json_schema" },
     ]);
   } finally {
     factory.resolveLLMClientOptions = originalResolveOptions;
@@ -454,16 +728,16 @@ test("invokeStructuredLlmDetailed preserves explicit Anthropic protocol through 
     };
   };
   factory.createLLMFromResolvedOptions = () => ({
-    invoke: async () => ({
-      content: "not-json",
-    }),
+    stream: async function* () {
+      yield { content: "not-json" };
+    },
   });
   factory.getLLM = async (_provider, options = {}) => {
     repairRequestProtocol = options.requestProtocol ?? null;
     return {
-      invoke: async () => ({
-        content: "{\"value\":\"fixed\"}",
-      }),
+      stream: async function* () {
+        yield { content: "{\"value\":\"fixed\"}" };
+      },
     };
   };
 

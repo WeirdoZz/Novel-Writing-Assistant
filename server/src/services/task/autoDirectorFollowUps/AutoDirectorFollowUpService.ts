@@ -60,7 +60,7 @@ export class AutoDirectorFollowUpService {
   private readonly workflowTaskAdapter = new NovelWorkflowTaskAdapter();
 
   async getOverview(): Promise<AutoDirectorFollowUpOverview> {
-    const rows = await this.loadRows({ heal: false });
+    const rows = await this.loadRows();
     const knownTaskIds = new Set(rows.map((row) => row.id));
     const taskById = new Map(rows.map((row) => [row.id, row]));
     const channelSettings = await getAutoDirectorChannelSettings();
@@ -117,10 +117,6 @@ export class AutoDirectorFollowUpService {
   async getDetail(taskId: string, options: { heal?: boolean } = {}): Promise<AutoDirectorFollowUpDetail | null> {
     if (await isTaskArchived("novel_workflow", taskId)) {
       return null;
-    }
-
-    if (options.heal !== false) {
-      await this.workflowService.healAutoDirectorTaskState(taskId);
     }
 
     const rawRow = await prisma.novelWorkflowTask.findUnique({
@@ -212,7 +208,7 @@ export class AutoDirectorFollowUpService {
         }
       }
       return Array.from(latestByChannel.values()).map((row) => ({
-        channelType: row.channelType === "wecom" ? "wecom" : "dingtalk",
+        channelType: row.channelType === "feishu" ? "feishu" : row.channelType === "wecom" ? "wecom" : "dingtalk",
         status: row.status === "delivered" ? "delivered" : (row.status === "pending" ? "pending" : "failed"),
         deliveredAt: row.deliveredAt?.toISOString() ?? null,
         responseStatus: row.responseStatus ?? null,
@@ -235,24 +231,15 @@ export class AutoDirectorFollowUpService {
       .map((row) => row.novelId)
       .filter((novelId): novelId is string => Boolean(novelId?.trim()));
     const records = await loadRecentAutoDirectorAutoApprovalRecords(novelIds);
-    return records.map((record) => projectAutoApprovalRecordItem({
+    const removedIds = new Set(await getArchivedTaskIds("novel_workflow"));
+    return records.filter((record) => !removedIds.has(record.taskId)).map((record) => projectAutoApprovalRecordItem({
       ...record,
       novel: taskById.get(record.taskId)?.novel ?? null,
     }, taskById));
   }
 
-  private async loadRows(options: { heal?: boolean } = {}): Promise<FollowUpWorkflowRow[]> {
+  private async loadRows(): Promise<FollowUpWorkflowRow[]> {
     const archivedIds = await getArchivedTaskIds("novel_workflow");
-    const rows = await this.fetchRows(archivedIds);
-    if (options.heal === false) {
-      return rows;
-    }
-    const healed = await Promise.all(
-      rows.map((row) => this.workflowService.healAutoDirectorTaskState(row.id, row)),
-    );
-    if (!healed.some(Boolean)) {
-      return rows;
-    }
     return this.fetchRows(archivedIds);
   }
 

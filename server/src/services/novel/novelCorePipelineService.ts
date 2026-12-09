@@ -1,70 +1,49 @@
-import type { ReviewIssue } from "@ai-novel/shared/types/novel";
-import type { Prisma } from "@prisma/client";
+import { normalizeWritingLanguage, type WritingLanguage } from "@ai-novel/shared/types/novel";
+import { resolveNovelWritingLanguage } from "../../prompting/execution/writingLanguage";
+import crypto from "node:crypto";
+import { createStyleSignalPolicy } from "@ai-novel/shared/types/styleEngine";
+import {assertDirectorPipelineOwner, canRecoverLegacyPipelineJob, sameDirectorPipelineOwner, type DirectorPipelineOwner} from "../../modules/novel/director-routing";
+import {AppError} from "../../middleware/errorHandler";
+import { DIRECTOR_ISSUE_GOVERNANCE_VERSION, directorIssuePolicySchema } from "@ai-novel/shared/types/directorIssue";
 import { prisma } from "../../db/prisma";
-import { novelEventBus } from "../../events";
-import { ChapterPlanJITService } from "./planning/ChapterPlanJITService";
-import { NovelVolumeService } from "./volume/NovelVolumeService";
-import { runWithLlmUsageTracking } from "../../llm/usageTracking";
-import { ChapterRuntimeCoordinator } from "./runtime/ChapterRuntimeCoordinator";
-import { isChapterEmptyContentError } from "./runtime/chapterEmptyContentError";
 import {
-  logPipelineError,
   logPipelineInfo,
   logPipelineWarn,
-  normalizeScore,
   type PipelinePayload,
   type PipelineRunOptions,
 } from "./novelCoreShared";
 import { ensureNovelCharacters } from "./novelCoreSupport";
-import { createQualityReport } from "./novelCoreReviewService";
-import { chapterQualityLoopService } from "./quality/ChapterQualityLoopService";
+import { ChapterRuntimeCoordinator } from "./runtime/ChapterRuntimeCoordinator";
+import { CHAPTER_ARTIFACT_BOUNDARY_TYPE } from "./runtime/artifactSync";
 import { selectPrimaryPipelineJob } from "./pipelineJobDedup";
 import { buildPipelineCurrentItemLabel, buildPipelineStageProgress, decoratePipelineJob as decoratePipelineJobRow, isPipelineActiveStage, parsePipelinePayload as parsePipelineJobPayload, stringifyPipelinePayload as stringifyPipelineJobPayload, type DecoratedPipelineJob, type PipelineActiveStage, type PipelineJobLike } from "./pipelineJobState";
+import { NovelPipelineExecutor } from "./production/NovelPipelineExecutor";
+import { isCurrentChapterProductionCompleted } from "./production/completion";
+import {
+  PIPELINE_EXECUTION_LEASE_MS,
+  PIPELINE_EXECUTION_RENEW_INTERVAL_MS,
+  PipelineExecutionLeaseService,
+} from "./production/executionLease";
+import { directorIssuePolicyService, loadDirectorIssueTaskContext } from "./director/issues";
+import { rejectLegacyManuscriptWrite } from "../../modules/novel/manuscript/application/ManuscriptIsolation";
+import { withoutExecutionSignal } from "../../platform/runtime/execution";
 
 export { buildPipelineCurrentItemLabel, buildPipelineStageProgress } from "./pipelineJobState";
-
-const PIPELINE_HEARTBEAT_INTERVAL_MS = 15000;
-const TERMINAL_CONTINUE_QUALITY_LOOP_RISK_FLAG_FRAGMENT = '"terminalAction":"defer_and_continue"';
-const REPLAN_REQUIRED_QUALITY_LOOP_RISK_FLAG_FRAGMENT = '"rootCauseCode":"replan_required"';
-const REPLAN_ACTION_QUALITY_LOOP_RISK_FLAG_FRAGMENT = '"recommendedAction":"replan"';
 
 function clampPipelineMaxRetries(value: number | null | undefined): number {
   return Math.max(0, Math.min(value ?? 1, 1));
 }
 
-function buildEmptyChapterDetail(chapter: { order: number; title: string }): string {
-  return `第${chapter.order}章「${chapter.title}」正文生成失败：模型连续未返回可保存正文，已暂停继续。`;
-}
-
-function buildSkipCompletedChapterWhere(): Prisma.ChapterWhereInput {
-  return {
-    NOT: {
-      AND: [
-        { content: { not: null } },
-        { content: { not: "" } },
-        {
-          OR: [
-            { generationState: { in: ["approved", "published"] } },
-            { chapterStatus: "completed" },
-            {
-              AND: [
-                { riskFlags: { not: null } },
-                { riskFlags: { contains: TERMINAL_CONTINUE_QUALITY_LOOP_RISK_FLAG_FRAGMENT } },
-                { riskFlags: { not: { contains: REPLAN_REQUIRED_QUALITY_LOOP_RISK_FLAG_FRAGMENT } } },
-                { riskFlags: { not: { contains: REPLAN_ACTION_QUALITY_LOOP_RISK_FLAG_FRAGMENT } } },
-              ],
-            },
-          ],
-        },
-      ],
-    },
-  };
-}
-
 export class NovelCorePipelineService {
+  constructor(private readonly assertOwner = assertDirectorPipelineOwner) {}
   private static readonly activeJobIds = new Set<string>();
   private static readonly startLocks = new Set<string>();
+  static isJobActiveInProcess(jobId: string): boolean {
+    return NovelCorePipelineService.activeJobIds.has(jobId);
+  }
   private readonly chapterRuntimeCoordinator = new ChapterRuntimeCoordinator();
+  private readonly pipelineExecutor = new NovelPipelineExecutor(this.chapterRuntimeCoordinator);
+  private readonly pipelineExecutionLeases = new PipelineExecutionLeaseService();
   private decoratePipelineJob<T extends PipelineJobLike | null>(
     job: T,
   ): T extends null ? null : DecoratedPipelineJob<Extract<T, PipelineJobLike>> {
@@ -75,6 +54,20 @@ export class NovelCorePipelineService {
 
   private buildRangeKey(novelId: string, startOrder: number, endOrder: number): string {
     return `${novelId}:${startOrder}:${endOrder}`;
+  }
+
+  private async resolveIssuePolicySnapshot(novelId: string, options: PipelineRunOptions) {
+    if (options.issueGovernanceVersion === DIRECTOR_ISSUE_GOVERNANCE_VERSION) {
+      const explicit = directorIssuePolicySchema.safeParse(options.issuePolicySnapshot);
+      if (explicit.success) {
+        return explicit.data;
+      }
+    }
+    const taskContext = await loadDirectorIssueTaskContext(options.workflowTaskId);
+    if (taskContext) {
+      return taskContext.policy;
+    }
+    return (await directorIssuePolicyService.getNovelPolicy(novelId)).effectivePolicy;
   }
 
   private async waitForStartLock(key: string): Promise<void> {
@@ -116,6 +109,7 @@ export class NovelCorePipelineService {
     startOrder: number;
     endOrder: number;
     preferredJobId?: string | null;
+    owner?: PipelineRunOptions;
   }) {
     const jobs = await this.listActivePipelineJobsForRange(input.novelId, input.startOrder, input.endOrder);
     if (jobs.length === 0) {
@@ -123,6 +117,12 @@ export class NovelCorePipelineService {
     }
 
     const primaryJob = selectPrimaryPipelineJob(jobs, input.preferredJobId);
+    // Queries never reconcile another workflow's jobs. Only an authorized start
+    // may deduplicate jobs carrying the exact same persisted owner.
+    if (!input.owner) return primaryJob;
+    if (jobs.some(job => !sameDirectorPipelineOwner(this.parsePipelinePayload(job.payload), input.owner!))) {
+      throw new Error("同一章节范围存在其他创作任务，请从对应工作台处理。");
+    }
     const duplicateJobs = jobs.filter((job) => job.id !== primaryJob.id);
 
     if (duplicateJobs.length > 0) {
@@ -156,7 +156,13 @@ export class NovelCorePipelineService {
     startOrder: number,
     endOrder: number,
     preferredJobId?: string | null,
+    owner?: DirectorPipelineOwner,
   ) {
+    if (owner) {
+      const jobs = await this.listActivePipelineJobsForRange(novelId, startOrder, endOrder);
+      const owned = jobs.filter(job => sameDirectorPipelineOwner(this.parsePipelinePayload(job.payload), owner));
+      return owned.length ? selectPrimaryPipelineJob(owned, preferredJobId) : null;
+    }
     return this.reconcileActivePipelineJobsForRange({
       novelId,
       startOrder,
@@ -266,7 +272,7 @@ export class NovelCorePipelineService {
     });
   }
 
-  async resumePipelineJob(jobId: string): Promise<void> {
+  async resumePipelineJob(jobId: string, options: {preserveManualRecovery?: boolean; expectedOwner?: DirectorPipelineOwner} = {}): Promise<void> {
     const job = await prisma.generationJob.findUnique({
       where: { id: jobId },
       select: {
@@ -291,7 +297,15 @@ export class NovelCorePipelineService {
       if (job.status !== "queued" && job.status !== "running") {
         return;
       }
-      await this.updateJobSafe(job.id, {
+      const persistedOwner = this.parsePipelinePayload(job.payload);
+      if (options.expectedOwner && !sameDirectorPipelineOwner(persistedOwner, options.expectedOwner)) throw new AppError("请从该正文作业所属的创作工作台继续。", 409);
+      await this.assertOwner(job.novelId, persistedOwner);
+      if (options.preserveManualRecovery) {
+        const resumed = await prisma.generationJob.updateMany({where: {id: job.id, status: {in: ["queued", "running"]}, pendingManualRecovery: false, cancelRequestedAt: null,
+          OR: [{executionOwner: null}, {executionLeaseExpiresAt: {lt: new Date()}}]},
+          data: {status: "queued", heartbeatAt: null}});
+        if (resumed.count !== 1) return;
+      } else await this.updateJobSafe(job.id, {
         status: "queued",
         pendingManualRecovery: false,
         heartbeatAt: null,
@@ -302,7 +316,10 @@ export class NovelCorePipelineService {
         startOrder: job.startOrder,
         endOrder: job.endOrder,
         controlPolicy: payload.controlPolicy,
+        issueGovernanceVersion: payload.issueGovernanceVersion,
+        issuePolicySnapshot: payload.issuePolicySnapshot,
         workflowTaskId: payload.workflowTaskId,
+        directorNext: payload.directorNext,
         taskStyleProfileId: payload.taskStyleProfileId,
         maxRetries: clampPipelineMaxRetries(job.maxRetries),
         runMode: job.runMode ?? payload.runMode,
@@ -318,19 +335,45 @@ export class NovelCorePipelineService {
       });
   }
 
-  async startPipelineJob(novelId: string, options: PipelineRunOptions) {
+  async startPipelineJob(novelId: string, options: PipelineRunOptions, retryLanguage?: WritingLanguage) {
+    await rejectLegacyManuscriptWrite(prisma as never, novelId);
+    await this.assertOwner(novelId, options);
     const rangeKey = this.buildRangeKey(novelId, options.startOrder, options.endOrder);
     return this.withStartLock(rangeKey, async () => {
       const maxRetries = clampPipelineMaxRetries(options.maxRetries);
-      const runtimeOptions: PipelineRunOptions = { ...options, maxRetries };
+      const issuePolicySnapshot = await this.resolveIssuePolicySnapshot(novelId, options);
+      const styleSignalPolicy = options.styleSignalPolicy ?? createStyleSignalPolicy();
+      const runtimeOptions: PipelineRunOptions = {
+        ...options,
+        maxRetries,
+        issueGovernanceVersion: DIRECTOR_ISSUE_GOVERNANCE_VERSION,
+        issuePolicySnapshot,
+        styleSignalPolicy,
+      };
       await ensureNovelCharacters(novelId, "启动批量章节流水");
+
+      if (options.directorNext) {
+        const jobs = await prisma.generationJob.findMany({where: {novelId, startOrder: options.startOrder, endOrder: options.endOrder}, orderBy: {createdAt: "desc"}});
+        for (const job of jobs) {
+          const owner = this.parsePipelinePayload(job.payload).directorNext?.runId;
+          if (owner !== options.directorNext.runId && (job.status === "queued" || job.status === "running")) throw new Error("同一章节范围存在其他运行的正文作业，请从原创作页面处理。");
+        }
+        const owned = jobs.find(job => this.parsePipelinePayload(job.payload).directorNext?.runId === options.directorNext?.runId);
+        if (owned) {
+          if (!owned.pendingManualRecovery && (owned.status === "queued" || owned.status === "running")) this.schedulePipelineExecution(owned.id, novelId, runtimeOptions);
+          return this.decoratePipelineJob(owned);
+        }
+      }
 
       const existingActiveJob = await this.reconcileActivePipelineJobsForRange({
         novelId,
         startOrder: options.startOrder,
         endOrder: options.endOrder,
+        owner: runtimeOptions,
       });
       if (existingActiveJob) {
+        const owner = this.parsePipelinePayload(existingActiveJob.payload).directorNext?.runId;
+        if (owner && owner !== options.directorNext?.runId) throw new Error("该正文作业属于导演创作，请从导演页面继续。");
         logPipelineWarn("检测到同区间已有活跃批量任务，复用现有任务", {
           novelId,
           range: `${options.startOrder}-${options.endOrder}`,
@@ -350,17 +393,29 @@ export class NovelCorePipelineService {
         throw new Error("当前小说还没有章节，请先创建章节后再启动流水线。");
       }
 
-      const chapters = await prisma.chapter.findMany({
+      const chapterCandidates = await prisma.chapter.findMany({
         where: {
           novelId,
           order: { gte: options.startOrder, lte: options.endOrder },
-          ...(options.skipCompleted
-            ? buildSkipCompletedChapterWhere()
-            : {}),
         },
         orderBy: { order: "asc" },
-        select: { id: true },
+        select: {
+          id: true,
+          content: true,
+          generationState: true,
+          chapterStatus: true,
+          riskFlags: true,
+          artifactSyncCheckpoints: {
+            where: { artifactType: CHAPTER_ARTIFACT_BOUNDARY_TYPE, status: "succeeded" },
+            select: { contentHash: true, metadataJson: true },
+            orderBy: { updatedAt: "desc" },
+            take: 6,
+          },
+        },
       });
+      const chapters = options.skipCompleted
+        ? chapterCandidates.filter((chapter) => !isCurrentChapterProductionCompleted(chapter))
+        : chapterCandidates;
       if (chapters.length === 0) {
         const minOrder = chapterStats._min.order ?? 1;
         const maxOrder = chapterStats._max.order ?? 1;
@@ -377,6 +432,9 @@ export class NovelCorePipelineService {
         model: options.model ?? "",
       });
 
+      // A V2 batch inherits its director run's contract. Other jobs own their language.
+      const writingLanguage = options.directorNext ? undefined : retryLanguage ??
+        await resolveNovelWritingLanguage({ novelId, taskId: options.workflowTaskId });
       const job = await prisma.generationJob.create({
         data: {
           novelId,
@@ -394,11 +452,16 @@ export class NovelCorePipelineService {
           maxRetries,
           currentStage: "queued",
           payload: this.stringifyPipelinePayload({
+            writingLanguage,
             provider: options.provider ?? "deepseek",
             model: options.model ?? "",
             temperature: options.temperature ?? 0.8,
             controlPolicy: options.controlPolicy,
+            issueGovernanceVersion: DIRECTOR_ISSUE_GOVERNANCE_VERSION,
+            issuePolicySnapshot,
+            styleSignalPolicy,
             workflowTaskId: options.workflowTaskId?.trim() || undefined,
+            directorNext: options.directorNext,
             taskStyleProfileId: options.taskStyleProfileId?.trim() || undefined,
             maxRetries,
             runMode: options.runMode ?? "fast",
@@ -440,6 +503,7 @@ export class NovelCorePipelineService {
     if (!job) {
       throw new Error("任务不存在。");
     }
+    if (!await canRecoverLegacyPipelineJob(jobId)) throw new AppError("请从该正文作业所属的导演工作台继续。", 409);
     if (job.status !== "failed" && job.status !== "cancelled") {
       throw new Error("仅失败或已取消的任务支持重试。");
     }
@@ -453,6 +517,8 @@ export class NovelCorePipelineService {
       endOrder: job.endOrder,
       workflowTaskId: payload.workflowTaskId,
       taskStyleProfileId: payload.taskStyleProfileId,
+      issueGovernanceVersion: payload.issueGovernanceVersion,
+      issuePolicySnapshot: payload.issuePolicySnapshot,
       maxRetries: clampPipelineMaxRetries(job.maxRetries),
       runMode: job.runMode ?? payload.runMode,
       autoReview: job.autoReview ?? payload.autoReview,
@@ -464,7 +530,7 @@ export class NovelCorePipelineService {
       provider: payload.provider,
       model: payload.model,
       temperature: payload.temperature,
-    });
+    }, normalizeWritingLanguage(payload.writingLanguage));
   }
 
   async cancelPipelineJob(jobId: string) {
@@ -474,6 +540,7 @@ export class NovelCorePipelineService {
     if (!job) {
       throw new Error("任务不存在。");
     }
+    if (!await canRecoverLegacyPipelineJob(jobId)) throw new AppError("请从该正文作业所属的导演工作台取消创作。", 409);
     if (job.status === "succeeded" || job.status === "failed" || job.status === "cancelled") {
       throw new Error("仅排队中或运行中的任务可取消。");
     }
@@ -528,6 +595,8 @@ export class NovelCorePipelineService {
     status?: "queued" | "running" | "succeeded" | "failed" | "cancelled";
     progress?: number;
     completedCount?: number;
+    totalCount?: number;
+    endOrder?: number;
     retryCount?: number;
     pendingManualRecovery?: boolean;
     heartbeatAt?: Date | null;
@@ -550,12 +619,52 @@ export class NovelCorePipelineService {
     }
   }
 
+  private async pauseForExecutionLeaseFailure(jobId: string, error: unknown): Promise<void> {
+    const now = new Date();
+    const missingLeaseColumn = Boolean(
+      error
+      && typeof error === "object"
+      && "code" in error
+      && (error as { code?: unknown }).code === "P2022",
+    );
+    try {
+      await prisma.generationJob.updateMany({
+        where: {
+          id: jobId,
+          status: { in: ["queued", "running"] },
+          pendingManualRecovery: false,
+          cancelRequestedAt: null,
+          ...(!missingLeaseColumn
+            ? {
+                OR: [
+                  { executionOwner: null },
+                  { executionLeaseExpiresAt: { lt: now } },
+                ],
+              }
+            : {}),
+        },
+        data: {
+          status: "queued",
+          pendingManualRecovery: true,
+          heartbeatAt: null,
+          currentStage: "queued",
+          currentItemKey: null,
+          currentItemLabel: null,
+          error: "无法确认章节流水线执行所有权，任务已暂停。请检查数据库迁移和连接后再恢复。",
+          finishedAt: null,
+        },
+      });
+    } catch {
+      // 若兼容暂停也无法落库，保留原错误日志，由人工修复数据库后恢复。
+    }
+  }
+
   private schedulePipelineExecution(jobId: string, novelId: string, options: PipelineRunOptions): void {
     if (NovelCorePipelineService.activeJobIds.has(jobId)) {
       return;
     }
     NovelCorePipelineService.activeJobIds.add(jobId);
-    void this.executePipeline(jobId, novelId, options)
+    void withoutExecutionSignal(() => this.executePipeline(jobId, novelId, options))
       .catch(() => {
         // 防止后台任务未处理拒绝导致进程不稳定
       })
@@ -564,426 +673,42 @@ export class NovelCorePipelineService {
       });
   }
 
-  private async executePipeline(jobId: string, novelId: string, options: PipelineRunOptions) {
-    const maxRetries = clampPipelineMaxRetries(options.maxRetries);
-    const qualityThreshold = options.qualityThreshold ?? 75;
-    const existingJob = await prisma.generationJob.findUnique({
-      where: { id: jobId },
-      select: {
-        startedAt: true,
-        completedCount: true,
-        totalCount: true,
-        retryCount: true,
-        payload: true,
-      },
-    });
-    const persistedPayload = this.parsePipelinePayload(existingJob?.payload);
-    const runtimePayload: PipelinePayload = {
-      provider: persistedPayload.provider ?? options.provider ?? "deepseek",
-      model: persistedPayload.model ?? options.model ?? "",
-      temperature: persistedPayload.temperature ?? options.temperature ?? 0.8,
-      controlPolicy: persistedPayload.controlPolicy ?? options.controlPolicy,
-      workflowTaskId: persistedPayload.workflowTaskId ?? options.workflowTaskId,
-      taskStyleProfileId: persistedPayload.taskStyleProfileId ?? options.taskStyleProfileId,
-      maxRetries: clampPipelineMaxRetries(persistedPayload.maxRetries ?? options.maxRetries),
-      runMode: persistedPayload.runMode ?? options.runMode ?? "fast",
-      autoReview: persistedPayload.autoReview ?? options.autoReview ?? true,
-      autoRepair: persistedPayload.autoRepair ?? options.autoRepair ?? true,
-      skipCompleted: persistedPayload.skipCompleted ?? options.skipCompleted ?? true,
-      qualityThreshold: persistedPayload.qualityThreshold ?? options.qualityThreshold,
-      repairMode: persistedPayload.repairMode ?? options.repairMode ?? "light_repair",
-      artifactSyncMode: persistedPayload.artifactSyncMode ?? options.artifactSyncMode ?? "adaptive",
-    };
-    const directorTelemetryTask = runtimePayload.workflowTaskId
-      ? await prisma.novelWorkflowTask.findUnique({
-        where: { id: runtimePayload.workflowTaskId },
-        select: {
-          lane: true,
-          directorRun: {
-            select: { id: true },
-          },
-        },
-      }).catch(() => null)
-      : null;
-    const shouldRecordDirectorTelemetry = directorTelemetryTask?.lane === "auto_director";
-    let totalRetryCount = Math.max(existingJob?.retryCount ?? 0, 0);
-    const qualityAlertDetails = [...(persistedPayload.qualityAlertDetails ?? [])];
-    const replanAlertDetails = [...(persistedPayload.replanAlertDetails ?? [])];
-    const recoverableRepairDetails = [...(persistedPayload.recoverableRepairDetails ?? [])];
-
+  private async executePipeline(jobId: string, novelId: string, options: PipelineRunOptions): Promise<void> {
+    const ownerId = `pipeline:${process.pid}:${crypto.randomUUID()}`;
+    let claimed = false;
     try {
-      await runWithLlmUsageTracking({
-        generationJobId: jobId,
-        workflowTaskId: runtimePayload.workflowTaskId,
-        directorTelemetry: shouldRecordDirectorTelemetry,
-        novelId: shouldRecordDirectorTelemetry ? novelId : null,
-        directorRunId: shouldRecordDirectorTelemetry
-          ? directorTelemetryTask?.directorRun?.id ?? runtimePayload.workflowTaskId ?? null
-          : null,
-      }, async () => {
-        await this.updateJobSafe(jobId, {
-          status: "running",
-          pendingManualRecovery: false,
-          startedAt: existingJob?.startedAt ?? new Date(),
-          heartbeatAt: new Date(),
-          currentStage: "generating_chapters",
-        });
-        logPipelineInfo("任务开始执行", {
-          jobId,
-          novelId,
-          range: `${options.startOrder}-${options.endOrder}`,
-          maxRetries,
-        });
-
-        const [novel, chapters] = await Promise.all([
-          prisma.novel.findUnique({ where: { id: novelId } }),
-          prisma.chapter.findMany({
-            where: {
-              novelId,
-              order: { gte: options.startOrder, lte: options.endOrder },
-              ...(options.skipCompleted
-                ? buildSkipCompletedChapterWhere()
-                : {}),
-            },
-            orderBy: { order: "asc" },
-          }),
-        ]);
-        if (!novel || chapters.length === 0) {
-          throw new Error("任务执行失败：小说或章节不存在");
-        }
-
-        logPipelineInfo("任务加载完成", {
-          jobId,
-          novelId,
-          title: novel.title,
-          chapterCount: chapters.length,
-        });
-
-        const totalCount = Math.max(existingJob?.totalCount ?? 0, chapters.length, 1);
-        const storedCompleted = Math.min(Math.max(existingJob?.completedCount ?? 0, 0), totalCount);
-        const filteredCompletedCount = runtimePayload.skipCompleted
-          ? Math.max(0, totalCount - chapters.length)
-          : 0;
-        const remainingStartIndex = Math.min(
-          Math.max(0, storedCompleted - filteredCompletedCount),
-          chapters.length,
-        );
-        let completed = storedCompleted;
-        const chaptersToProcess = chapters.slice(remainingStartIndex);
-
-        // Phase 3：JIT 预取服务（N+1 章执行预取）
-        const prefetchVolumeService = new NovelVolumeService();
-        const prefetchJITService = new ChapterPlanJITService({
-          ensureChapterExecutionContract: (nId, cId, opts) =>
-            prefetchVolumeService.ensureChapterExecutionContract(nId, cId, opts),
-        });
-        const isAutopilotMode = runtimePayload.controlPolicy?.advanceMode === "full_book_autopilot";
-
-        for (let chapterIndex = 0; chapterIndex < chaptersToProcess.length; chapterIndex++) {
-          const chapter = chaptersToProcess[chapterIndex];
-          await this.ensurePipelineNotCancelled(jobId);
-
-          let final = { score: normalizeScore({}), issues: [] as ReviewIssue[] };
-          let shouldStopAfterCurrentChapter = false;
-          const currentItemLabel = buildPipelineCurrentItemLabel({
-            completedCount: completed,
-            totalCount,
-            chapterOrder: chapter.order,
-            title: chapter.title,
-          });
-          let activeStage: PipelineActiveStage = "generating_chapters";
-          const applyChapterStage = async (stage: PipelineActiveStage) => {
-            activeStage = stage;
-            await this.updateJobSafe(jobId, {
-              heartbeatAt: new Date(),
-              currentStage: stage,
-              currentItemKey: chapter.id,
-              currentItemLabel,
-              progress: buildPipelineStageProgress({
-                completedCount: completed,
-                totalCount,
-                stage,
-              }),
-            });
-          };
-
-          await applyChapterStage("generating_chapters");
-          logPipelineInfo("开始处理章节", {
-            jobId,
-            chapterId: chapter.id,
-            order: chapter.order,
-            hasDraft: Boolean((chapter.content ?? "").trim()),
-          });
-
-          const heartbeatTimer = setInterval(() => {
-            void this.updateJobSafe(jobId, {
-              heartbeatAt: new Date(),
-              currentStage: activeStage,
-              currentItemKey: chapter.id,
-              currentItemLabel,
-              progress: buildPipelineStageProgress({
-                completedCount: completed,
-                totalCount,
-                stage: activeStage,
-              }),
-            });
-          }, PIPELINE_HEARTBEAT_INTERVAL_MS);
-          heartbeatTimer.unref?.();
-
-          const chapterResult = await this.chapterRuntimeCoordinator.runPipelineChapter(
-            novelId,
-            chapter.id,
-            {
-              provider: runtimePayload.provider,
-              model: runtimePayload.model,
-              temperature: runtimePayload.temperature,
-              taskStyleProfileId: runtimePayload.taskStyleProfileId,
-              controlPolicy: runtimePayload.controlPolicy,
-              maxRetries,
-              autoReview: runtimePayload.autoReview,
-              autoRepair: runtimePayload.autoRepair,
-              qualityThreshold,
-              repairMode: runtimePayload.repairMode,
-              artifactSyncMode: runtimePayload.artifactSyncMode,
-            },
-            {
-              onCheckCancelled: () => this.ensurePipelineNotCancelled(jobId),
-              onStageChange: async (stage) => {
-                await applyChapterStage(stage);
-              },
-              onEmptyContent: async (event) => {
-                const detail = buildEmptyChapterDetail(chapter);
-                const meta = {
-                  jobId,
-                  workflowTaskId: runtimePayload.workflowTaskId,
-                  novelId,
-                  chapterId: chapter.id,
-                  chapterOrder: chapter.order,
-                  provider: runtimePayload.provider,
-                  model: runtimePayload.model,
-                  runMode: runtimePayload.runMode,
-                  emptyAttempt: event.attempt,
-                  willRetry: event.willRetry,
-                  contentLength: event.contentLength,
-                  rawContentLength: event.rawContentLength,
-                  source: event.error.details.source,
-                };
-                if (event.willRetry) {
-                  logPipelineWarn("章节生成未返回正文，正在重试当前章", meta);
-                  return;
-                }
-                if (!qualityAlertDetails.includes(detail)) {
-                  qualityAlertDetails.push(detail);
-                }
-                logPipelineError("章节生成连续未返回正文，已暂停流水线", meta);
-              },
-            },
-          ).finally(() => {
-            clearInterval(heartbeatTimer);
-          });
-
-          totalRetryCount += chapterResult.retryCountUsed;
-          final = { score: chapterResult.score, issues: chapterResult.issues };
-          if (chapterResult.recoverableRepairFailure) {
-            recoverableRepairDetails.push(
-              `第${chapter.order}章需要后续修复：${chapterResult.recoverableRepairFailure.message}`,
-            );
-            logPipelineWarn("章节局部修复未安全应用，已记录并继续后续章节", {
-              jobId,
-              order: chapter.order,
-              reason: chapterResult.recoverableRepairFailure.message,
-              failureTypes: chapterResult.recoverableRepairFailure.failureTypes,
-            });
-          }
-          if (chapterResult.reviewExecuted) {
-            await createQualityReport(novelId, chapter.id, final.score, final.issues);
-            await chapterQualityLoopService.recordAssessment({
-              novelId,
-              chapterId: chapter.id,
-              chapterOrder: chapter.order,
-              score: final.score,
-              issues: final.issues,
-              runtimePackage: chapterResult.runtimePackage,
-              source: chapterResult.retryCountUsed > 0 ? "repair_recheck" : "pipeline_review",
-              terminalAction: chapterResult.pass ? null : "defer_and_continue",
-              taskId: runtimePayload.workflowTaskId,
-              qualityDebtAttribution: chapterResult.qualityDebtAttribution ?? null,
-            }).catch((error) => {
-              logPipelineError("记录章节质量闭环状态失败", {
-                jobId,
-                novelId,
-                chapterId: chapter.id,
-                error: error instanceof Error ? error.message : String(error),
-              });
-            });
-          }
-
-          if (chapterResult.reviewExecuted && !chapterResult.pass) {
-            qualityAlertDetails.push(
-              `第${chapter.order}章（coherence=${final.score.coherence}, repetition=${final.score.repetition}, engagement=${final.score.engagement}）`,
-            );
-            logPipelineWarn("章节最终未达标", {
-              jobId,
-              order: chapter.order,
-              score: final.score,
-            });
-          }
-
-          const replanRecommendation = chapterResult.runtimePackage?.replanRecommendation;
-          if (replanRecommendation?.recommended) {
-            const impactedOrders = replanRecommendation.affectedChapterOrders?.length
-              ? `影响章节=${replanRecommendation.affectedChapterOrders.join(",")}`
-              : `锚点章节=${replanRecommendation.anchorChapterOrder ?? chapter.order}`;
-            const detail = `第${chapter.order}章${replanRecommendation.action === "stop_for_replan" ? "需要重规划" : "建议局部处理"}（${impactedOrders}；原因=${replanRecommendation.triggerReason ?? replanRecommendation.reason}）`;
-            if (replanRecommendation.action === "stop_for_replan") {
-              replanAlertDetails.push(detail);
-              shouldStopAfterCurrentChapter = true;
-            } else if (!qualityAlertDetails.includes(detail)) {
-              qualityAlertDetails.push(detail);
-            }
-          }
-
-          // Phase 3：N+1 章 JIT 预取
-          // 当前章 finalize 完成后（factLedger 已写入），后台触发下一章的 task sheet 生成。
-          // fire-and-forget：预取失败不影响当前流水线，下一章正式组装时会重试。
-          const nextChapter = chaptersToProcess[chapterIndex + 1];
-          if (nextChapter && isAutopilotMode) {
-            void prefetchJITService.ensureExecutionReady(novelId, nextChapter.id).catch((error) => {
-              logPipelineInfo("N+1 JIT 预取失败（非阻断，下一章将在组装时重试）", {
-                jobId,
-                nextChapterId: nextChapter.id,
-                nextChapterOrder: nextChapter.order,
-                error: error instanceof Error ? error.message : String(error),
-              });
-            });
-          }
-
-          completed += 1;
-          await this.updateJobSafe(jobId, {
-            completedCount: completed,
-            progress: Number((completed / totalCount).toFixed(4)),
-            retryCount: totalRetryCount,
-            heartbeatAt: new Date(),
-            payload: this.stringifyPipelinePayload({
-              ...runtimePayload,
-              qualityAlertDetails,
-              replanAlertDetails,
-              recoverableRepairDetails,
-            }),
-          });
-          logPipelineInfo("任务进度更新", {
-            jobId,
-            completed,
-            total: totalCount,
-            progress: Number((completed / totalCount).toFixed(4)),
-            retryCount: totalRetryCount,
-          });
-          if (shouldStopAfterCurrentChapter) {
-            logPipelineWarn("章节触发重规划，已停止后续章节流水线", {
-              jobId,
-              order: chapter.order,
-              remaining: Math.max(0, totalCount - completed),
-            });
-            break;
-          }
-        }
-
-        const finalStatus: "succeeded" = "succeeded";
-        await this.updateJobSafe(jobId, {
-          heartbeatAt: new Date(),
-          currentStage: "finalizing",
-          currentItemKey: null,
-          currentItemLabel: "正在收尾章节流水线任务",
-          progress: buildPipelineStageProgress({
-            completedCount: completed,
-            totalCount,
-            stage: "finalizing",
-          }),
-        });
-        await this.updateJobSafe(jobId, {
-          status: finalStatus,
-          error: null,
-          heartbeatAt: null,
-          currentStage: null,
-          currentItemKey: null,
-          currentItemLabel: null,
-          cancelRequestedAt: null,
-          finishedAt: new Date(),
-          payload: this.stringifyPipelinePayload({
-            ...runtimePayload,
-            qualityAlertDetails,
-            replanAlertDetails,
-            recoverableRepairDetails,
-          }),
-        });
-        logPipelineInfo("任务执行结束", {
-          jobId,
-          status: finalStatus,
-          qualityAlertCount: qualityAlertDetails.length,
-        });
-        void novelEventBus.emit({
-          type: "pipeline:completed",
-          payload: { novelId, jobId, status: finalStatus },
-        }).catch(() => {});
+      claimed = await this.pipelineExecutionLeases.claim({
+        jobId,
+        ownerId,
+        leaseMs: PIPELINE_EXECUTION_LEASE_MS,
       });
     } catch (error) {
-      if (error instanceof Error && error.message === "PIPELINE_CANCELLED") {
-        await this.updateJobSafe(jobId, {
-          status: "cancelled",
-          heartbeatAt: null,
-          currentStage: null,
-          currentItemKey: null,
-          currentItemLabel: null,
-          cancelRequestedAt: null,
-          finishedAt: new Date(),
-          payload: this.stringifyPipelinePayload({
-            ...runtimePayload,
-            qualityAlertDetails,
-            replanAlertDetails,
-            recoverableRepairDetails,
-          }),
-        });
-        void novelEventBus.emit({
-          type: "pipeline:completed",
-          payload: { novelId, jobId, status: "cancelled" },
-        }).catch(() => {});
-        return;
-      }
-
-      const message = error instanceof Error ? error.message : "流水线执行失败";
-      if (isChapterEmptyContentError(error)) {
-        logPipelineError("任务因章节空正文失败", {
-          jobId,
-          novelId,
-          provider: runtimePayload.provider,
-          model: runtimePayload.model,
-          runMode: runtimePayload.runMode,
-          workflowTaskId: runtimePayload.workflowTaskId,
-          source: error.details.source,
-          contentLength: error.details.trimmedLength,
-          rawContentLength: error.details.rawLength,
-        });
-      }
-      await this.updateJobSafe(jobId, {
-        status: "failed",
-        error: message,
-        finishedAt: new Date(),
-        payload: this.stringifyPipelinePayload({
-          ...runtimePayload,
-          qualityAlertDetails,
-          replanAlertDetails,
-          recoverableRepairDetails,
-        }),
-      });
-      logPipelineError("任务执行异常", {
+      const message = "无法确认章节流水线执行所有权，任务已暂停。请检查数据库迁移和连接后再恢复。";
+      await this.pauseForExecutionLeaseFailure(jobId, error);
+      logPipelineWarn(message, {
         jobId,
         novelId,
-        message,
+        error: error instanceof Error ? error.message : String(error),
       });
-      void novelEventBus.emit({
-        type: "pipeline:completed",
-        payload: { novelId, jobId, status: "failed" },
-      }).catch(() => {});
+      return;
+    }
+    if (!claimed) {
+      logPipelineInfo("任务已有执行者，跳过重复调度", { jobId, novelId });
+      return;
+    }
+    const renewalTimer = setInterval(() => {
+      void this.pipelineExecutionLeases.renew({
+        jobId,
+        ownerId,
+        leaseMs: PIPELINE_EXECUTION_LEASE_MS,
+      }).catch(() => false);
+    }, PIPELINE_EXECUTION_RENEW_INTERVAL_MS);
+    renewalTimer.unref?.();
+    try {
+      await this.pipelineExecutor.execute(jobId, novelId, options, ownerId);
+    } finally {
+      clearInterval(renewalTimer);
+      await this.pipelineExecutionLeases.release(jobId, ownerId).catch(() => false);
     }
   }
 }

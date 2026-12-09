@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type Dispatch, type SetStateAction } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { buildVolumeCountGuidance } from "@ai-novel/shared/types/volumePlanning";
+import { buildVolumeCountGuidance, isInitializationPlaceholderVolumeWorkspace } from "@ai-novel/shared/types/volumePlanning";
 import type {
   VolumeBeatSheet,
   VolumeCountGuidance,
@@ -27,6 +27,7 @@ import {
   buildChapterDetailBatchConfirmationMessage,
   resolveChapterDetailBatch,
   runChapterDetailBatchGeneration,
+  type ChapterDetailBatchFailure,
 } from "./useNovelVolumePlanning.chapterDetail";
 import {
   startBeatSheetGenerationAction,
@@ -112,8 +113,13 @@ export function useNovelVolumePlanning({
     [normalizedSavedVolumes, normalizedVolumeDraft],
   );
   const readiness = useMemo(
-    () => buildVolumePlanningReadiness({ volumes: normalizedVolumeDraft, strategyPlan, beatSheets }),
-    [beatSheets, normalizedVolumeDraft, strategyPlan],
+    () => buildVolumePlanningReadiness({
+      volumes: normalizedVolumeDraft,
+      strategyPlan,
+      critiqueReport,
+      beatSheets,
+    }),
+    [beatSheets, critiqueReport, normalizedVolumeDraft, strategyPlan],
   );
   const currentChapterCount = useMemo(
     () => normalizedVolumeDraft.reduce((sum, volume) => sum + volume.chapters.length, 0),
@@ -123,15 +129,15 @@ export function useNovelVolumePlanning({
   const [customVolumeCountInput, setCustomVolumeCountInput] = useState("");
   const [userPreferredVolumeCount, setUserPreferredVolumeCount] = useState<number | null>(null);
   const [forceSystemRecommendedVolumeCount, setForceSystemRecommendedVolumeCount] = useState(false);
-  const volumeCountGuidance = useMemo<VolumeCountGuidance>(
-    () => buildVolumeCountGuidance({
+  const volumeCountGuidance = useMemo<VolumeCountGuidance>(() => {
+    const draftIsInitializationPlaceholder = isInitializationPlaceholderVolumeWorkspace(normalizedVolumeDraft);
+    return buildVolumeCountGuidance({
       chapterBudget: Math.max(estimatedChapterCount ?? 0, currentChapterCount, 12),
-      existingVolumeCount: normalizedVolumeDraft.length,
-      respectExistingVolumeCount: !forceSystemRecommendedVolumeCount && normalizedVolumeDraft.length > 0,
+      existingVolumeCount: draftIsInitializationPlaceholder ? 0 : normalizedVolumeDraft.length,
+      respectExistingVolumeCount: !draftIsInitializationPlaceholder && !forceSystemRecommendedVolumeCount && normalizedVolumeDraft.length > 0,
       userPreferredVolumeCount,
-    }),
-    [currentChapterCount, estimatedChapterCount, forceSystemRecommendedVolumeCount, normalizedVolumeDraft.length, userPreferredVolumeCount],
-  );
+    });
+  }, [currentChapterCount, estimatedChapterCount, forceSystemRecommendedVolumeCount, normalizedVolumeDraft, userPreferredVolumeCount]);
 
   useEffect(() => {
     if (userPreferredVolumeCount != null) {
@@ -166,6 +172,7 @@ export function useNovelVolumePlanning({
   const [isGeneratingChapterDetailBundle, setIsGeneratingChapterDetailBundle] = useState(false);
   const [bundleGeneratingChapterId, setBundleGeneratingChapterId] = useState("");
   const [bundleGeneratingMode, setBundleGeneratingMode] = useState<ChapterDetailMode | "">("");
+  const [chapterDetailFailure, setChapterDetailFailure] = useState<ChapterDetailBatchFailure | null>(null);
 
   const generateMutation = useVolumeGenerationMutation({
     novelId,
@@ -286,6 +293,32 @@ export function useNovelVolumePlanning({
     });
   };
 
+  const runChapterDetailBundleGeneration = (
+    targetVolumeId: string,
+    label: string,
+    targets: ChapterDetailBatchFailure["targets"],
+  ) => {
+    void runChapterDetailBatchGeneration({
+      initialDraft: normalizedVolumeDraft,
+      label,
+      targetVolumeId,
+      targets,
+      setIsGenerating: setIsGeneratingChapterDetailBundle,
+      setCurrentChapterId: setBundleGeneratingChapterId,
+      setCurrentMode: setBundleGeneratingMode,
+      setFailure: setChapterDetailFailure,
+      setStructuredMessage,
+      generateChapterDetail: (payload) => generateMutation.mutateAsync({
+        scope: "chapter_detail",
+        targetVolumeId: payload.targetVolumeId,
+        targetChapterId: payload.targetChapterId,
+        detailMode: payload.detailMode,
+        draftVolumesOverride: payload.draftVolumesOverride,
+        suppressSuccessMessage: payload.suppressSuccessMessage,
+      }),
+    });
+  };
+
   const startChapterDetailBundleGeneration = (
     volumeId: string,
     request: ChapterDetailBundleRequest,
@@ -312,24 +345,18 @@ export function useNovelVolumePlanning({
       return;
     }
 
-    void runChapterDetailBatchGeneration({
-      initialDraft: normalizedVolumeDraft,
-      label: batch.label,
-      targetVolumeId: volumeId,
-      targets: batch.targets,
-      setIsGenerating: setIsGeneratingChapterDetailBundle,
-      setCurrentChapterId: setBundleGeneratingChapterId,
-      setCurrentMode: setBundleGeneratingMode,
-      setStructuredMessage,
-      generateChapterDetail: (payload) => generateMutation.mutateAsync({
-        scope: "chapter_detail",
-        targetVolumeId: payload.targetVolumeId,
-        targetChapterId: payload.targetChapterId,
-        detailMode: payload.detailMode,
-        draftVolumesOverride: payload.draftVolumesOverride,
-        suppressSuccessMessage: payload.suppressSuccessMessage,
-      }),
-    });
+    runChapterDetailBundleGeneration(volumeId, batch.label, batch.targets);
+  };
+
+  const retryFailedChapterDetail = () => {
+    if (!chapterDetailFailure) {
+      return;
+    }
+    runChapterDetailBundleGeneration(
+      chapterDetailFailure.targetVolumeId,
+      `从第${chapterDetailFailure.chapterOrder}章继续`,
+      chapterDetailFailure.targets,
+    );
   };
 
   const handleVolumeFieldChange = (
@@ -387,8 +414,11 @@ export function useNovelVolumePlanning({
     chapterId: string,
     field: keyof Pick<VolumePlan["chapters"][number], "conflictLevel" | "revealLevel" | "targetWordCount">,
     value: number | null,
+    options: {
+      conflictLevelSource?: VolumePlan["chapters"][number]["conflictLevelSource"];
+    } = {},
   ) => {
-    updateVolumeDraft((prev) => updateChapterNumberFieldDraft(prev, volumeId, chapterId, field, value), {
+    updateVolumeDraft((prev) => updateChapterNumberFieldDraft(prev, volumeId, chapterId, field, value, options), {
       clearRebalanceDecisions: true,
     });
   };
@@ -481,6 +511,7 @@ export function useNovelVolumePlanning({
     isGeneratingSkeleton: generateMutation.isPending && (generateMutation.variables?.scope === "skeleton" || generateMutation.variables?.scope === "book"),
     isGeneratingBeatSheet: generateMutation.isPending && generateMutation.variables?.scope === "beat_sheet",
     isGeneratingChapterList: generateMutation.isPending && (generateMutation.variables?.scope === "chapter_list" || generateMutation.variables?.scope === "volume"),
+    chapterListProgress: generateMutation.chapterListProgress,
     generatingChapterListVolumeId,
     generatingChapterListBeatKey,
     generatingChapterListMode,
@@ -488,6 +519,7 @@ export function useNovelVolumePlanning({
     isGeneratingChapterDetailBundle,
     generatingChapterDetailMode,
     generatingChapterDetailChapterId,
+    chapterDetailFailure,
     startStrategyGeneration,
     startStrategyCritique,
     startSkeletonGeneration,
@@ -495,6 +527,7 @@ export function useNovelVolumePlanning({
     startChapterListGeneration,
     startChapterDetailGeneration,
     startChapterDetailBundleGeneration,
+    retryFailedChapterDetail,
     handleVolumeFieldChange,
     handleOpenPayoffsChange,
     handleAddVolume,

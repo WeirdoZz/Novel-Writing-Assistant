@@ -1,10 +1,15 @@
 import type { NovelExportFormat, NovelExportScope } from "@ai-novel/shared/types/novelExport";
+import {exportVersion} from "./finalReview/approvedManuscript";
+import {projectBookCompletion} from "../../services/novel/production/completion";
+import { buildChapterArchive } from "./infrastructure/chapterArchive";
 import { prisma } from "../../db/prisma";
 import { AppError } from "../../middleware/errorHandler";
+import { KnowledgeService } from "../../services/knowledge/KnowledgeService";
 import { getSharedNovelServices } from "../../services/novel/application/sharedNovelServices";
 import { StoryMacroPlanService } from "../../services/novel/storyMacro/StoryMacroPlanService";
 import {
   buildExportTimestamp,
+  buildNovelTxtExport,
   buildMarkdownExportContent,
   buildScopedNovelExportPayload,
   buildTxtContent,
@@ -20,25 +25,38 @@ import {
   mapPipelineJob,
 } from "./novelExport.mappers";
 import type { NovelExportBundle } from "./novelExport.types";
+import { readActiveManuscriptChapters } from "../novel/manuscript/application/ManuscriptIsolation";
 
 export class NovelExportService {
   private readonly novelService = getSharedNovelServices();
   private readonly storyMacroPlanService = new StoryMacroPlanService();
+  private readonly knowledgeService = new KnowledgeService();
 
-  private buildFileName(title: string, scope: NovelExportScope, format: Exclude<NovelExportFormat, "txt">): string {
+  private buildFileName(title: string, scope: NovelExportScope, format: Exclude<NovelExportFormat, "txt" | "zip">): string {
     const extension = format === "markdown" ? "md" : "json";
     const suffix = scope === "full" ? "" : `-${scope}`;
     return `${safeFileNamePart(title)}${suffix}-${buildExportTimestamp()}.${extension}`;
   }
 
-  private async getTxtNovelRecord(novelId: string): Promise<NovelTxtRecord> {
+  private async getTxtNovelRecord(novelId: string, checkFinalApproval = false): Promise<NovelTxtRecord> {
     const novel = await prisma.novel.findUnique({
       where: { id: novelId },
       select: {
         title: true,
         description: true,
+        narrativeForm: true,
+        directorVersion: true,
+        directorEpoch: true,
+        estimatedChapterCount: true,
+        manuscriptProject: {select: {id: true}},
+        finalReviewApproval: {select: {confirmedVersion: true}},
+        shortStorySegments: {
+          select: { order: true, content: true },
+          orderBy: { order: "asc" },
+        },
         chapters: {
           select: {
+            id: true, generationState: true, chapterStatus: true, riskFlags: true,
             order: true,
             title: true,
             content: true,
@@ -54,7 +72,38 @@ export class NovelExportService {
       throw new AppError("小说不存在。", 404);
     }
 
-    return novel;
+    let confirmedManuscript = false;
+    if (checkFinalApproval && novel.narrativeForm === "long_novel" && !novel.manuscriptProject
+      && novel.directorVersion !== "v1" && novel.estimatedChapterCount) {
+      const isDirectorBook = novel.directorVersion === "v2"
+        || await prisma.directorNextRun.findFirst({where: {novelId}, select: {id: true}});
+      const completion = isDirectorBook && projectBookCompletion({
+        target: novel.estimatedChapterCount, chapters: novel.chapters, activity: null,
+      });
+      if (completion && completion.status === "completed") {
+        const version = exportVersion({
+          novelId, epoch: novel.directorEpoch, title: novel.title, description: novel.description, target: completion.targetChapters,
+        }, novel.chapters);
+        if (novel.finalReviewApproval?.confirmedVersion !== version) {
+          throw new AppError("请在导演台确认完稿检查，再导出全书。", 409, {
+            sourceRoute: `/lab/director/${encodeURIComponent(novelId)}?delivery=review`, sourceActionLabel: "打开完稿检查",
+          });
+        }
+        confirmedManuscript = true;
+      }
+    }
+    const activeChapters = novel.manuscriptProject ? await readActiveManuscriptChapters(prisma as never, novelId) : null;
+    return {
+      title: novel.title,
+      description: novel.description,
+      confirmedManuscript,
+      narrativeForm: novel.narrativeForm,
+      shortStoryContent: novel.shortStorySegments
+        .map((segment) => segment.content.trim())
+        .filter(Boolean)
+        .join("\n\n"),
+      chapters: activeChapters ?? novel.chapters,
+    };
   }
 
   private async buildExportBundle(novelId: string): Promise<NovelExportBundle> {
@@ -63,6 +112,11 @@ export class NovelExportService {
       throw new AppError("小说不存在。", 404);
     }
     const novel = mapExportNovelDetail(rawNovel);
+    const activeChapters = await readActiveManuscriptChapters(prisma as never, novelId);
+    if (activeChapters) {
+      const summaries = new Map((novel.chapters ?? []).map(chapter => [chapter.id, chapter.chapterSummary]));
+      novel.chapters = activeChapters.map(chapter => ({...chapter, createdAt: chapter.createdAt.toISOString(), updatedAt: chapter.updatedAt.toISOString(), chapterSummary: summaries.get(chapter.id) ?? null}));
+    }
 
     const chapterMetaById = new Map(
       (novel.chapters ?? []).map((chapter) => [
@@ -190,21 +244,42 @@ export class NovelExportService {
     };
   }
 
+  /** A read-only copy of saved prose, independent of AI credentials and final approval. */
+  async buildSavedDraftExport(novelId: string): Promise<NovelExportResult> {
+    const novel = await this.getTxtNovelRecord(novelId);
+    const result = buildNovelTxtExport({
+      ...novel,
+      chapters: novel.chapters.filter((chapter) => Boolean(chapter.content?.trim())),
+    });
+    return {
+      ...result,
+      fileName: `${safeFileNamePart(novel.title)}-已保存正文备份-${buildExportTimestamp()}.txt`,
+      content: "【已保存正文备份】\n本文件包含导出时已保存的正文，尚未作为全书确认稿交付。\n\n" + result.content,
+    };
+  }
+
   async buildExportContent(
     novelId: string,
     format: NovelExportFormat,
     scope: NovelExportScope = "full",
   ): Promise<NovelExportResult> {
+    if (format === "zip") {
+      if (scope !== "full") {
+        throw new AppError("ZIP 导出仅支持整本书分章正文导出。", 400);
+      }
+      const novel = await this.getTxtNovelRecord(novelId,true);
+      return {
+        fileName: `${safeFileNamePart(novel.title)}-${buildExportTimestamp()}.zip`,
+        contentType: "application/zip",
+        content: await buildChapterArchive(novel),
+      };
+    }
     if (format === "txt") {
       if (scope !== "full") {
         throw new AppError("TXT 导出仅支持整本书正文导出。", 400);
       }
-      const novel = await this.getTxtNovelRecord(novelId);
-      return {
-        fileName: `${safeFileNamePart(novel.title)}-${buildExportTimestamp()}.txt`,
-        contentType: "text/plain; charset=utf-8",
-        content: buildTxtContent(novel),
-      };
+      const novel = await this.getTxtNovelRecord(novelId,true);
+      return buildNovelTxtExport(novel);
     }
 
     const bundle = await this.buildExportBundle(novelId);
@@ -221,6 +296,22 @@ export class NovelExportService {
       contentType: "text/markdown; charset=utf-8",
       content: buildMarkdownExportContent(bundle, scope),
     };
+  }
+
+  async exportAsKnowledgeDocument(novelId: string) {
+    const novel = await this.getTxtNovelRecord(novelId);
+    const hasChapterContent = novel.narrativeForm === "short_story"
+      ? Boolean(novel.shortStoryContent?.trim())
+      : novel.chapters.some((chapter) => (chapter.content ?? "").trim().length > 0);
+    if (!hasChapterContent) {
+      throw new AppError("当前小说还没有可诊断的章节正文。", 400);
+    }
+
+    return this.knowledgeService.createDocument({
+      title: `${novel.title}（诊断稿）`,
+      fileName: `${safeFileNamePart(novel.title)}-diagnosis-${buildExportTimestamp()}.txt`,
+      content: buildTxtContent(novel),
+    });
   }
 }
 

@@ -16,6 +16,7 @@ const styleEngineSeedService = require("../dist/services/styleEngine/StyleEngine
 const promptRunner = require("../dist/prompting/core/promptRunner.js");
 const { KnowledgeService } = require("../dist/services/knowledge/KnowledgeService.js");
 const { taskCenterService } = require("../dist/services/task/TaskCenterService.js");
+const { stubDatabaseMethod } = require("./legacyDirector/databasePorts.js");
 
 function listen(server) {
   return new Promise((resolve) => {
@@ -106,18 +107,22 @@ test("StyleCompiler changes anti-ai tone by weight", () => {
   const strong = compiler.compile({ ...baseInput, weight: 0.9 });
   const medium = compiler.compile({ ...baseInput, weight: 0.5 });
 
-  assert.match(strong.antiAi, /Forbidden:/);
-  assert.match(strong.antiAi, /forbid: 直接解释人物心理/);
-  assert.match(medium.antiAi, /avoid: 直接解释人物心理/);
+  assert.match(strong.antiAi, /严禁表达：/);
+  assert.match(strong.antiAi, /严禁：直接解释人物心理/);
+  assert.match(medium.antiAi, /注意规避：直接解释人物心理/);
 });
 
-test("StyleCompiler emits layered binding context and section-level strength", () => {
+test("StyleCompiler emits layered binding context, Chinese rules, voice exemplars, and contrast pairs", () => {
   const compiler = new StyleCompiler();
   const compiled = compiler.compile({
     styleProfile: {
-      narrativeRules: { summary: "动作先行" },
-      characterRules: { emotionExpression: "克制外露" },
-      languageRules: {},
+      narrativeRules: { summary: "动作先行", progressionMode: "goal_driven" },
+      characterRules: { emotionExpression: "subtext" },
+      languageRules: {
+        register: "colloquial",
+        voiceExemplars: ["他把茶杯搁下，杯底磕出一声响。“说完了？”"],
+        contrastPairs: [{ aiPattern: "他感到十分委屈", preferred: "他捏紧纸杯，把话咽了回去" }],
+      },
       rhythmRules: {},
     },
     antiAiRules: [buildRule("rule-2")],
@@ -147,10 +152,16 @@ test("StyleCompiler emits layered binding context and section-level strength", (
     },
   });
 
-  assert.match(compiled.context, /Style source stack:/);
-  assert.match(compiled.context, /Task -> 临时任务覆盖/);
-  assert.match(compiled.style, /narrative\.summary: must keep 动作先行/);
-  assert.match(compiled.character, /character\.emotionExpression: keep when natural 克制外露/);
+  assert.match(compiled.context, /写法生效层级/);
+  assert.match(compiled.context, /本次任务写法：临时任务覆盖/);
+  assert.match(compiled.style, /整体推进：严格保持「动作先行」/);
+  assert.match(compiled.style, /推进方式：\[参考结构\] 自然保持「目标驱动推进」/);
+  assert.match(compiled.style, /语感示范样本/);
+  assert.match(compiled.style, /示例1：他把茶杯搁下/);
+  assert.match(compiled.style, /去 AI 腔表达对比/);
+  assert.match(compiled.style, /避免：他感到十分委屈 -> 改用：他捏紧纸杯/);
+  assert.doesNotMatch(compiled.style, /voiceExemplars|contrastPairs|\[object Object\]/);
+  assert.match(compiled.character, /情绪外显方式：自然保持「通过停顿、回避和言外之意外露」/);
 });
 
 test("StyleBindingService uses explicit global anti-ai baseline flag", async () => {
@@ -219,6 +230,25 @@ test("StyleBindingService keeps style-bound anti-ai rules outside global baselin
   }
 });
 
+test("automatically bound reference styles compile rules without source prose or examples", async (t) => {
+  t.mock.method(styleEngineSeedService, "ensureStyleEngineSeedData", async () => ({}));
+  stubDatabaseMethod(t, prisma.antiAiRule, "findMany", async () => []);
+  stubDatabaseMethod(t, prisma.novel, "findUnique", async () => ({ writingLanguage: "zh-CN" }));
+  stubDatabaseMethod(t, prisma.styleBinding, "findMany", async () => [{
+    id: "novel-reference-default:novel-1", styleProfileId: "profile-1", targetType: "novel", targetId: "novel-1",
+    priority: 1, weight: 1, enabled: true, createdAt: new Date(), updatedAt: new Date(),
+    styleProfile: { ...buildStyleProfileRow("profile-1"), sourceType: "from_knowledge_document",
+      sourceContent: "原书正文句子", analysisMarkdown: "拆书摘录", languageRulesJson: JSON.stringify({
+        summary: "以短句加快动作", voiceExemplars: ["原书示范句"],
+        contrastPairs: [{ aiPattern: "原书对比原句", preferred: "改法句子" }],
+      }) },
+  }]);
+  const resolved = await new StyleBindingService().resolveForGeneration({ novelId: "novel-1" });
+  assert.equal(resolved.effectiveStyleProfileId, "profile-1");
+  assert.match(resolved.compiledBlocks.style, /以短句加快动作/);
+  assert.doesNotMatch(JSON.stringify(resolved), /原书正文句子|拆书摘录|原书示范句|原书对比原句/);
+});
+
 test("AntiAiRuleService defaults new custom rules outside global baseline", async () => {
   const originalCreate = prisma.antiAiRule.create;
   let capturedData = null;
@@ -239,6 +269,140 @@ test("AntiAiRuleService defaults new custom rules outside global baseline", asyn
     assert.equal(created.globalBaselineEnabled, false);
   } finally {
     prisma.antiAiRule.create = originalCreate;
+  }
+});
+
+test("StyleProfileService updateProfile preserves explicit manual rule JSON over extracted feature compilation", async () => {
+  const originalEnsure = styleEngineSeedService.ensureStyleEngineSeedData;
+  const originalUpdate = prisma.styleProfile.update;
+  styleEngineSeedService.ensureStyleEngineSeedData = async () => ({});
+
+  let capturedData = null;
+  prisma.styleProfile.update = async (args) => {
+    capturedData = args.data;
+    return {};
+  };
+
+  const service = new StyleProfileService();
+  service.getProfileById = async () => ({
+    ...buildStyleProfileRow("profile-manual-rules"),
+    id: "profile-manual-rules",
+    extractedFeatures: [],
+    antiAiRules: [],
+    tags: [],
+    applicableGenres: [],
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    narrativeRules: JSON.parse(capturedData.narrativeRulesJson),
+    characterRules: JSON.parse(capturedData.characterRulesJson),
+    languageRules: JSON.parse(capturedData.languageRulesJson),
+    rhythmRules: JSON.parse(capturedData.rhythmRulesJson),
+  });
+
+  const explicitNarrativeRules = {
+    summary: "Escalate tension through each new discovery.",
+    progressionMode: "mystery_escalation",
+    sceneUnitPattern: ["detail", "anomaly", "misread", "aftermath", "risk"],
+    multiPov: false,
+    looping: false,
+    endingStyle: "escalating_threat",
+  };
+  const extractedFeatures = [{
+    id: "feature-1",
+    group: "narrative",
+    label: "Escalation chain",
+    description: "Move the scene by chaining discoveries into stronger threats.",
+    evidence: "Each reveal should create a bigger consequence.",
+    importance: 0.8,
+    imitationValue: 0.8,
+    transferability: 0.7,
+    fingerprintRisk: 0.2,
+    enabled: true,
+    selectedDecision: "keep",
+    keepRulePatch: {
+      narrativeRules: {
+        progressionMode: "goal_driven",
+        endingStyle: "hook",
+      },
+    },
+  }];
+
+  try {
+    const updated = await service.updateProfile("profile-manual-rules", {
+      name: "Manual rules win",
+      extractedFeatures,
+      narrativeRules: explicitNarrativeRules,
+      characterRules: {},
+      languageRules: {},
+      rhythmRules: {},
+    });
+
+    assert.deepEqual(JSON.parse(capturedData.narrativeRulesJson), explicitNarrativeRules);
+    assert.deepEqual(updated.narrativeRules, explicitNarrativeRules);
+  } finally {
+    styleEngineSeedService.ensureStyleEngineSeedData = originalEnsure;
+    prisma.styleProfile.update = originalUpdate;
+  }
+});
+
+test("StyleProfileService updateProfile falls back to compiled rules when explicit rule JSON is omitted", async () => {
+  const originalEnsure = styleEngineSeedService.ensureStyleEngineSeedData;
+  const originalUpdate = prisma.styleProfile.update;
+  styleEngineSeedService.ensureStyleEngineSeedData = async () => ({});
+
+  let capturedData = null;
+  prisma.styleProfile.update = async (args) => {
+    capturedData = args.data;
+    return {};
+  };
+
+  const service = new StyleProfileService();
+  service.getProfileById = async () => ({
+    ...buildStyleProfileRow("profile-compiled-rules"),
+    id: "profile-compiled-rules",
+    extractedFeatures: [],
+    antiAiRules: [],
+    tags: [],
+    applicableGenres: [],
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    narrativeRules: JSON.parse(capturedData.narrativeRulesJson),
+    characterRules: JSON.parse(capturedData.characterRulesJson),
+    languageRules: JSON.parse(capturedData.languageRulesJson),
+    rhythmRules: JSON.parse(capturedData.rhythmRulesJson),
+  });
+
+  const extractedFeatures = [{
+    id: "feature-compiled-1",
+    group: "narrative",
+    label: "Goal-driven progression",
+    description: "Keep each scene centered on a clear goal.",
+    evidence: "Characters keep moving toward one explicit target.",
+    importance: 0.8,
+    imitationValue: 0.7,
+    transferability: 0.9,
+    fingerprintRisk: 0.1,
+    enabled: true,
+    selectedDecision: "keep",
+    keepRulePatch: {
+      narrativeRules: {
+        progressionMode: "goal_driven",
+        endingStyle: "hook",
+      },
+    },
+  }];
+
+  try {
+    const updated = await service.updateProfile("profile-compiled-rules", {
+      name: "Compiled rules fallback",
+      extractedFeatures,
+    });
+
+    assert.equal(JSON.parse(capturedData.narrativeRulesJson).progressionMode, "goal_driven");
+    assert.equal(updated.narrativeRules.progressionMode, "goal_driven");
+  } finally {
+    styleEngineSeedService.ensureStyleEngineSeedData = originalEnsure;
+    prisma.styleProfile.update = originalUpdate;
   }
 });
 
@@ -427,6 +591,7 @@ test("StyleDetectionService can test preview anti-ai rules without a style profi
           ruleType: "risk",
           severity: "medium",
           issueCategory: "style_expression",
+          layer: "surface",
           excerpt: "他突然明白了一切。",
           reason: "解释腔偏重。",
           suggestion: "改成动作和对白。",
@@ -465,19 +630,23 @@ test("StyleRewriteService includes preview anti-ai rules in the repair prompt", 
     promptInstruction: "Preview rewrite instruction.",
     rewriteSuggestion: "改成具体动作和对白。",
   })];
-  promptRunner.setPromptRunnerLLMFactoryForTests(async () => ({
-    invoke: async (messages) => {
-      capturedPrompt = messages.map((message) => String(message.content)).join("\n");
-      return { content: "他扶住桌沿，半晌才开口。" };
-    },
-  }));
+  promptRunner.setPromptRunnerStructuredInvokerForTests(async ({ messages }) => {
+    capturedPrompt = messages.map((message) => String(message.content)).join("\n");
+    return { data: capturedPrompt.includes("你是小说写法风险编辑") ? {
+      riskScore: 50, summary: "表达风险", violations: [{ ruleId: "preview-rewrite", ruleName: "解释腔",
+        ruleType: "forbidden", severity: "medium", layer: "surface", excerpt: "他突然明白了一切。",
+        reason: "直接总结", suggestion: "减少解释", canAutoRewrite: true }], canAutoRewrite: true,
+    } : { strategy: "patch_first", summary: "减少解释", requiresFullRewrite: false,
+      patches: [{ id: "p", targetExcerpt: "他突然明白了一切。", replacement: "他明白了。",
+        reason: "删冗余", issueIds: ["style:1"] }] }, repairUsed: false, repairAttempts: 0 };
+  });
 
   try {
     const result = await new StyleRewriteService().rewrite({
       content: "他突然明白了一切。",
       previewAntiAiRuleIds: ["preview-rewrite"],
       issues: [{
-        ruleName: "解释腔",
+        ruleName: "Rule preview-rewrite",
         excerpt: "他突然明白了一切。",
         suggestion: "改成具体动作和对白。",
       }],
@@ -485,10 +654,11 @@ test("StyleRewriteService includes preview anti-ai rules in the repair prompt", 
 
     assert.match(capturedPrompt, /Temporary anti-AI test rules/);
     assert.match(capturedPrompt, /Preview rewrite instruction/);
-    assert.equal(result.content, "他扶住桌沿，半晌才开口。");
+    assert.equal(result.content, "他突然明白了一切。", "over-compressed preview retains original");
+    assert.ok(result.rewriteGuard.checks.some(check => check.status === "blocked"));
   } finally {
     prisma.antiAiRule.findMany = originalFindMany;
-    promptRunner.setPromptRunnerLLMFactoryForTests();
+    promptRunner.setPromptRunnerStructuredInvokerForTests();
   }
 });
 
@@ -505,9 +675,10 @@ test("style detection prompt requires broad anti-ai recall and non-copyable sugg
   const promptText = rendered.messages.map((message) => String(message.content)).join("\n");
 
   assert.match(promptText, /必须通读全文做召回/);
-  assert.match(promptText, /高频模板表达/);
-  assert.match(promptText, /仿佛、似乎、极其、完美、深不见底/);
-  assert.match(promptText, /通常不应低于 60/);
+  assert.match(promptText, /不按词频机械加分/);
+  assert.match(promptText, /signalCode 仅为统计标签/);
+  assert.match(promptText, /narrative/);
+  assert.match(promptText, /discourse/);
   assert.match(promptText, /禁止输出完整可复制替换句/);
 });
 
@@ -524,10 +695,80 @@ test("style rewrite prompt avoids suggestion copying and factual hook injection"
 
   assert.match(promptText, /suggestion 只表示修改方向/);
   assert.match(promptText, /禁止直接照抄 suggestion/);
-  assert.match(promptText, /相邻段落存在同类明显 AI 痕迹/);
+  assert.match(promptText, /不得扩大范围/);
   assert.match(promptText, /自然化不是口语化/);
-  assert.match(promptText, /不得新增事实型设定/);
-  assert.match(promptText, /地图批注、密信、死人、刺客、失踪者/);
+  assert.match(promptText, /不得新增行动/);
+  assert.match(promptText, /还原后不更差则不改/);
+});
+
+test("style rewrite prompt renders factContextText boundary when provided", () => {
+  const rendered = promptRunner.preparePromptExecution({
+    asset: require("../dist/prompting/prompts/style/style.prompts.js").styleRewritePrompt,
+    promptInput: {
+      styleContractText: "none",
+      content: "原文",
+      issuesBlock: "[]",
+      factContextText: "当前章：雨夜试探｜已知人物：林修（冷静、手里捏着铜钥匙）",
+    },
+  });
+  const promptText = rendered.messages.map((message) => String(message.content)).join("\n");
+
+  assert.match(promptText, /可用事实边界/);
+  assert.match(promptText, /林修（冷静、手里捏着铜钥匙）/);
+});
+
+test("AntiAiPolicyResolver lets style-bound rules override same-id global baseline rules", async () => {
+  const originalEnsure = styleEngineSeedService.ensureStyleEngineSeedData;
+  const originalFindAntiAiRules = prisma.antiAiRule.findMany;
+
+  styleEngineSeedService.ensureStyleEngineSeedData = async () => ({});
+  prisma.antiAiRule.findMany = async () => [
+    buildAntiAiRuleRow("shared-rule", { globalBaselineEnabled: true }),
+    buildAntiAiRuleRow("global-only", { globalBaselineEnabled: true }),
+  ];
+
+  try {
+    const sharedRule = buildRule("shared-rule");
+    const result = await new AntiAiPolicyResolver().resolveFromBindings({
+      matchedBindings: [{
+        id: "binding-novel",
+        styleProfileId: "profile-1",
+        targetType: "novel",
+        targetId: "novel-1",
+        priority: 1,
+        weight: 0.65,
+        enabled: true,
+        styleProfile: {
+          ...buildStyleProfileRow("profile-1"),
+          narrativeRules: {},
+          characterRules: {},
+          languageRules: {},
+          rhythmRules: {},
+          tags: [],
+          applicableGenres: [],
+          extractedFeatures: [],
+          extractionPresets: [],
+          extractionAntiAiRuleKeys: [],
+          antiAiRules: [sharedRule],
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      }],
+      effectiveStyleProfileId: "profile-1",
+    });
+
+    const resolvedShared = result.effectiveRules.find((item) => item.rule.id === "shared-rule");
+    const resolvedGlobalOnly = result.effectiveRules.find((item) => item.rule.id === "global-only");
+    assert.equal(resolvedShared.source, "style_profile");
+    assert.equal(resolvedShared.weight, 0.65);
+    assert.equal(resolvedGlobalOnly.source, "global_baseline");
+    assert.equal(resolvedGlobalOnly.weight, 1);
+  } finally {
+    styleEngineSeedService.ensureStyleEngineSeedData = originalEnsure;
+    prisma.antiAiRule.findMany = originalFindAntiAiRules;
+  }
 });
 
 test("knowledge document style extraction uses representative sample by default", () => {

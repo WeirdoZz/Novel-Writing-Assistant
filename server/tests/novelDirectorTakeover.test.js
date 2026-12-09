@@ -1,18 +1,28 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { stubDatabaseMethod } = require("./legacyDirector/databasePorts.js");
 const {
+  buildSkipSteps,
+  entryStepToLegacyStartPhase,
+  entryStepToWorkflowStage,
   isTakeoverStructuredOutlineReadyForValidation,
+  phaseToEntryStep,
   resolveDirectorTakeoverPlan,
 } = require("../dist/services/novel/director/runtime/novelDirectorTakeover.js");
 const {
   loadDirectorTakeoverState,
 } = require("../dist/services/novel/director/runtime/novelDirectorTakeoverRuntime.js");
 const { prisma } = require("../dist/db/prisma.js");
+const {
+  DIRECTOR_TAKEOVER_ENTRY_STEPS,
+  DIRECTOR_TAKEOVER_START_PHASES,
+} = require("../../shared/dist/types/novelDirector.js");
 
 function buildSnapshot(overrides = {}) {
   return {
     hasStoryMacroPlan: true,
     hasBookContract: true,
+    hasWorldSetupPrepared: true,
     characterCount: 5,
     chapterCount: 12,
     volumeCount: 2,
@@ -75,6 +85,63 @@ function buildSceneCards(chapterId, targetWordCount = 2800) {
   });
 }
 
+test("takeover phase and entry-step mappings cover every declared enum value", () => {
+  const phaseMapping = {
+    story_macro: "story_macro",
+    world_setup: "world",
+    character_setup: "character",
+    volume_strategy: "outline",
+    structured_outline: "structured",
+  };
+  assert.deepEqual(
+    Object.fromEntries(DIRECTOR_TAKEOVER_START_PHASES.map((phase) => [phase, phaseToEntryStep(phase)])),
+    phaseMapping,
+  );
+
+  const legacyStartPhaseMapping = {
+    basic: "story_macro",
+    story_macro: "story_macro",
+    world: "world_setup",
+    character: "character_setup",
+    outline: "volume_strategy",
+    structured: "structured_outline",
+    chapter: "structured_outline",
+    pipeline: "structured_outline",
+  };
+  const workflowStageMapping = {
+    basic: "story_macro",
+    story_macro: "story_macro",
+    world: "world_setup",
+    character: "character_setup",
+    outline: "volume_strategy",
+    structured: "structured_outline",
+    chapter: "chapter_execution",
+    pipeline: "quality_repair",
+  };
+
+  assert.deepEqual(
+    Object.fromEntries(DIRECTOR_TAKEOVER_ENTRY_STEPS.map((step) => [step, entryStepToLegacyStartPhase(step)])),
+    legacyStartPhaseMapping,
+  );
+  assert.deepEqual(
+    Object.fromEntries(DIRECTOR_TAKEOVER_ENTRY_STEPS.map((step) => [step, entryStepToWorkflowStage(step)])),
+    workflowStageMapping,
+  );
+});
+
+test("takeover skip steps are derived from the declared entry-step order", () => {
+  for (const from of DIRECTOR_TAKEOVER_ENTRY_STEPS) {
+    for (const to of DIRECTOR_TAKEOVER_ENTRY_STEPS) {
+      const fromIndex = DIRECTOR_TAKEOVER_ENTRY_STEPS.indexOf(from);
+      const toIndex = DIRECTOR_TAKEOVER_ENTRY_STEPS.indexOf(to);
+      const expected = toIndex > fromIndex
+        ? DIRECTOR_TAKEOVER_ENTRY_STEPS.slice(fromIndex, toIndex)
+        : [];
+      assert.deepEqual(buildSkipSteps(from, to), expected, `${from} -> ${to}`);
+    }
+  }
+});
+
 test("continue_existing from basic prefers repair continuation when pending fixes already exist", () => {
   const plan = resolveDirectorTakeoverPlan({
     entryStep: "basic",
@@ -99,7 +166,65 @@ test("continue_existing from basic prefers repair continuation when pending fixe
   assert.equal(plan.effectiveStep, "pipeline");
   assert.equal(plan.effectiveStage, "quality_repair");
   assert.equal(plan.usesCurrentBatch, true);
-  assert.deepEqual(plan.skipSteps, ["basic", "story_macro", "character", "outline", "structured", "chapter"]);
+  assert.deepEqual(plan.skipSteps, ["basic", "story_macro", "world", "character", "outline", "structured", "chapter"]);
+});
+
+test("continue_existing routes back to structured outline when target range still has unprepared chapters", () => {
+  const plan = resolveDirectorTakeoverPlan({
+    entryStep: "chapter",
+    strategy: "continue_existing",
+    snapshot: buildSnapshot({
+      pendingRepairChapterCount: 0,
+      hasUnpreparedChaptersInRange: true,
+      missingExecutionContractOrders: [11, 12, 13, 14, 15],
+    }),
+    activePipelineJob: null,
+    latestCheckpoint: null,
+    executableRange: {
+      startOrder: 1,
+      endOrder: 10,
+      nextChapterOrder: 11,
+      nextChapterId: "chapter_11",
+      remainingChapterCount: 5,
+    },
+  });
+
+  // 范围内仍有未细化章节时，继续模式应先回到节奏 / 拆章补齐，而不是进入章节执行。
+  assert.equal(plan.executionMode, "phase");
+  assert.equal(plan.effectiveStep, "structured");
+  assert.equal(plan.startPhase, "structured_outline");
+  // 该路径不应清空正文（接管说明同步修正）。
+  assert.ok(plan.impactNotes.some((note) => note.includes("保留已有正文")));
+});
+
+test("continue_existing keeps running the active batch even if later chapters are unprepared", () => {
+  const plan = resolveDirectorTakeoverPlan({
+    entryStep: "chapter",
+    strategy: "continue_existing",
+    snapshot: buildSnapshot({
+      pendingRepairChapterCount: 0,
+      hasUnpreparedChaptersInRange: true,
+    }),
+    activePipelineJob: {
+      id: "job_1",
+      status: "running",
+      currentStage: "writing",
+      startOrder: 1,
+      endOrder: 10,
+    },
+    latestCheckpoint: null,
+    executableRange: {
+      startOrder: 1,
+      endOrder: 10,
+      nextChapterOrder: 5,
+      nextChapterId: "chapter_5",
+      remainingChapterCount: 6,
+    },
+  });
+
+  // 有进行中的批次时不打断它，继续执行当前批次。
+  assert.equal(plan.executionMode, "auto_execution");
+  assert.equal(plan.effectiveStep, "chapter");
 });
 
 test("chapter sync structured outline is accepted by takeover validation readiness", () => {
@@ -111,19 +236,38 @@ test("chapter sync structured outline is accepted by takeover validation readine
   }), false);
 });
 
-test("continue_existing from story macro only fills missing character step", () => {
+test("continue_existing from story macro enters world setup before missing character preparation", () => {
   const plan = resolveDirectorTakeoverPlan({
     entryStep: "story_macro",
     strategy: "continue_existing",
-    snapshot: buildSnapshot({ characterCount: 0 }),
+    snapshot: buildSnapshot({ hasWorldSetupPrepared: false, characterCount: 0 }),
     latestCheckpoint: null,
     executableRange: null,
   });
 
   assert.equal(plan.executionMode, "phase");
-  assert.equal(plan.effectiveStep, "character");
-  assert.equal(plan.effectiveStage, "character_setup");
-  assert.equal(plan.startPhase, "character_setup");
+  assert.equal(plan.effectiveStep, "world");
+  assert.equal(plan.effectiveStage, "world_setup");
+  assert.equal(plan.startPhase, "world_setup");
+});
+
+test("legacy character-stage task without a bound world resumes world setup first", () => {
+  const plan = resolveDirectorTakeoverPlan({
+    entryStep: "character",
+    strategy: "continue_existing",
+    snapshot: buildSnapshot({ hasWorldSetupPrepared: false, characterCount: 0 }),
+  });
+
+  assert.equal(plan.effectiveStep, "world");
+  assert.equal(plan.startPhase, "world_setup");
+
+  const basicPlan = resolveDirectorTakeoverPlan({
+    entryStep: "basic",
+    strategy: "continue_existing",
+    snapshot: buildSnapshot({ hasWorldSetupPrepared: false, characterCount: 0 }),
+  });
+  assert.equal(basicPlan.effectiveStep, "world");
+  assert.equal(basicPlan.startPhase, "world_setup");
 });
 
 test("continue_existing from structured ignores stale chapter_range checkpoint when the target range is not fully detailed", () => {
@@ -197,7 +341,12 @@ test("continue_existing from structured keeps partially detailed requested scope
   assert.equal(plan.effectiveStage, "structured_outline");
 });
 
-test("loadDirectorTakeoverState does not trust stale auto execution state when only part of the range is detailed", async () => {
+test("loadDirectorTakeoverState does not trust stale auto execution state when only part of the range is detailed", async (t) => {
+  let latestTaskStateRow = null;
+  stubDatabaseMethod(t, prisma.novelWorkflowTask, "findUnique", async ({ where }) => {
+    assert.equal(where.id, latestTaskStateRow.id);
+    return latestTaskStateRow;
+  });
   const originals = {
     novelFindUnique: prisma.novel.findUnique,
     chapterFindMany: prisma.chapter.findMany,
@@ -355,7 +504,7 @@ test("loadDirectorTakeoverState does not trust stale auto execution state when o
       }),
       getVolumeWorkspace: async () => workspace,
       findActiveAutoDirectorTask: async () => null,
-      findLatestAutoDirectorTask: async () => ({
+      findLatestAutoDirectorTask: async () => (latestTaskStateRow = {
         id: "task_stale_ready",
         checkpointType: "chapter_batch_ready",
         checkpointSummary: "旧任务认为前 2 章可执行",
@@ -385,7 +534,291 @@ test("loadDirectorTakeoverState does not trust stale auto execution state when o
   }
 });
 
-test("loadDirectorTakeoverState applies requested book scope before trusting stale execution state", async () => {
+test("loadDirectorTakeoverState restores continuation context from the cancelled task replaced by takeover", async () => {
+  const originals = {
+    novelFindUnique: prisma.novel.findUnique,
+    chapterFindMany: prisma.chapter.findMany,
+    generationJobFindFirst: prisma.generationJob.findFirst,
+    workflowTaskFindUnique: prisma.novelWorkflowTask.findUnique,
+  };
+  const previousTask = {
+    id: "previous-cancelled-task",
+    status: "cancelled",
+    checkpointType: "chapter_batch_ready",
+    checkpointSummary: "第 7 章之后继续执行。",
+    resumeTargetJson: JSON.stringify({ chapterId: "chapter-7", volumeId: "volume-1" }),
+    seedPayloadJson: JSON.stringify({
+      runMode: "full_book_autopilot",
+      autoExecutionPlan: { mode: "chapter_range", startOrder: 1, endOrder: 10 },
+      autoExecution: {
+        enabled: true,
+        mode: "chapter_range",
+        startOrder: 1,
+        endOrder: 10,
+        totalChapterCount: 30,
+        firstChapterId: "chapter-1",
+        nextChapterId: "chapter-7",
+        nextChapterOrder: 7,
+      },
+    }),
+  };
+
+  prisma.novel.findUnique = async () => ({
+    id: "novel_takeover_previous_task",
+    title: "接管续写测试",
+    continuationBookAnalysisSections: null,
+    referenceBookAnalysisSections: null,
+    commercialTagsJson: "[]",
+    worldId: null,
+    bookContract: null,
+  });
+  prisma.chapter.findMany = async () => [];
+  prisma.generationJob.findFirst = async () => null;
+  prisma.novelWorkflowTask.findUnique = async () => previousTask;
+
+  try {
+    const state = await loadDirectorTakeoverState({
+      novelId: "novel_takeover_previous_task",
+      getStoryMacroPlan: async () => null,
+      getDirectorAssetSnapshot: async () => ({
+        characterCount: 0,
+        chapterCount: 0,
+        volumeCount: 1,
+        hasVolumeStrategyPlan: true,
+        firstVolumeId: "volume-1",
+        firstVolumeChapterCount: 10,
+        volumeChapterRanges: [{ volumeOrder: 1, startOrder: 1, endOrder: 10 }],
+        structuredOutlineChapterOrders: Array.from({ length: 10 }, (_, index) => index + 1),
+      }),
+      getVolumeWorkspace: async () => null,
+      findActiveAutoDirectorTask: async () => null,
+      findLatestAutoDirectorTask: async () => previousTask,
+    });
+
+    assert.equal(state.latestTaskId, "previous-cancelled-task");
+    assert.equal(state.latestAutoExecutionState.nextChapterId, "chapter-7");
+    assert.equal(state.latestAutoExecutionState.nextChapterOrder, 7);
+    assert.equal(state.latestAutoExecutionState.startOrder, 1);
+    assert.equal(state.latestAutoExecutionState.endOrder, 10);
+    assert.deepEqual(state.latestCheckpoint, {
+      checkpointType: "chapter_batch_ready",
+      checkpointSummary: "第 7 章之后继续执行。",
+      chapterId: "chapter-7",
+      chapterOrder: null,
+      volumeId: "volume-1",
+    });
+  } finally {
+    prisma.novel.findUnique = originals.novelFindUnique;
+    prisma.chapter.findMany = originals.chapterFindMany;
+    prisma.generationJob.findFirst = originals.generationJobFindFirst;
+    prisma.novelWorkflowTask.findUnique = originals.workflowTaskFindUnique;
+  }
+});
+
+test("loadDirectorTakeoverState treats full-book autopilot outline seeds as JIT executable", async () => {
+  const originals = {
+    novelFindUnique: prisma.novel.findUnique,
+    chapterFindMany: prisma.chapter.findMany,
+    generationJobFindFirst: prisma.generationJob.findFirst,
+    workflowTaskFindUnique: prisma.novelWorkflowTask.findUnique,
+  };
+  const workspace = {
+    volumes: [
+      {
+        id: "volume_1",
+        sortOrder: 1,
+        title: "开局卷",
+        chapters: [
+          {
+            id: "chapter_1",
+            volumeId: "volume_1",
+            chapterOrder: 1,
+            title: "拾起异虫",
+            summary: "主角救下濒死毛毛虫。",
+            purpose: null,
+            exclusiveEvent: null,
+            endingState: null,
+            nextChapterEntryState: null,
+            conflictLevel: null,
+            revealLevel: null,
+            targetWordCount: null,
+            mustAvoid: null,
+            payoffRefs: [],
+            taskSheet: null,
+            sceneCards: null,
+          },
+          {
+            id: "chapter_2",
+            volumeId: "volume_1",
+            chapterOrder: 2,
+            title: "街头护虫",
+            summary: "主角当众护住毛毛虫。",
+            purpose: null,
+            exclusiveEvent: null,
+            endingState: null,
+            nextChapterEntryState: null,
+            conflictLevel: null,
+            revealLevel: null,
+            targetWordCount: null,
+            mustAvoid: null,
+            payoffRefs: [],
+            taskSheet: null,
+            sceneCards: null,
+          },
+        ],
+      },
+    ],
+    beatSheets: [
+      {
+        volumeId: "volume_1",
+        beats: [{ key: "beat_1", label: "开局受辱", chapterSpanHint: "1-2" }],
+      },
+    ],
+  };
+
+  prisma.novel.findUnique = async () => ({
+    id: "novel_takeover_jit",
+    title: "JIT Autopilot",
+    description: "A beast-taming opening.",
+    targetAudience: null,
+    bookSellingPoint: null,
+    competingFeel: null,
+    first30ChapterPromise: null,
+    commercialTagsJson: "[]",
+    genreId: null,
+    primaryStoryModeId: null,
+    secondaryStoryModeId: null,
+    worldId: null,
+    writingMode: "original",
+    projectMode: "ai_led",
+    narrativePov: "third_person",
+    pacePreference: "balanced",
+    styleTone: null,
+    emotionIntensity: "medium",
+    aiFreedom: "medium",
+    defaultChapterLength: 3000,
+    estimatedChapterCount: 30,
+    projectStatus: "in_progress",
+    storylineStatus: "in_progress",
+    outlineStatus: "in_progress",
+    resourceReadyScore: null,
+    sourceNovelId: null,
+    sourceKnowledgeDocumentId: null,
+    continuationBookAnalysisId: null,
+    continuationBookAnalysisSections: null,
+    bookContract: {
+      id: "contract_jit",
+      novelId: "novel_takeover_jit",
+      readingPromise: "promise",
+      protagonistFantasy: "fantasy",
+      coreSellingPoint: "selling",
+      chapter3Payoff: "c3",
+      chapter10Payoff: "c10",
+      chapter30Payoff: "c30",
+      escalationLadder: "ladder",
+      relationshipMainline: "relation",
+      absoluteRedLinesJson: "[]",
+      createdAt: new Date(0),
+      updatedAt: new Date(0),
+    },
+  });
+  prisma.chapter.findMany = async () => [
+    {
+      id: "chapter_1",
+      order: 1,
+      expectation: "主角救下濒死毛毛虫，承受全城嘲笑。",
+      generationState: "planned",
+      chapterStatus: "unplanned",
+      content: "",
+      targetWordCount: null,
+      conflictLevel: null,
+      revealLevel: null,
+      mustAvoid: null,
+      taskSheet: null,
+      sceneCards: null,
+    },
+    {
+      id: "chapter_2",
+      order: 2,
+      expectation: "反派羞辱主角，毛毛虫出现异常蜕变征兆。",
+      generationState: "planned",
+      chapterStatus: "unplanned",
+      content: "",
+      targetWordCount: null,
+      conflictLevel: null,
+      revealLevel: null,
+      mustAvoid: null,
+      taskSheet: null,
+      sceneCards: null,
+    },
+  ];
+  prisma.generationJob.findFirst = async () => null;
+  let latestTaskStateRow = null;
+  prisma.novelWorkflowTask.findUnique = async () => latestTaskStateRow;
+
+  try {
+    const state = await loadDirectorTakeoverState({
+      novelId: "novel_takeover_jit",
+      getStoryMacroPlan: async () => ({
+        storyInput: "story",
+        decomposition: { premise: "premise" },
+      }),
+      getDirectorAssetSnapshot: async () => ({
+        characterCount: 4,
+        chapterCount: 2,
+        volumeCount: 1,
+        hasVolumeStrategyPlan: true,
+        firstVolumeId: "volume_1",
+        firstVolumeChapterCount: 2,
+        volumeChapterRanges: [{ volumeOrder: 1, startOrder: 1, endOrder: 2 }],
+        structuredOutlineChapterOrders: [1, 2],
+      }),
+      getVolumeWorkspace: async () => workspace,
+      findActiveAutoDirectorTask: async () => null,
+      findLatestAutoDirectorTask: async () => (latestTaskStateRow = {
+        id: "task_full_book_jit",
+        checkpointType: "chapter_batch_ready",
+        checkpointSummary: "ready",
+        resumeTargetJson: JSON.stringify({ chapterId: "chapter_1", volumeId: "volume_1" }),
+        lastError: null,
+        seedPayloadJson: JSON.stringify({
+          runMode: "full_book_autopilot",
+          autoExecutionPlan: { mode: "chapter_range", startOrder: 1, endOrder: 2 },
+          autoExecution: {
+            enabled: true,
+            mode: "chapter_range",
+            startOrder: 1,
+            endOrder: 2,
+            totalChapterCount: 2,
+            firstChapterId: "chapter_1",
+            nextChapterId: "chapter_1",
+            nextChapterOrder: 1,
+            skippedChapterIds: [],
+            skippedChapterOrders: [],
+          },
+        }),
+      }),
+    });
+
+    assert.equal(state.snapshot.hasUnpreparedChaptersInRange, false);
+    assert.deepEqual(state.snapshot.missingExecutionContractOrders, []);
+    assert.equal(state.executableRange?.startOrder, 1);
+    assert.equal(state.executableRange?.endOrder, 2);
+    assert.equal(state.executableRange?.nextChapterOrder, 1);
+  } finally {
+    prisma.novel.findUnique = originals.novelFindUnique;
+    prisma.chapter.findMany = originals.chapterFindMany;
+    prisma.generationJob.findFirst = originals.generationJobFindFirst;
+    prisma.novelWorkflowTask.findUnique = originals.workflowTaskFindUnique;
+  }
+});
+
+test("loadDirectorTakeoverState applies requested book scope before trusting stale execution state", async (t) => {
+  let latestTaskStateRow = null;
+  stubDatabaseMethod(t, prisma.novelWorkflowTask, "findUnique", async ({ where }) => {
+    assert.equal(where.id, latestTaskStateRow.id);
+    return latestTaskStateRow;
+  });
   const originals = {
     novelFindUnique: prisma.novel.findUnique,
     chapterFindMany: prisma.chapter.findMany,
@@ -523,7 +956,6 @@ test("loadDirectorTakeoverState applies requested book scope before trusting sta
     },
   ];
   prisma.generationJob.findFirst = async () => null;
-
   try {
     const state = await loadDirectorTakeoverState({
       novelId: "novel_takeover_book_scope",
@@ -544,7 +976,7 @@ test("loadDirectorTakeoverState applies requested book scope before trusting sta
       }),
       getVolumeWorkspace: async () => workspace,
       findActiveAutoDirectorTask: async () => null,
-      findLatestAutoDirectorTask: async () => ({
+      findLatestAutoDirectorTask: async () => (latestTaskStateRow = {
         id: "task_stale_single_ready",
         checkpointType: "chapter_batch_ready",
         checkpointSummary: "旧任务只覆盖第 1 章",
@@ -579,6 +1011,7 @@ test("loadDirectorTakeoverState advances stale no-chapters cursor to the next pe
     novelFindUnique: prisma.novel.findUnique,
     chapterFindMany: prisma.chapter.findMany,
     generationJobFindFirst: prisma.generationJob.findFirst,
+    workflowTaskFindUnique: prisma.novelWorkflowTask.findUnique,
   };
   const completeSceneCards = buildSceneCards("chapter_1");
   const workspace = {
@@ -740,6 +1173,8 @@ test("loadDirectorTakeoverState advances stale no-chapters cursor to the next pe
     },
   ];
   prisma.generationJob.findFirst = async () => null;
+  let latestTaskStateRow = null;
+  prisma.novelWorkflowTask.findUnique = async () => latestTaskStateRow;
 
   try {
     const state = await loadDirectorTakeoverState({
@@ -760,7 +1195,7 @@ test("loadDirectorTakeoverState advances stale no-chapters cursor to the next pe
       }),
       getVolumeWorkspace: async () => workspace,
       findActiveAutoDirectorTask: async () => null,
-      findLatestAutoDirectorTask: async () => ({
+      findLatestAutoDirectorTask: async () => (latestTaskStateRow = {
         id: "task_stale_continue_cursor",
         checkpointType: null,
         checkpointSummary: "Too small: expected string to have >=6 characters",
@@ -794,6 +1229,7 @@ test("loadDirectorTakeoverState advances stale no-chapters cursor to the next pe
     prisma.novel.findUnique = originals.novelFindUnique;
     prisma.chapter.findMany = originals.chapterFindMany;
     prisma.generationJob.findFirst = originals.generationJobFindFirst;
+    prisma.novelWorkflowTask.findUnique = originals.workflowTaskFindUnique;
   }
 });
 

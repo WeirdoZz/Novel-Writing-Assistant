@@ -1,5 +1,6 @@
 import type { AuditReport, QualityScore, ReviewIssue } from "@ai-novel/shared/types/novel";
 import type { GenerationContextPackage } from "@ai-novel/shared/types/chapterRuntime";
+import { readChapterQualityDebtDetails } from "@ai-novel/shared/types/chapterQualityLoop";
 import { prisma } from "../../db/prisma";
 import { runStructuredPrompt } from "../../prompting/core/promptRunner";
 import {
@@ -11,7 +12,6 @@ import { payoffLedgerSyncService } from "../payoff/PayoffLedgerSyncService";
 import { plannerService } from "../planner/PlannerService";
 import { stateService } from "../state/StateService";
 import {
-  isPass,
   LLMGenerateOptions,
   logPipelineError,
   normalizeScore,
@@ -21,7 +21,6 @@ import {
 } from "./novelCoreShared";
 import { GenerationContextAssembler } from "./runtime/GenerationContextAssembler";
 import { chapterQualityLoopService } from "./quality/ChapterQualityLoopService";
-import { chapterStatePairAfterManualQualityReview } from "./chapterLifecycleState";
 import { directorAutomationLedgerEventService } from "./director/runtime/DirectorAutomationLedgerEventService";
 import { ChapterRuntimeCoordinator } from "./runtime/ChapterRuntimeCoordinator";
 import {
@@ -54,7 +53,6 @@ export async function createQualityReport(
 export class NovelCoreReviewService {
   private readonly generationContextAssembler = new GenerationContextAssembler();
   private readonly chapterRuntimeCoordinator = new ChapterRuntimeCoordinator({
-    reviewChapterAfterRepair: (novelId, chapterId, options) => this.reviewChapter(novelId, chapterId, options),
     resolveAuditIssues: (novelId, issueIds) => this.resolveAuditIssues(novelId, issueIds),
   });
 
@@ -76,44 +74,28 @@ export class NovelCoreReviewService {
       chapterId,
     );
 
-    const chapterStatePatch = chapterStatePairAfterManualQualityReview(isPass(review.score));
-    await prisma.chapter.update({
-      where: { id: chapterId },
-      data: chapterStatePatch,
+    const replanRecommendation = plannerService.buildReplanRecommendation({
+      auditReports: review.auditReports ?? [],
+      ledgerSummary: review.contextPackage?.ledgerSummary ?? null,
+      contextPackage: review.contextPackage ?? null,
     });
-    await createQualityReport(novelId, chapterId, review.score, review.issues);
-    await chapterQualityLoopService.recordAssessment({
+    const qualityAssessment = await chapterQualityLoopService.recordAssessment({
       novelId,
       chapterId,
       chapterOrder: chapter.order,
       score: review.score,
       issues: review.issues,
       source: options.content ? "repair_recheck" : "manual_review",
-    }).catch((error) => {
-      logPipelineError("Failed to record chapter quality loop assessment.", {
-        novelId,
-        chapterId,
-        error: error instanceof Error ? error.message : String(error),
-      });
+      replanRecommendation,
+      terminalAction: replanRecommendation.recommended
+        && replanRecommendation.action === "stop_for_replan"
+        && replanRecommendation.scope === "global_book"
+        ? null
+        : "defer_and_continue",
     });
-    const replanRecommendation = plannerService.buildReplanRecommendation({
-      auditReports: review.auditReports ?? [],
-      ledgerSummary: review.contextPackage?.ledgerSummary ?? null,
-      contextPackage: review.contextPackage ?? null,
-    });
-    if ((review.auditReports?.length ?? 0) > 0 && replanRecommendation.recommended) {
-      await plannerService.replan(novelId, {
-        chapterId,
-        triggerType: "audit_failure",
-        reason: replanRecommendation.triggerReason || replanRecommendation.reason,
-        sourceIssueIds: replanRecommendation.blockingIssueIds,
-        provider: options.provider,
-        model: options.model,
-        temperature: options.temperature,
-      }).catch(() => null);
-    }
+    await createQualityReport(novelId, chapterId, review.score, review.issues);
 
-    return review;
+    return { ...review, qualityAssessment, replanRecommendation };
   }
 
   async createRepairStream(novelId: string, chapterId: string, options: RepairOptions = {}) {
@@ -199,10 +181,18 @@ export class NovelCoreReviewService {
   }
 
   async getQualityReport(novelId: string) {
-    const reports = await prisma.qualityReport.findMany({
-      where: { novelId },
-      orderBy: { createdAt: "desc" },
-    });
+    const [savedReports, chapters] = await Promise.all([
+      prisma.qualityReport.findMany({where: {novelId}, orderBy: {createdAt: "desc"}}),
+      prisma.chapter.findMany({where: {novelId}, select: {id: true, riskFlags: true}}),
+    ]);
+    const unavailableAt = new Map(chapters.flatMap(chapter => {
+      const debt = readChapterQualityDebtDetails(chapter.riskFlags);
+      return debt?.issueCodes.includes("acceptance_gate_unavailable") && debt.evaluatedAt
+        ? [[chapter.id, new Date(debt.evaluatedAt).getTime()] as const] : [];
+    }));
+    // Historical rule scores from an unavailable review are not AI quality grades.
+    const reports = savedReports.filter(report => !report.chapterId || !unavailableAt.has(report.chapterId)
+      || report.createdAt.getTime() > unavailableAt.get(report.chapterId)!);
     if (reports.length === 0) {
       return { novelId, summary: normalizeScore({}), chapterReports: [] };
     }
@@ -278,6 +268,7 @@ export class NovelCoreReviewService {
           ragContext: ragContext || "",
         },
         options: {
+          novelId,
           provider: options.provider,
           model: options.model,
           temperature: options.temperature ?? 0.1,

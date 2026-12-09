@@ -9,6 +9,60 @@ const {
   ChapterPatchRepairService,
 } = require("../dist/services/novel/chapterPatchRepairService.js");
 const promptRunner = require("../dist/prompting/core/promptRunner.js");
+const {
+  runChapterRepairText,
+} = require("../dist/services/novel/runtime/repair/chapterRepairRuntime.js");
+
+function patch(id, targetExcerpt, replacement) {
+  return { id, targetExcerpt, replacement, reason: "修复对应问题", issueIds: [] };
+}
+
+test("patches locate against original prose even when another replacement introduces the same target", () => {
+  const result = applyChapterPatchRepairPlan("前段需要补全。后段需要修改。", {
+    summary: "修复两处", patches: [
+      patch("first", "前段需要补全。", "后段需要修改。前段补全。"),
+      patch("second", "后段需要修改。", "后段修改完成。"),
+    ],
+  });
+  assert.equal(result.success, true);
+  assert.equal(result.content, "后段需要修改。前段补全。后段修改完成。");
+});
+
+test("overlapping patches are reported as conflicts and leave all original prose intact", () => {
+  const content = "开头需要调整。角色开门，进入房间，放下佩剑。结尾需要收束。";
+  for (const targets of [
+    ["角色开门，进入房间，放下佩剑。", "进入房间，放下佩剑。"],
+    ["角色开门，进入房间，", "进入房间，放下佩剑。"],
+  ]) {
+    for (const order of [targets, [...targets].reverse()]) {
+      const result = applyChapterPatchRepairPlan(content, {
+        summary: "修复重叠问题", patches: [
+          patch("opening", "开头需要调整。", "开头调整完成。"),
+          ...order.map((target, i) => patch(`overlap-${i}`, target, "替换后的完整片段。")),
+        ],
+      });
+      assert.equal(result.success, false);
+      assert.equal(result.content, content);
+      assert.deepEqual(result.appliedPatchIds, []);
+      assert.ok(result.failures.every(failure => failure.failureType === "overlapping_target"));
+      assert.deepEqual(new Set(result.failures.map(f => f.patchId)), new Set(["overlap-0", "overlap-1"]));
+    }
+  }
+});
+
+test("a missing patch target rejects the whole plan rather than returning partially edited prose", () => {
+  const content = "第一段需要调整。第二段保留原文。";
+  const result = applyChapterPatchRepairPlan(content, {
+    summary: "不可定位的计划", patches: [
+      patch("valid", "第一段需要调整。", "第一段调整完成。"),
+      patch("missing", "不存在的目标句段。", "第二段调整完成。"),
+    ],
+  });
+  assert.equal(result.success, false);
+  assert.equal(result.content, content);
+  assert.deepEqual(result.appliedPatchIds, []);
+  assert.equal(result.failures[0].failureType, "missing_target");
+});
 
 test("applyChapterPatchRepairPlan applies exact single-location patches", () => {
   const result = applyChapterPatchRepairPlan("第一段承接断裂。第二段继续推进。", {
@@ -174,6 +228,41 @@ test("ChapterPatchRepairService does not run local repair in rewrite-only modes"
   );
 });
 
+test("runChapterRepairText performs a full rewrite only when heavy repair is explicit", async () => {
+  const originalRunStructuredPrompt = promptRunner.runStructuredPrompt;
+  let patchCalls = 0;
+  promptRunner.runStructuredPrompt = async () => {
+    patchCalls += 1;
+    throw new Error("heavy repair must skip patch planning");
+  };
+  promptRunner.setPromptRunnerLLMFactoryForTests(async () => ({
+    stream: async () => ({
+      async *[Symbol.asyncIterator]() {
+        yield { content: "用户明确选择后的整章重写稿。" };
+      },
+    }),
+  }));
+
+  try {
+    const result = await runChapterRepairText({
+      novelId: "novel-1",
+      chapterId: "chapter-1",
+      novelTitle: "测试小说",
+      chapterTitle: "第一章",
+      content: "需要整章重写的原稿。",
+      issues: [],
+      options: { repairMode: "heavy_repair" },
+    });
+
+    assert.equal(result.content, "用户明确选择后的整章重写稿。");
+    assert.equal(result.finalRepairMode, "heavy_repair");
+    assert.equal(patchCalls, 0);
+  } finally {
+    promptRunner.runStructuredPrompt = originalRunStructuredPrompt;
+    promptRunner.setPromptRunnerLLMFactoryForTests();
+  }
+});
+
 test("ChapterPatchRepairService reports structured patch schema failures as recoverable", async () => {
   const originalRunStructuredPrompt = promptRunner.runStructuredPrompt;
   promptRunner.runStructuredPrompt = async () => {
@@ -191,8 +280,8 @@ test("ChapterPatchRepairService reports structured patch schema failures as reco
       }),
       (error) => {
         assert.equal(error instanceof ChapterPatchRepairFailedError, true);
-        assert.match(error.message, /局部补丁计划未通过结构校验/);
-        assert.match(error.message, /targetExcerpt/);
+        assert.match(error.message, /修文方案无法安全使用/);
+        assert.doesNotMatch(error.message, /targetExcerpt|Too small/);
         return true;
       },
     );
@@ -235,12 +324,241 @@ test("ChapterPatchRepairService converts unsafe apply-stage patch validation int
       }),
       (error) => {
         assert.equal(error instanceof ChapterPatchRepairFailedError, true);
-        assert.match(error.message, /局部补丁计划不可安全应用/);
-        assert.match(error.message, /targetExcerpt|Too small/);
+        assert.match(error.message, /修文方案无法安全使用/);
+        assert.doesNotMatch(error.message, /targetExcerpt|Too small/);
         return true;
       },
     );
   } finally {
     promptRunner.runStructuredPrompt = originalRunStructuredPrompt;
+  }
+});
+
+test("runChapterRepairText preserves AI directive modes in the patch request instead of only flattened advice", async () => {
+  const previous = promptRunner.runStructuredPrompt;
+  const directives = [
+    { mode: "patch", target: "plot", instruction: "补齐当前行动的代价" },
+    { mode: "manual", target: "character", instruction: "复查未出场角色的后续计划" },
+  ];
+  let payload;
+  promptRunner.runStructuredPrompt = async request => {
+    payload = JSON.parse(request.promptInput.issuesJson);
+    return { output: { summary: "修复行动", patches: [{ id: "p", targetExcerpt: "主角直接走进门里。", replacement: "主角留下佩刀，走进门里。", reason: "交代代价", issueIds: [] }] } };
+  };
+  try {
+    const result = await runChapterRepairText({
+      novelId: "n", chapterId: "c", novelTitle: "小说", chapterTitle: "章", content: "主角直接走进门里。",
+      issues: [{ severity: "medium", category: "pacing", evidence: "行动缺乏代价", fixSuggestion: "补齐代价" }],
+      runtimePackage: { meta: { repairDirectives: directives }, audit: { openIssues: [] }, context: {} },
+      options: { repairMode: "light_repair" },
+    });
+    assert.deepEqual(payload.repairDirectives, directives);
+    assert.equal(payload.issues.length, 1);
+    assert.equal(result.content, "主角留下佩刀，走进门里。");
+  } finally { promptRunner.runStructuredPrompt = previous; }
+});
+
+
+const repairRuntime = require("../dist/services/novel/runtime/repair/chapterRepairRuntime.js");
+const { ChapterRepairStreamRuntime } = require("../dist/services/novel/runtime/repair/ChapterRepairStreamRuntime.js");
+const { AppError, errorHandler } = require("../dist/middleware/errorHandler.js");
+const { prisma } = require("../dist/db/prisma.js");
+const { streamToSSE } = require("../dist/llm/streaming.js");
+const originalProse = "  本章正文完整兑现了当前任务。\n保留这一行的原始换行。  ";
+const unchangedReason = "正文已兑现本章合同，无需修改。";
+const emptyPlan = { strategy: "patch_first", summary: unchangedReason, patches: [], requiresFullRewrite: false };
+const repairInput = { novelId: "n", chapterId: "c", novelTitle: "小说", chapterTitle: "本章", content: originalProse,
+  issues: [], options: { repairMode: "light_repair" } };
+
+function replaceMethod(t, target, key, replacement) {
+  const previous = target[key];
+  target[key] = replacement;
+  t.after(() => { target[key] = previous; });
+}
+
+test("legal empty patch plans preserve prose and remain explicit no-change results through the runtime", async (t) => {
+  t.mock.method(promptRunner, "runStructuredPrompt", async () => ({ output: emptyPlan }));
+  const repaired = await new ChapterPatchRepairService().repair({ ...repairInput, repairMode: "light_repair" });
+  assert.equal(repaired.noChange, true);
+  assert.equal(repaired.noChangeReason, unchangedReason);
+  assert.equal(repaired.content, originalProse);
+  assert.deepEqual(repaired.appliedPatchIds, []);
+  const prepared = await repairRuntime.prepareChapterRepairExecution(repairInput);
+  assert.equal(prepared.kind, "no_change");
+  assert.equal(prepared.noChange, true);
+  assert.equal(prepared.reason, unchangedReason);
+  const executed = await runChapterRepairText(repairInput);
+  assert.equal(executed.noChange, true);
+  assert.equal(executed.noChangeReason, unchangedReason);
+  assert.equal(executed.content, originalProse);
+});
+
+for (const [failureType, content, plan] of [
+  ["missing_target", "这是需要保留的原稿。", { patches: [patch("p", "这是不存在的目标。", "替换后的正文句段。")] }],
+  ["ambiguous_target", "这是重复的目标。这里过渡。这是重复的目标。", { patches: [patch("p", "这是重复的目标。", "替换后的正文句段。")] }],
+  ["overlapping_target", "角色开门，进入房间，放下佩剑。", { patches: [patch("p", "角色开门，进入房间，放下佩剑。", "角色放下佩剑后进门。"), patch("q", "进入房间，放下佩剑。", "进入房间并关上门。")] }],
+  ["no_effect", "这是需要保留的原稿。", { patches: [patch("p", "这是需要保留的原稿。", "这是需要保留的原稿。")] }],
+  ["requires_full_rewrite", originalProse, { strategy: "full_rewrite", patches: [], requiresFullRewrite: true }],
+  ["requires_full_rewrite", originalProse, { strategy: "patch_first", patches: [], requiresFullRewrite: true }],
+  ["requires_full_rewrite", originalProse, { strategy: "full_rewrite", patches: [], requiresFullRewrite: false }],
+]) {
+  test(`real patch failure ${failureType} remains a readable 422 error`, async (t) => {
+    t.mock.method(promptRunner, "runStructuredPrompt", async () => ({ output: { ...emptyPlan, ...plan } }));
+    await assert.rejects(new ChapterPatchRepairService().repair({ ...repairInput, content, repairMode: "light_repair" }), error => {
+      assert.ok(error instanceof ChapterPatchRepairFailedError);
+      assert.ok(error instanceof AppError);
+      assert.equal(error.statusCode, 422);
+      assert.equal(error.code, "CHAPTER_PATCH_REPAIR_FAILED");
+      assert.ok(error.applyResult.failures.some(item => item.failureType === failureType));
+      const response = { locals: {}, setHeader() {}, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; } };
+      errorHandler(error, { method: "POST", originalUrl: "/repair", res: response }, response, () => {});
+      assert.equal(response.statusCode, 422);
+      assert.equal(response.body.error, error.message);
+      assert.equal(response.body.code, "CHAPTER_PATCH_REPAIR_FAILED");
+      assert.equal(response.body.uiMessage.key, "errors:chapterPatchRepairFailed");
+      return true;
+    });
+  });
+}
+
+function manualRepairFixture(t, auditIssues = []) {
+  const calls = { writes: [], auditReads: [], auditRuns: [], prepared: [], resolved: [] };
+  const chapter = { id: "c", title: "本章", content: originalProse, generationState: "reviewed" };
+  replaceMethod(t, prisma.novel, "findUnique", async () => ({ id: "n", title: "小说" }));
+  replaceMethod(t, prisma.chapter, "findFirst", async () => chapter);
+  replaceMethod(t, prisma.novelBible, "findUnique", async () => null);
+  replaceMethod(t, prisma.auditIssue, "findMany", async args => { calls.auditReads.push(args); return auditIssues; });
+  t.mock.method(repairRuntime, "prepareChapterRepairExecution", async input => {
+    calls.prepared.push(input);
+    return { kind: "no_change", noChange: true, content: originalProse, reason: unchangedReason, issues: input.issues, finalRepairMode: "light_repair", modeHint: "" };
+  });
+  const unexpectedWrite = name => async () => { calls.writes.push(name); throw new Error(`Unexpected ${name}`); };
+  const runtime = new ChapterRepairStreamRuntime({
+    assembler: { assemble: async () => ({ contextPackage: { chapterRepairContext: {} } }) },
+    auditService: { auditChapter: async (...args) => {
+      calls.auditRuns.push(args);
+      return { issues: [{ severity: "medium", category: "coherence", evidence: "重新审校发现的问题", fixSuggestion: "核对承接" }] };
+    } },
+    lifecycleService: { saveWorkingContent: unexpectedWrite("save"), markGenerationState: unexpectedWrite("approve") },
+    contentFinalizationService: { finalizeChapterContent: unexpectedWrite("finalize") },
+    artifactSyncService: { syncChapterArtifacts: unexpectedWrite("artifacts") },
+    resolveAuditIssues: unexpectedWrite("resolveIssues"),
+  });
+  return { runtime, calls, chapter };
+}
+
+test("empty review issues load the requested real audit issue instead of inventing a score-only repair", async (t) => {
+  const issue = { id: "real-issue", auditType: "continuity", severity: "high", evidence: "前后地点矛盾。", fixSuggestion: "统一地点。", status: "open" };
+  const h = manualRepairFixture(t, [issue]);
+  const result = await h.runtime.createRepairStream("n", "c", { reviewIssues: [], auditIssueIds: [issue.id] });
+  assert.equal(h.calls.auditReads.length, 1);
+  assert.deepEqual(h.calls.auditReads[0].where.id.in, [issue.id]);
+  assert.equal(h.calls.auditRuns.length, 0);
+  assert.equal(h.calls.prepared[0].issues[0].evidence, issue.evidence);
+  assert.equal(h.calls.prepared[0].issues[0].category, "coherence");
+  const writes = [];
+  const response = { writableEnded: false, setHeader() {}, flushHeaders() {}, write(value) { writes.push(value); }, end() { this.writableEnded = true; } };
+  await streamToSSE(response, result.stream, result.onDone);
+  const frames = writes.map(value => JSON.parse(value.trim().slice(6)));
+  assert.equal(frames[0].type, "chunk");
+  assert.equal(frames[0].content, originalProse);
+  const status = frames.find(frame => frame.type === "run_status");
+  assert.equal(status.status, "succeeded");
+  assert.equal(status.phase, "completed");
+  assert.match(status.message, /无需修改/);
+  assert.ok(status.message.includes(unchangedReason));
+  assert.equal(status.uiMessage.key, "novelEditor:repairNoChange");
+  assert.equal(frames.at(-1).type, "done");
+  assert.equal(frames.at(-1).fullContent, originalProse);
+  assert.deepEqual(h.calls.writes, []);
+  assert.equal(h.chapter.generationState, "reviewed");
+  assert.equal(issue.status, "open");
+});
+
+test("empty review issues without usable audit IDs still perform the read-only discovery audit", async (t) => {
+  const h = manualRepairFixture(t);
+  await h.runtime.createRepairStream("n", "c", { reviewIssues: [] });
+  assert.equal(h.calls.auditRuns.length, 1);
+  assert.equal(h.calls.prepared[0].issues[0].evidence, "重新审校发现的问题");
+});
+
+test("explicit non-empty review issues retain precedence without another audit", async (t) => {
+  const h = manualRepairFixture(t);
+  const issues = [{ severity: "medium", category: "pacing", evidence: "作者指定的正文问题", fixSuggestion: "压缩重复" }];
+  await h.runtime.createRepairStream("n", "c", { reviewIssues: issues, auditIssueIds: ["other"] });
+  assert.deepEqual(h.calls.prepared[0].issues, issues);
+  assert.equal(h.calls.auditReads.length, 0);
+  assert.equal(h.calls.auditRuns.length, 0);
+});
+
+
+test("an invalid empty plan cannot bypass schema validation as a no-op", async (t) => {
+  t.mock.method(promptRunner, "runStructuredPrompt", async () => ({ output: { ...emptyPlan, summary: "" } }));
+  await assert.rejects(new ChapterPatchRepairService().repair({ ...repairInput, repairMode: "light_repair" }), error => {
+    assert.ok(error instanceof ChapterPatchRepairFailedError);
+    assert.equal(error.statusCode, 422);
+    assert.doesNotMatch(error.message, /summary|too_small/);
+    assert.equal(error.details.uiMessage.key, "errors:chapterPatchPlanInvalid");
+    return true;
+  });
+});
+
+
+for (const requiresFullRewrite of [false, undefined]) {
+  test(`an empty plan with escalation is not a no-op (rewrite flag ${requiresFullRewrite})`, async (t) => {
+    const reason = "需要整章重写才能兑现本章合同。";
+    t.mock.method(promptRunner, "runStructuredPrompt", async () => ({ output: { ...emptyPlan, requiresFullRewrite, escalationReason: reason } }));
+    await assert.rejects(new ChapterPatchRepairService().repair({ ...repairInput, repairMode: "light_repair" }), error => {
+      assert.ok(error instanceof ChapterPatchRepairFailedError);
+      assert.equal(error.statusCode, 422);
+      assert.equal(error.message, reason);
+      assert.equal(error.noChange, undefined);
+      return true;
+    });
+  });
+}
+
+test("a whitespace-only escalation reason still permits a legal empty plan", async (t) => {
+  t.mock.method(promptRunner, "runStructuredPrompt", async () => ({ output: { ...emptyPlan, escalationReason: "  " } }));
+  const result = await new ChapterPatchRepairService().repair({ ...repairInput, repairMode: "light_repair" });
+  assert.equal(result.noChange, true);
+  assert.equal(result.content, originalProse);
+});
+
+test("raw JSON and schema diagnostics stay in logs and out of the public 422 response", async (t) => {
+  const { ZodError } = require("zod");
+  const { StructuredOutputError } = require("../dist/llm/structuredOutput.js");
+  const { chapterPatchRepairPlanSchema } = require("../../shared/dist/types/chapterPatchRepair.js");
+  const validation = chapterPatchRepairPlanSchema.safeParse({ ...emptyPlan, patches: [patch("p", "短", "替换后的句段")] });
+  assert.ok(validation.error instanceof ZodError);
+  const errors = [new SyntaxError("Unexpected token '{' at JSON position 21"), validation.error,
+    new StructuredOutputError({ category: "schema_mismatch", message: "patches.0.targetExcerpt: Too small", diagnostics: {} })];
+  const logs = [];
+  t.mock.method(console, "warn", (...args) => logs.push(args));
+  for (const cause of errors) {
+    t.mock.method(promptRunner, "runStructuredPrompt", async () => { throw cause; });
+    await assert.rejects(new ChapterPatchRepairService().repair({ ...repairInput, repairMode: "light_repair" }), error => {
+      const response = { locals: {}, setHeader() {}, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; } };
+      errorHandler(error, { res: response }, response, () => {});
+      assert.equal(response.statusCode, 422);
+      assert.equal(response.body.code, "CHAPTER_PATCH_REPAIR_FAILED");
+      assert.equal(response.body.uiMessage.key, "errors:chapterPatchPlanInvalid");
+      assert.doesNotMatch(JSON.stringify(response.body), /Unexpected token|targetExcerpt|too_small|Too small|schema_mismatch/);
+      assert.ok(logs.some(args => args[1]?.error === cause));
+      return true;
+    });
+  }
+});
+
+
+test("readable configuration and model connection guidance survives plan error formatting", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  for (const cause of [new AppError("请到模型与厂商补充 API Key。", 400), Object.assign(new Error("fetch failed"), { code: "ECONNREFUSED" })]) {
+    t.mock.method(promptRunner, "runStructuredPrompt", async () => { throw cause; });
+    await assert.rejects(new ChapterPatchRepairService().repair({ ...repairInput, repairMode: "light_repair" }), error => {
+      assert.equal(error.statusCode, 422);
+      assert.match(error.message, cause instanceof AppError ? /API Key/ : /无法连接模型服务/);
+      return true;
+    });
   }
 });

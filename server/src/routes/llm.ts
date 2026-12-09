@@ -1,16 +1,19 @@
 import { Router } from "express";
+import { probeIfEnabled } from "../llm/compatibility/probing";
 import type { ApiResponse } from "@ai-novel/shared/types/api";
+import { PROVIDER_AUTH_MODES } from "@ai-novel/shared/types/llm";
 import { z } from "zod";
 import { prisma } from "../db/prisma";
 import { llmConnectivityService } from "../llm/connectivity";
 import { getStructuredFallbackSettings, saveStructuredFallbackSettings } from "../llm/structuredFallbackSettings";
-import { getProviderModels } from "../llm/modelCatalog";
+import { filterHiddenModels, getProviderModels, parseHiddenModels } from "../llm/modelCatalog";
 import { listModelRouteConfigs, MODEL_ROUTE_TASK_TYPES, upsertModelRouteConfig } from "../llm/modelRouter";
 import { llmProviderSchema } from "../llm/providerSchema";
 import { getProviderEnvApiKey, getProviderEnvModel, isBuiltInProvider, PROVIDERS } from "../llm/providers";
 import { authMiddleware } from "../middleware/auth";
 import { AppError } from "../middleware/errorHandler";
 import { validate } from "../middleware/validate";
+import { getUseProviderDefaultOutputLimit, saveUseProviderDefaultOutputLimit } from "../platform/llm/execution";
 
 const router = Router();
 
@@ -19,6 +22,7 @@ const llmTestSchema = z.object({
   apiKey: z.string().trim().optional(),
   model: z.string().trim().optional(),
   baseURL: z.string().trim().url("API URL 格式不正确。").optional(),
+  authMode: z.enum(PROVIDER_AUTH_MODES).optional(),
   probeMode: z.enum(["plain", "structured", "both"]).optional(),
 });
 
@@ -27,16 +31,16 @@ const structuredFallbackSchema = z.object({
   provider: z.string().trim().min(1).optional(),
   model: z.string().trim().min(1).optional(),
   temperature: z.number().min(0).max(2).optional(),
-  maxTokens: z.union([z.number().int().min(64).max(32768), z.null()]).optional(),
+  maxTokens: z.union([z.number().int().positive(), z.null()]).optional(),
+  retryCount: z.number().int().min(0).max(3).optional(),
 });
+const outputLimitSettingsSchema = z.object({ useProviderDefaultOutputLimit: z.boolean() });
 
 router.use(authMiddleware);
 
 router.get("/providers", async (_req, res, next) => {
   try {
-    const keys = await prisma.aPIKey.findMany({
-      orderBy: [{ createdAt: "asc" }],
-    });
+    const keys = await prisma.aPIKey.findMany({ orderBy: [{ createdAt: "asc" }] });
     const keyMap = new Map(keys.map((item) => [item.provider, item]));
 
     const builtInEntries = await Promise.all(
@@ -45,12 +49,12 @@ router.get("/providers", async (_req, res, next) => {
         const currentModel = keyConfig?.model?.trim()
           || getProviderEnvModel(provider)
           || config.defaultModel;
-        const models = await getProviderModels(provider, {
+        const models = filterHiddenModels(await getProviderModels(provider, {
           apiKey: keyConfig?.key ?? getProviderEnvApiKey(provider),
           baseURL: keyConfig?.baseURL ?? undefined,
           fallbackModel: currentModel,
           fallbackModels: [...config.models, currentModel],
-        });
+        }), parseHiddenModels(keyConfig?.hiddenModels), currentModel);
         return [provider, {
           name: config.name,
           defaultModel: currentModel,
@@ -64,12 +68,13 @@ router.get("/providers", async (_req, res, next) => {
         .filter((item) => !isBuiltInProvider(item.provider))
         .map(async (item) => {
           const currentModel = item.model?.trim() || "";
-          const models = await getProviderModels(item.provider, {
+          const models = filterHiddenModels(await getProviderModels(item.provider, {
             apiKey: item.key ?? undefined,
             baseURL: item.baseURL ?? undefined,
+            authMode: item.authMode === "x-api-key" || item.authMode === "none" ? item.authMode : "bearer",
             fallbackModel: currentModel,
             fallbackModels: [currentModel],
-          });
+          }), parseHiddenModels(item.hiddenModels), currentModel);
           return [item.provider, {
             name: item.displayName?.trim() || item.provider,
             defaultModel: currentModel,
@@ -92,15 +97,36 @@ router.get("/providers", async (_req, res, next) => {
 
 router.get("/model-routes", async (_req, res, next) => {
   try {
+    const [routes, useProviderDefaultOutputLimit] = await Promise.all([listModelRouteConfigs(), getUseProviderDefaultOutputLimit()]);
     const data = {
       taskTypes: MODEL_ROUTE_TASK_TYPES,
-      routes: await listModelRouteConfigs(),
+      routes,
+      useProviderDefaultOutputLimit,
     };
     res.status(200).json({
       success: true,
       data,
       message: "模型路由配置已加载。",
     } satisfies ApiResponse<typeof data>);
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.put("/model-routes/output-limit", validate({ body: outputLimitSettingsSchema }), async (req, res, next) => {
+  try {
+    const { useProviderDefaultOutputLimit } = req.body as z.infer<typeof outputLimitSettingsSchema>;
+    const data = { useProviderDefaultOutputLimit: await saveUseProviderDefaultOutputLimit(useProviderDefaultOutputLimit) };
+    res.json({ success: true, data } satisfies ApiResponse<typeof data>);
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get("/model-routes/connectivity", async (_req, res, next) => {
+  try {
+    const data = await llmConnectivityService.getModelRouteReport();
+    res.json({ success: true, data, message: "读取上次模型检测结果。" } satisfies ApiResponse<typeof data>);
   } catch (error) {
     next(error);
   }
@@ -158,9 +184,9 @@ const modelRouteUpsertSchema = z.object({
   provider: z.string().trim().min(1),
   model: z.string().trim().min(1),
   temperature: z.number().min(0).max(2).optional(),
-  maxTokens: z.union([z.number().int().min(64).max(16384), z.null()]).optional(),
+  maxTokens: z.union([z.number().int().positive(), z.null()]).optional(),
   requestProtocol: z.enum(["auto", "openai_compatible", "anthropic"]).optional(),
-  structuredResponseFormat: z.enum(["auto", "json_schema", "json_object", "prompt_json"]).optional(),
+  structuredResponseFormat: z.enum(["auto", "json_schema", "json_object", "tool_calling", "prompt_json"]).optional(),
 });
 
 router.put(
@@ -177,6 +203,7 @@ router.put(
         requestProtocol: body.requestProtocol,
         structuredResponseFormat: body.structuredResponseFormat,
       });
+      void probeIfEnabled({ provider: body.provider, model: body.model, requestProtocol: body.requestProtocol }).catch(() => undefined);
       res.status(200).json({
         success: true,
         message: "模型路由已更新。",
@@ -192,8 +219,8 @@ router.post(
   validate({ body: llmTestSchema }),
   async (req, res, next) => {
     try {
-      const { provider, apiKey, model, baseURL, probeMode } = req.body as z.infer<typeof llmTestSchema>;
-      const result = await llmConnectivityService.testConnection({ provider, apiKey, model, baseURL, probeMode });
+      const { provider, apiKey, model, baseURL, authMode, probeMode } = req.body as z.infer<typeof llmTestSchema>;
+      const result = await llmConnectivityService.testConnection({ provider, apiKey, model, baseURL, authMode, probeMode });
       const shouldFail =
         probeMode === "structured"
           ? result.structured?.ok === false

@@ -20,6 +20,7 @@ export interface RouteDraft {
 
 export interface StructuredFallbackDraft extends RouteDraft {
   enabled: boolean;
+  retryCount: string;
 }
 
 export type ConnectivityState = "idle" | "checking" | "healthy" | "failed";
@@ -59,7 +60,7 @@ export function getStructuredResponseFormatOptions(
 ): ModelRouteStructuredResponseFormat[] {
   return requestProtocol === "anthropic"
     ? ["prompt_json"]
-    : ["auto", "json_schema", "json_object", "prompt_json"];
+    : ["auto", "json_schema", "json_object", "tool_calling", "prompt_json"];
 }
 
 function parseTemperature(value: string, fallback: number): number {
@@ -74,6 +75,14 @@ function parseMaxTokens(value: string): number | null {
   }
   const parsed = Number(trimmed);
   return Number.isFinite(parsed) ? Math.floor(parsed) : null;
+}
+
+export function parseStructuredRetryCount(value: string, fallback = 1): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) {
+    return fallback;
+  }
+  return Math.min(3, Math.max(0, Math.floor(parsed)));
 }
 
 export function buildRouteSavePayload(taskType: ModelRouteTaskType, draft: RouteDraft): RouteSavePayload {
@@ -100,32 +109,6 @@ export function isSameRouteDraft(draft: RouteDraft, route: SavedModelRoute | und
     && draft.structuredResponseFormat === route.structuredResponseFormat;
 }
 
-export function formatStructuredStatus(status: ModelRouteConnectivityStatus["structured"]): string {
-  if (!status) {
-    return "结构化诊断：未执行";
-  }
-  if (status.ok) {
-    return `结构化正常 · ${status.requestProtocol ?? "auto"} · ${status.strategy ?? "prompt_json"}${status.reasoningForcedOff ? " · 会关闭 thinking" : ""}`;
-  }
-  return `结构化异常 · ${status.errorCategory ?? "unknown"} · ${status.error ?? "未知错误"}`;
-}
-
-export function formatConnectivityStatus(status?: ModelRouteConnectivityStatus | null): string {
-  if (!status) {
-    return "尚未检测生效路由。";
-  }
-  const parts: string[] = [];
-  if (status.plain) {
-    parts.push(
-      status.plain.ok
-        ? `普通连通正常${status.plain.latency != null ? ` · ${status.plain.latency}ms` : ""}`
-        : `普通连通失败 · ${status.plain.error ?? "未知错误"}`,
-    );
-  }
-  parts.push(formatStructuredStatus(status.structured));
-  return `${status.provider} / ${status.model} · ${parts.join(" · ")}`;
-}
-
 export function resolveConnectivityState(
   status: ModelRouteConnectivityStatus | undefined,
   checking: boolean,
@@ -144,3 +127,5 @@ export function resolveConnectivityState(
   }
   return "idle";
 }
+
+export {formatStructuredStatus,formatConnectivityStatus} from "./models/routes/index.ts";

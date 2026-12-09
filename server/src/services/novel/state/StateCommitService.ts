@@ -1,80 +1,48 @@
 import type {
+  ContentProvenance,
   StateChangeProposal,
   StateCommitResult,
-  StateVersionRecord,
 } from "@ai-novel/shared/types/canonicalState";
 import { characterResourceUpdatePayloadSchema } from "@ai-novel/shared/types/characterResource";
 import type { Prisma } from "@prisma/client";
-import { prisma } from "../../../db/prisma";
-import { characterResourceLedgerService } from "../characterResource/CharacterResourceLedgerService";
+import { stateProposalStore, toStateProposal, type PersistedProposalRow } from "./persistence/StateProposalStore";
+import { compactText, buildVersionSummary, validateStateProposals } from "./domain/StateProposalPolicy";
+import { ChapterArtifactContentVersionError, buildChapterArtifactContentHash } from "../runtime/artifactSync/contracts";
+import { applyCommittedProposal } from "./application/CommittedProposalApplication";
+import { compactText as compactResourceText, normalizeResourceKey } from "../characterResource/characterResourceShared";
 import { characterResourceValidationService } from "../characterResource/CharacterResourceValidationService";
 import { canonicalStateService } from "./CanonicalStateService";
 import { chapterFactExtractor, type ChapterFactExtractorInput } from "./ChapterFactExtractor";
 import { stateVersionLog } from "./StateVersionLog";
-
-const AUTO_COMMIT_TYPES = new Set<StateChangeProposal["proposalType"]>([
-  "event_record",
-  "character_state_update",
-  "payoff_progression",
-  "conflict_update",
-  "character_resource_update",
-]);
-
-const ALWAYS_REVIEW_TYPES = new Set<StateChangeProposal["proposalType"]>([
-  "relation_state_update",
-  "information_disclosure",
-  "world_rule_change",
-  "book_contract_change",
-]);
-
-function compactText(value: string | null | undefined): string {
-  return String(value ?? "").replace(/\s+/g, " ").trim();
-}
-
-function parseJsonRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function buildVersionSummary(
-  chapterOrder: number | undefined,
-  committed: StateChangeProposal[],
-): string {
-  const label = typeof chapterOrder === "number" ? `chapter ${chapterOrder}` : "novel";
-  const typeSummary = Array.from(
-    committed.reduce((accumulator, proposal) => {
-      accumulator.set(
-        proposal.proposalType,
-        (accumulator.get(proposal.proposalType) ?? 0) + 1,
-      );
-      return accumulator;
-    }, new Map<string, number>()),
-  )
-    .map(([proposalType, count]) => `${proposalType} x${count}`)
-    .join(", ");
-  return typeSummary ? `${label} committed ${typeSummary}` : `${label} canonical state refreshed`;
-}
+import {
+  attachProposalSourceQuality,
+  normalizeContentProvenance,
+  resolveProposalSourceQuality,
+} from "./stateProposalSourceQuality";
 
 export interface StateCommitServiceInput extends ChapterFactExtractorInput {
   proposals?: StateChangeProposal[];
   skipFactExtraction?: boolean;
+  contentProvenance?: ContentProvenance;
+  expectedChapterContent?: string;
+  artifactResourceReview?: { approvedResourceKeys: readonly string[]; pendingResourceKeys: readonly string[] };
 }
 
-interface PersistedProposalRow {
-  id: string;
+export interface CommitExistingProposalsInput {
   novelId: string;
-  chapterId: string | null;
-  sourceSnapshotId: string | null;
-  sourceType: string;
-  sourceStage: string | null;
-  proposalType: string;
-  riskLevel: string;
-  status: string;
-  summary: string;
-  payloadJson: string;
-  evidenceJson: string | null;
-  validationNotesJson: string | null;
+  proposalIds: string[];
+  chapterId?: string | null;
+  chapterOrder?: number | null;
+  sourceType?: string;
+  sourceStage?: string | null;
+  reason: string;
+  automaticResourceReview?: AutomaticResourceReview;
+}
+
+/** Internal authority issued after an AI review of this exact saved chapter. */
+export interface AutomaticResourceReview {
+  expectedChapterContent: string;
+  assertExecutionOwnership: (db?: Prisma.TransactionClient) => Promise<void>;
 }
 
 export class StateCommitService {
@@ -83,120 +51,118 @@ export class StateCommitService {
     const rawProposals = input.proposals
       ? extractedProposals.concat(input.proposals)
       : extractedProposals;
-    const validation = this.validate(rawProposals);
-    const persisted = await this.persistValidated(validation);
+    const inputSourceQuality = normalizeContentProvenance(input.contentProvenance);
+    const proposals = rawProposals.map((proposal) => attachProposalSourceQuality(
+      proposal,
+      inputSourceQuality === "debt" ? "debt" : resolveProposalSourceQuality(proposal),
+    ));
+    const validation = await this.applyCharacterResourceConflictChecks(
+      input.novelId,
+      this.validate(proposals, input.artifactResourceReview ? {
+        review: input.artifactResourceReview, novelId: input.novelId, chapterId: input.chapterId,
+        content: input.expectedChapterContent,
+      } : undefined),
+    );
+    return this.persistValidated(validation, input);
+  }
 
-    let versionRecord: StateVersionRecord | null = null;
-    if (persisted.committed.length > 0) {
-      const snapshot = await canonicalStateService.getSnapshot(input.novelId, {
-        chapterId: input.chapterId,
-        chapterOrder: input.chapterOrder,
-        includeCurrentChapterState: true,
-      });
-      versionRecord = await stateVersionLog.createVersion({
-        novelId: input.novelId,
-        chapterId: input.chapterId ?? null,
-        sourceType: input.sourceType ?? "chapter_runtime",
-        sourceStage: input.sourceStage ?? "chapter_execution",
-        summary: buildVersionSummary(input.chapterOrder, persisted.committed),
-        acceptedProposalIds: persisted.committed.map((proposal) => proposal.id).filter((id): id is string => Boolean(id)),
-        snapshot,
-      });
-      await prisma.stateChangeProposal.updateMany({
-        where: {
-          id: {
-            in: persisted.committed.map((proposal) => proposal.id).filter((id): id is string => Boolean(id)),
-          },
-        },
-        data: {
-          committedVersionId: versionRecord.id,
-        },
-      });
+  async commitExistingProposals(input: CommitExistingProposalsInput): Promise<StateCommitResult> {
+    if (input.automaticResourceReview) return this.commitReviewedResourceProposals(input);
+    const proposalIds = Array.from(new Set(input.proposalIds.map((id) => compactText(id)).filter(Boolean)));
+    if (proposalIds.length === 0) {
+      return {
+        versionRecord: null,
+        committed: [],
+        pendingReview: [],
+        rejected: [],
+      };
     }
+
+    const committed: StateChangeProposal[] = [];
+    return stateProposalStore.transaction(async (tx) => {
+      const rows = await stateProposalStore.findPending(input.novelId, proposalIds, tx);
+      for (const row of rows) {
+        const proposal = toStateProposal(row);
+        const confirmed = {
+          ...proposal,
+          status: "committed" as const,
+          validationNotes: proposal.validationNotes.concat(`proposal_commit:${input.reason}`),
+        };
+        if (!await stateProposalStore.claimPending(confirmed, tx)) continue;
+        await applyCommittedProposal(tx, confirmed);
+        committed.push(confirmed);
+      }
+      if (!committed.length) return { versionRecord: null, committed, pendingReview: [], rejected: [] };
+      return this.recordExistingProposalVersion(input, committed, tx);
+    });
+  }
+
+  private async commitReviewedResourceProposals(input: CommitExistingProposalsInput): Promise<StateCommitResult> {
+    const review = input.automaticResourceReview!;
+    if (!input.chapterId) throw new Error("自动资源确认必须绑定已保存章节。");
+    const committed: StateChangeProposal[] = [];
+    const pendingReview: StateChangeProposal[] = [];
+    const rejected: StateChangeProposal[] = [];
+    return stateProposalStore.transaction(async tx => {
+      await review.assertExecutionOwnership(tx);
+      const chapter = await stateProposalStore.findSavedChapter(input.novelId, input.chapterId!, review.expectedChapterContent, tx);
+      if (!chapter) throw new ChapterArtifactContentVersionError("章节正文版本已变化，已拒绝自动资源确认。");
+      const rows = await stateProposalStore.findReviewedResources(input.novelId, chapter.id, input.proposalIds, tx);
+      for (const row of rows) {
+        const proposal = toStateProposal(row);
+        if (proposal.payload.syncContentHash !== buildChapterArtifactContentHash(review.expectedChapterContent)
+          || proposal.payload.chapterOrder !== chapter.order) {
+          pendingReview.push(proposal);
+          continue;
+        }
+        const validated = characterResourceValidationService.validateProposal(proposal, { automaticReviewApproved: true });
+        if (validated.status === "rejected") { rejected.push(validated); continue; }
+        if (validated.status !== "committed") { pendingReview.push(validated); continue; }
+        const conflicts = await this.findCharacterResourceConflictNotes(input.novelId, validated, tx);
+        if (conflicts.length) {
+          const blocked = { ...validated, status: "pending_review" as const, riskLevel: "high" as const,
+            validationNotes: validated.validationNotes.concat(conflicts) };
+          await stateProposalStore.saveConflict(blocked, tx);
+          pendingReview.push(blocked);
+          continue;
+        }
+        const notes = validated.validationNotes.concat(`proposal_commit:${input.reason}`);
+        if (!await stateProposalStore.claimPending({ ...validated, validationNotes: notes }, tx)) continue;
+        await applyCommittedProposal(tx, validated);
+        committed.push({ ...validated, validationNotes: notes });
+      }
+      if (!committed.length) return { versionRecord: null, committed, pendingReview, rejected };
+      return { ...await this.recordExistingProposalVersion(input, committed, tx), pendingReview, rejected };
+    });
+  }
+
+  private async recordExistingProposalVersion(input: CommitExistingProposalsInput, committed: StateChangeProposal[], tx: Prisma.TransactionClient): Promise<StateCommitResult> {
+    const snapshot = await canonicalStateService.getSnapshot(input.novelId, {
+      chapterId: input.chapterId ?? committed[0]?.chapterId ?? undefined,
+      chapterOrder: input.chapterOrder ?? undefined,
+      includeCurrentChapterState: true,
+    }, tx);
+    const versionRecord = await stateVersionLog.createVersion({
+      novelId: input.novelId,
+      chapterId: input.chapterId ?? committed[0]?.chapterId ?? null,
+      sourceType: input.sourceType ?? "manual_state_commit",
+      sourceStage: input.sourceStage ?? "proposal_confirmation",
+      summary: buildVersionSummary(input.chapterOrder ?? undefined, committed),
+      acceptedProposalIds: committed.map((proposal) => proposal.id).filter((id): id is string => Boolean(id)),
+      snapshot,
+    }, tx);
+    await stateProposalStore.attachVersion(committed, versionRecord.id, tx);
 
     return {
       versionRecord,
-      committed: persisted.committed,
-      pendingReview: persisted.pendingReview,
-      rejected: persisted.rejected,
+      committed,
+      pendingReview: [],
+      rejected: [],
     };
   }
 
-  validate(proposals: StateChangeProposal[]): {
-    accepted: StateChangeProposal[];
-    pendingReview: StateChangeProposal[];
-    rejected: StateChangeProposal[];
-  } {
-    const accepted: StateChangeProposal[] = [];
-    const pendingReview: StateChangeProposal[] = [];
-    const rejected: StateChangeProposal[] = [];
-
-    for (const proposal of proposals) {
-      const normalized = {
-        ...proposal,
-        summary: compactText(proposal.summary),
-        evidence: proposal.evidence.map((item) => compactText(item)).filter(Boolean),
-        validationNotes: proposal.validationNotes.map((item) => compactText(item)).filter(Boolean),
-      } satisfies StateChangeProposal;
-
-      if (!normalized.summary) {
-        rejected.push({
-          ...normalized,
-          status: "rejected",
-          validationNotes: normalized.validationNotes.concat("missing summary"),
-        });
-        continue;
-      }
-
-      if (normalized.proposalType === "character_resource_update") {
-        const resourceValidation = characterResourceValidationService.validateProposal(normalized);
-        if (resourceValidation.status === "committed") {
-          accepted.push(resourceValidation);
-        } else if (resourceValidation.status === "pending_review") {
-          pendingReview.push(resourceValidation);
-        } else {
-          rejected.push(resourceValidation);
-        }
-        continue;
-      }
-
-      if (ALWAYS_REVIEW_TYPES.has(normalized.proposalType) || normalized.riskLevel === "high") {
-        pendingReview.push({
-          ...normalized,
-          status: "pending_review",
-          validationNotes: normalized.validationNotes.concat("requires manual review"),
-        });
-        continue;
-      }
-
-      if (!AUTO_COMMIT_TYPES.has(normalized.proposalType)) {
-        rejected.push({
-          ...normalized,
-          status: "rejected",
-          validationNotes: normalized.validationNotes.concat("unsupported proposal type"),
-        });
-        continue;
-      }
-
-      if (normalized.proposalType === "character_state_update") {
-        const payload = parseJsonRecord(normalized.payload);
-        if (typeof payload.characterId !== "string" || !compactText(payload.characterId)) {
-          rejected.push({
-            ...normalized,
-            status: "rejected",
-            validationNotes: normalized.validationNotes.concat("missing characterId"),
-          });
-          continue;
-        }
-      }
-
-      accepted.push({
-        ...normalized,
-        status: "committed",
-      });
-    }
-
-    return { accepted, pendingReview, rejected };
+  validate(...args: Parameters<typeof validateStateProposals>) {
+    return validateStateProposals(...args);
   }
 
   private async persistValidated(
@@ -205,155 +171,157 @@ export class StateCommitService {
       pendingReview: StateChangeProposal[];
       rejected: StateChangeProposal[];
     },
-  ): Promise<{
-    committed: StateChangeProposal[];
-    pendingReview: StateChangeProposal[];
-    rejected: StateChangeProposal[];
-  }> {
+    input: StateCommitServiceInput,
+  ): Promise<StateCommitResult> {
     const committedRows: PersistedProposalRow[] = [];
     const pendingRows: PersistedProposalRow[] = [];
     const rejectedRows: PersistedProposalRow[] = [];
 
-    await prisma.$transaction(async (tx) => {
+    return stateProposalStore.transaction(async (tx) => {
+      await stateProposalStore.assertArtifactIntegrity({ ...input, artifactResourceReview: Boolean(input.artifactResourceReview) }, tx);
       for (const proposal of validation.accepted) {
-        const created = await tx.stateChangeProposal.create({
-          data: {
-            novelId: proposal.novelId,
-            chapterId: proposal.chapterId ?? null,
-            sourceSnapshotId: proposal.sourceSnapshotId ?? null,
-            sourceType: proposal.sourceType,
-            sourceStage: proposal.sourceStage ?? null,
-            proposalType: proposal.proposalType,
-            riskLevel: proposal.riskLevel,
-            status: "committed",
-            summary: proposal.summary,
-            payloadJson: JSON.stringify(proposal.payload),
-            evidenceJson: JSON.stringify(proposal.evidence),
-            validationNotesJson: JSON.stringify(proposal.validationNotes),
-          },
-        });
+        if (input.artifactResourceReview && proposal.proposalType === "character_resource_update") {
+          const conflicts = await this.findCharacterResourceConflictNotes(input.novelId, proposal, tx);
+          if (conflicts.length) {
+            validation.pendingReview.push({...proposal, status: "pending_review", riskLevel: "high", validationNotes: proposal.validationNotes.concat(conflicts)});
+            continue;
+          }
+        }
+        const created = await stateProposalStore.create(proposal, "committed", tx);
         committedRows.push(created);
-        await this.applyCommittedProposal(tx, proposal);
+        await applyCommittedProposal(tx, proposal);
       }
 
       for (const proposal of validation.pendingReview) {
-        const created = await tx.stateChangeProposal.create({
-          data: {
-            novelId: proposal.novelId,
-            chapterId: proposal.chapterId ?? null,
-            sourceSnapshotId: proposal.sourceSnapshotId ?? null,
-            sourceType: proposal.sourceType,
-            sourceStage: proposal.sourceStage ?? null,
-            proposalType: proposal.proposalType,
-            riskLevel: proposal.riskLevel,
-            status: "pending_review",
-            summary: proposal.summary,
-            payloadJson: JSON.stringify(proposal.payload),
-            evidenceJson: JSON.stringify(proposal.evidence),
-            validationNotesJson: JSON.stringify(proposal.validationNotes),
-          },
-        });
+        const created = await stateProposalStore.create(proposal, "pending_review", tx);
         pendingRows.push(created);
       }
 
       for (const proposal of validation.rejected) {
-        const created = await tx.stateChangeProposal.create({
-          data: {
-            novelId: proposal.novelId,
-            chapterId: proposal.chapterId ?? null,
-            sourceSnapshotId: proposal.sourceSnapshotId ?? null,
-            sourceType: proposal.sourceType,
-            sourceStage: proposal.sourceStage ?? null,
-            proposalType: proposal.proposalType,
-            riskLevel: proposal.riskLevel,
-            status: "rejected",
-            summary: proposal.summary,
-            payloadJson: JSON.stringify(proposal.payload),
-            evidenceJson: JSON.stringify(proposal.evidence),
-            validationNotesJson: JSON.stringify(proposal.validationNotes),
-          },
-        });
+        const created = await stateProposalStore.create(proposal, "rejected", tx);
         rejectedRows.push(created);
       }
+      const committed = committedRows.map(toStateProposal);
+      const result = committed.length ? await this.recordExistingProposalVersion({
+        novelId: input.novelId,
+        chapterId: input.chapterId,
+        chapterOrder: input.chapterOrder,
+        sourceType: input.sourceType ?? "chapter_runtime",
+        sourceStage: input.sourceStage ?? "chapter_execution",
+        reason: "validated_proposals",
+        proposalIds: committed.map(proposal => proposal.id!),
+      }, committed, tx) : { versionRecord: null, committed };
+      return {
+        ...result,
+        pendingReview: pendingRows.map(toStateProposal),
+        rejected: rejectedRows.map(toStateProposal),
+      };
     });
-
-    return {
-      committed: committedRows.map((row) => this.toProposal(row)),
-      pendingReview: pendingRows.map((row) => this.toProposal(row)),
-      rejected: rejectedRows.map((row) => this.toProposal(row)),
-    };
   }
 
-  private async applyCommittedProposal(
-    tx: Prisma.TransactionClient,
-    proposal: StateChangeProposal,
-  ): Promise<void> {
-    if (proposal.proposalType === "character_resource_update") {
-      const payload = characterResourceUpdatePayloadSchema.safeParse(proposal.payload);
-      if (!payload.success) {
-        return;
+  private async applyCharacterResourceConflictChecks(
+    novelId: string,
+    validation: {
+      accepted: StateChangeProposal[];
+      pendingReview: StateChangeProposal[];
+      rejected: StateChangeProposal[];
+    },
+  ): Promise<{
+    accepted: StateChangeProposal[];
+    pendingReview: StateChangeProposal[];
+    rejected: StateChangeProposal[];
+  }> {
+    const accepted: StateChangeProposal[] = [];
+    const pendingReview = [...validation.pendingReview];
+
+    for (const proposal of validation.accepted) {
+      if (proposal.proposalType !== "character_resource_update") {
+        accepted.push(proposal);
+        continue;
       }
-      await characterResourceLedgerService.applyCommittedUpdate(tx, {
-        novelId: proposal.novelId,
-        chapterId: proposal.chapterId ?? null,
-        chapterOrder: typeof payload.data.chapterOrder === "number" ? payload.data.chapterOrder : null,
-        payload: payload.data,
-        evidence: proposal.evidence,
-        validationNotes: proposal.validationNotes,
+      const conflictNotes = await this.findCharacterResourceConflictNotes(novelId, proposal);
+      if (conflictNotes.length === 0) {
+        accepted.push(proposal);
+        continue;
+      }
+      pendingReview.push({
+        ...proposal,
+        status: "pending_review",
+        riskLevel: "high",
+        validationNotes: proposal.validationNotes.concat(conflictNotes),
       });
-      return;
     }
 
-    if (proposal.proposalType !== "character_state_update") {
-      return;
-    }
-
-    const payload = parseJsonRecord(proposal.payload);
-    const characterId = typeof payload.characterId === "string" ? payload.characterId : "";
-    if (!characterId) {
-      return;
-    }
-
-    await tx.character.update({
-      where: { id: characterId },
-      data: {
-        currentState: typeof payload.currentState === "string" ? compactText(payload.currentState) || null : null,
-        currentGoal: typeof payload.currentGoal === "string" ? compactText(payload.currentGoal) || null : null,
-        lastEvolvedAt: new Date(),
-      },
-    }).catch(() => null);
-  }
-
-  private toProposal(row: PersistedProposalRow): StateChangeProposal {
     return {
-      id: row.id,
-      novelId: row.novelId,
-      chapterId: row.chapterId ?? null,
-      sourceSnapshotId: row.sourceSnapshotId ?? null,
-      sourceType: row.sourceType,
-      sourceStage: row.sourceStage ?? null,
-      proposalType: row.proposalType as StateChangeProposal["proposalType"],
-      riskLevel: row.riskLevel as StateChangeProposal["riskLevel"],
-      status: row.status as StateChangeProposal["status"],
-      summary: row.summary,
-      payload: JSON.parse(row.payloadJson) as Record<string, unknown>,
-      evidence: this.parseStringArray(row.evidenceJson),
-      validationNotes: this.parseStringArray(row.validationNotesJson),
+      accepted,
+      pendingReview,
+      rejected: validation.rejected,
     };
   }
 
-  private parseStringArray(value: string | null | undefined): string[] {
-    if (!value?.trim()) {
+  private async findCharacterResourceConflictNotes(
+    novelId: string,
+    proposal: StateChangeProposal,
+    db?: Pick<Prisma.TransactionClient, "characterResourceLedgerItem">,
+  ): Promise<string[]> {
+    const parsed = characterResourceUpdatePayloadSchema.safeParse(proposal.payload);
+    if (!parsed.success) {
       return [];
     }
-    try {
-      const parsed = JSON.parse(value) as unknown;
-      return Array.isArray(parsed)
-        ? parsed.map((item) => compactText(String(item ?? ""))).filter(Boolean)
-        : [];
-    } catch {
+    const payload = parsed.data;
+    const resourceKey = compactResourceText(payload.resourceKey)
+      || normalizeResourceKey({
+        name: payload.resourceName,
+        holderCharacterId: payload.holderCharacterId,
+        ownerName: payload.ownerName,
+      });
+    const existing = await stateProposalStore.findResource(novelId, resourceKey, db);
+    if (!existing) {
       return [];
     }
+
+    const notes: string[] = [];
+    const existingOrder = existing.lastTouchedChapterOrder ?? 0;
+    if (typeof payload.chapterOrder === "number" && existingOrder > payload.chapterOrder) {
+      notes.push("resource_conflict: a newer chapter has already updated this resource");
+    }
+    if (
+      payload.previousHolderCharacterId
+      && existing.holderCharacterId
+      && payload.previousHolderCharacterId !== existing.holderCharacterId
+    ) {
+      notes.push(`resource_conflict: expected previous holder ${payload.previousHolderCharacterId}, ledger holder is ${existing.holderCharacterId}`);
+    }
+    if (
+      payload.updateType === "transferred"
+      && payload.holderCharacterId
+      && existing.holderCharacterId
+      && payload.holderCharacterId === existing.holderCharacterId
+    ) {
+      notes.push("resource_conflict: transfer proposal keeps the same holder as the current ledger");
+    }
+    if (
+      payload.ownerType === "character"
+      && payload.ownerId
+      && existing.ownerCharacterId
+      && payload.ownerId !== existing.ownerCharacterId
+    ) {
+      notes.push(`resource_conflict: proposal owner ${payload.ownerId} does not match ledger owner ${existing.ownerCharacterId}`);
+    }
+    if (
+      (existing.status === "destroyed" || existing.status === "consumed" || existing.status === "lost")
+      && (payload.statusAfter === "available" || payload.statusAfter === "borrowed" || payload.statusAfter === "transferred")
+      && payload.updateType !== "recovered"
+    ) {
+      notes.push(`resource_conflict: ledger status is ${existing.status}, direct reuse requires recovery evidence`);
+    }
+    if (existing.readerKnows && !payload.visibilityAfter.readerKnows) {
+      notes.push("resource_conflict: reader visibility cannot regress from known to unknown");
+    }
+    if (existing.holderKnows && !payload.visibilityAfter.holderKnows) {
+      notes.push("resource_conflict: holder visibility cannot regress from known to unknown");
+    }
+    return notes;
   }
 }
 

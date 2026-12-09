@@ -1,3 +1,4 @@
+import { DirectorTaskStateWriter } from "../state";
 import { randomUUID } from "node:crypto";
 import {
   DIRECTOR_CANDIDATE_SETUP_STEPS,
@@ -10,112 +11,39 @@ import {
   type DirectorCandidatesRequest,
   type DirectorCandidatesResponse,
   type DirectorCorrectionPreset,
-  type DirectorProjectContextInput,
   type DirectorRefineResponse,
   type DirectorRefinementRequest,
 } from "@ai-novel/shared/types/novelDirector";
-import type { TitleFactorySuggestion } from "@ai-novel/shared/types/title";
+import type { NovelCreateResourceRecommendation } from "@ai-novel/shared/types/novelResourceRecommendation";
+import { buildCandidateReferenceContext } from "../reference";
+import { runCandidateStructuredCall } from "./candidateStructuredCall";
 import { runStructuredPrompt } from "../../../../prompting/core/promptRunner";
+import { novelCreateResourceRecommendationService } from "../../NovelCreateResourceRecommendationService";
 import {
   buildDirectorCandidateContextBlocks,
   directorCandidatePatchPrompt,
   directorCandidatePrompt,
+  directorDirectionPairPrompt,
 } from "../../../../prompting/prompts/novel/directorPlanning.prompts";
 import { titleGenerationService } from "../../../title/TitleGenerationService";
-import { isNearDuplicateTitle } from "../../../title/titleGeneration.shared";
 import type { NovelWorkflowService } from "../../workflow/NovelWorkflowService";
 import {
+  buildCandidateTitleBrief,
   buildRefinementSummary,
   buildWorkflowSeedPayload,
   enhanceCandidateTitles,
+  mergeTitleOptions,
   normalizeCandidate,
+  selectDistinctCandidateTitle,
   type CandidateGenerationContext,
 } from "../runtime/novelDirectorHelpers";
 import { DIRECTOR_PROGRESS } from "../projections/novelDirectorProgress";
+import { marketRadarService } from "../../../../modules/marketRadar/application/MarketRadarService";
 
 type WorkflowDependency = Pick<NovelWorkflowService, "bootstrapTask" | "markTaskRunning" | "recordCandidateSelectionRequired">;
 
 function clampTemperature(value: number | undefined, ceiling: number): number {
   return Math.min(value ?? ceiling, ceiling);
-}
-
-function buildFallbackTitleOption(candidate: DirectorCandidate): TitleFactorySuggestion {
-  return {
-    title: candidate.workingTitle,
-    clickRate: 60,
-    style: "high_concept",
-    angle: "当前方案书名",
-    reason: "沿用当前方案书名。",
-  };
-}
-
-function mergeTitleOptions(
-  generatedTitles: TitleFactorySuggestion[],
-  candidate: DirectorCandidate,
-): TitleFactorySuggestion[] {
-  const merged: TitleFactorySuggestion[] = [];
-  for (const option of generatedTitles) {
-    if (!merged.some((existing) => isNearDuplicateTitle(existing.title, option.title))) {
-      merged.push(option);
-    }
-  }
-
-  const fallback = buildFallbackTitleOption(candidate);
-  if (!merged.some((existing) => isNearDuplicateTitle(existing.title, fallback.title))) {
-    merged.push(fallback);
-  }
-
-  return merged.slice(0, 4);
-}
-
-function buildTargetedTitleBrief(input: {
-  candidate: DirectorCandidate;
-  idea: string;
-  context: DirectorProjectContextInput;
-  feedback: string;
-}): string {
-  const currentTitleGroup = [
-    input.candidate.workingTitle,
-    ...(input.candidate.titleOptions ?? []).map((item) => item.title),
-  ]
-    .filter(Boolean)
-    .join("、");
-  const readerChannel = readerChannelPreferenceLabel(input.context.readerChannelPreference);
-
-  return [
-    `故事灵感：${input.idea.trim()}`,
-    `当前方案：${input.candidate.workingTitle}`,
-    `作品定位：${input.candidate.positioning}`,
-    `核心卖点：${input.candidate.sellingPoint}`,
-    `主线冲突：${input.candidate.coreConflict}`,
-    `主角路径：${input.candidate.protagonistPath}`,
-    `主钩子：${input.candidate.hookStrategy}`,
-    `推进循环：${input.candidate.progressionLoop}`,
-    input.candidate.toneKeywords.length > 0 ? `气质关键词：${input.candidate.toneKeywords.join("、")}` : "",
-    input.context.targetAudience?.trim() ? `目标读者：${input.context.targetAudience.trim()}` : "",
-    readerChannel ? `读者频道倾向：${readerChannel}` : "",
-    input.context.competingFeel?.trim() ? `对标气质：${input.context.competingFeel.trim()}` : "",
-    currentTitleGroup ? `当前标题组：${currentTitleGroup}` : "",
-    `标题修正意见：${input.feedback.trim()}`,
-    "请围绕同一套故事方向重做一组更合适的中文网文书名。",
-    "优先响应用户要求的气质修正，比如更都市、更悬疑、更轻巧、更高级感或没那么土。",
-    "不要重复当前这组标题，也不要回退成概念短语、口号名或老套模板名。",
-  ].filter(Boolean).join("\n");
-}
-
-function readerChannelPreferenceLabel(value: DirectorProjectContextInput["readerChannelPreference"]): string {
-  switch (value) {
-    case "ai_judge":
-      return "AI 判断";
-    case "male_oriented":
-      return "男频向";
-    case "female_oriented":
-      return "女频向";
-    case "general":
-      return "泛读者 / 不限定";
-    default:
-      return "";
-  }
 }
 
 function findTargetBatch(previousBatches: DirectorCandidateBatch[], batchId: string): DirectorCandidateBatch {
@@ -167,7 +95,7 @@ export class NovelDirectorCandidateStageService {
     if (!workflowTaskId?.trim()) {
       return;
     }
-    await this.workflowService.markTaskRunning(workflowTaskId, {
+    await new DirectorTaskStateWriter(this.workflowService).markRunning(workflowTaskId, {
       stage: "auto_director",
       itemKey,
       itemLabel,
@@ -175,39 +103,54 @@ export class NovelDirectorCandidateStageService {
     });
   }
 
-  private async generateBatch(context: CandidateGenerationContext & { workflowTaskId?: string }): Promise<{ batch: DirectorCandidateBatch }> {
+  private async generateBatch(context: CandidateGenerationContext & {
+    workflowTaskId?: string;
+    productionFoundation?: NovelCreateResourceRecommendation;
+  }): Promise<{ batch: DirectorCandidateBatch }> {
     await this.markCandidateProgress(
       context.workflowTaskId,
       "candidate_direction_batch",
-      context.batches.length === 0 ? "正在生成第一批书级方案" : "正在按修正意见生成新方案",
+      "正在为你的想法寻找两条不同的故事方向",
       DIRECTOR_PROGRESS.candidateDirectionBatch,
     );
 
-    const parsed = await runStructuredPrompt({
-      asset: directorCandidatePrompt,
-      promptInput: {
-        idea: context.idea,
-        context: context.request,
-        count: context.count,
-        batches: context.batches,
-        presets: context.presets,
-        feedback: context.feedback,
-      },
-      contextBlocks: buildDirectorCandidateContextBlocks({
-        idea: context.idea,
-        context: context.request,
-        latestBatch: context.batches.at(-1),
-        presets: context.presets,
-        feedback: context.feedback,
-      }),
-      options: {
-        provider: context.options.provider,
-        model: context.options.model,
-        temperature: clampTemperature(context.options.temperature, 0.45),
-      },
+    const latestBatch = context.batches.at(-1);
+    const productionFoundation = context.productionFoundation
+      ?? latestBatch?.candidates[0]?.productionFoundation;
+    const referenceContext = context.request.productionFoundationPrompt
+      ? null : await buildCandidateReferenceContext(context.request);
+    const request = {
+      ...context.request,
+      productionFoundationPrompt: context.request.productionFoundationPrompt || [
+        JSON.stringify(productionFoundation),
+        referenceContext?.promptBlock,
+      ].filter(Boolean).join("\n\n"),
+    };
+    const promptInput = {
+      idea: context.idea, context: request, count: context.count, batches: context.batches,
+      presets: context.presets, feedback: context.feedback,
+    };
+    const contextBlocks = buildDirectorCandidateContextBlocks({ ...promptInput, latestBatch });
+    const options = {
+      writingLanguage: context.request.writingLanguage,
+      provider: context.options.provider, model: context.options.model,
+      temperature: clampTemperature(context.options.temperature, 0.45),
+      taskId: context.workflowTaskId, stage: "auto_director", itemKey: "candidate_direction_batch", entrypoint: "auto_director_create",
+    };
+    const { output: directions } = await runStructuredPrompt({
+      asset: directorDirectionPairPrompt, promptInput, contextBlocks,
+      options: { ...options, reasoningEnabled: false, automaticMaxTokens: 1500 },
     });
-
-    const normalizedCandidates = parsed.output.candidates.map((candidate, index) => normalizeCandidate(candidate, index));
+    await this.markCandidateProgress(context.workflowTaskId, "candidate_direction_batch",
+      "正在分别展开两条方向的冲突、人物和故事走向", DIRECTOR_PROGRESS.candidateDirectionBatch);
+    const { output: cards } = await runCandidateStructuredCall({
+      asset: directorCandidatePrompt, promptInput: { ...promptInput, directions }, contextBlocks, options, candidateCount: context.count,
+    });
+    const normalizedCandidates = (["A", "B"] as const).map((key, index) => ({
+      ...normalizeCandidate(cards[key], index),
+      plannedDirection: directions[key].choice,
+      productionFoundation,
+    }));
 
     await this.markCandidateProgress(
       context.workflowTaskId,
@@ -215,9 +158,27 @@ export class NovelDirectorCandidateStageService {
       "正在为每套方案补强书名组",
       DIRECTOR_PROGRESS.candidateTitlePack,
     );
-    const enrichedCandidates = await Promise.all(
-      normalizedCandidates.map((candidate) => enhanceCandidateTitles(candidate, context)),
+    const independentlyEnrichedCandidates = await Promise.all(
+      normalizedCandidates.map((candidate) => enhanceCandidateTitles(candidate, context, { roundCandidates: normalizedCandidates })),
     );
+    const enrichedCandidates: DirectorCandidate[] = [];
+    const selectedTitles: string[] = [];
+    for (let index = 0; index < independentlyEnrichedCandidates.length; index += 1) {
+      const enrichedCandidate = independentlyEnrichedCandidates[index];
+      let distinctCandidate = selectDistinctCandidateTitle(enrichedCandidate, selectedTitles);
+      if (!distinctCandidate) {
+        const regeneratedCandidate = await enhanceCandidateTitles(normalizedCandidates[index], context, {
+          roundCandidates: normalizedCandidates,
+          excludedTitles: selectedTitles,
+        });
+        distinctCandidate = selectDistinctCandidateTitle(regeneratedCandidate, selectedTitles);
+      }
+      if (!distinctCandidate) {
+        throw new Error(`第 ${index + 1} 套方案未能生成与其他方案区分开的书名，请重试。`);
+      }
+      enrichedCandidates.push(distinctCandidate);
+      selectedTitles.push(distinctCandidate.workingTitle);
+    }
 
     const round = (context.batches.at(-1)?.round ?? 0) + 1;
     return {
@@ -235,12 +196,52 @@ export class NovelDirectorCandidateStageService {
   }
 
   async generateCandidates(input: DirectorCandidatesRequest): Promise<DirectorCandidatesResponse> {
-    if (input.workflowTaskId?.trim()) {
-      await this.workflowService.bootstrapTask({
-        workflowTaskId: input.workflowTaskId,
+    const marketBriefPrompt = await marketRadarService.getBriefPromptBlock(input.marketBriefId);
+    const referenceContext = await buildCandidateReferenceContext(input);
+    const foundation = await novelCreateResourceRecommendationService.resolveRequired({
+      marketBriefPrompt,
+      referenceAnalysisPrompt: referenceContext.referenceAnalysisPrompt || undefined,
+      creativeCarryoverPrompt: referenceContext.creativeCarryoverPrompt || undefined,
+      title: input.title,
+      description: input.description || input.idea,
+      targetAudience: input.targetAudience,
+      bookSellingPoint: input.bookSellingPoint,
+      competingFeel: input.competingFeel,
+      first30ChapterPromise: input.first30ChapterPromise,
+      commercialTags: input.commercialTags,
+      genreId: input.genreId,
+      primaryStoryModeId: input.primaryStoryModeId,
+      secondaryStoryModeId: input.secondaryStoryModeId,
+      writingLanguage: input.writingLanguage,
+      writingMode: input.writingMode,
+      projectMode: input.projectMode,
+      narrativePov: input.narrativePov,
+      pacePreference: input.pacePreference,
+      styleTone: input.styleTone,
+      emotionIntensity: input.emotionIntensity,
+      aiFreedom: input.aiFreedom,
+      powerSystemPreference: input.powerSystemPreference,
+      provider: input.provider,
+      model: input.model,
+      temperature: input.temperature,
+    });
+    const resolvedInput: DirectorCandidatesRequest = {
+      ...input,
+      marketBriefPrompt,
+      genreId: foundation.genreId,
+      primaryStoryModeId: foundation.primaryStoryModeId,
+      secondaryStoryModeId: foundation.secondaryStoryModeId,
+      productionFoundationPrompt: [
+        foundation.promptBlock,
+        referenceContext.promptBlock,
+      ].filter(Boolean).join("\n\n"),
+    };
+    if (resolvedInput.workflowTaskId?.trim()) {
+      await new DirectorTaskStateWriter(this.workflowService).initializeTask({
+        workflowTaskId: resolvedInput.workflowTaskId,
         lane: "auto_director",
-        title: input.title ?? null,
-        seedPayload: buildWorkflowSeedPayload(input, {
+        title: resolvedInput.title ?? null,
+        directorState: buildWorkflowSeedPayload(resolvedInput, {
           batches: [],
           candidateStage: {
             mode: "generate",
@@ -263,37 +264,33 @@ export class NovelDirectorCandidateStageService {
     );
 
     const result = await this.generateBatch({
-      idea: input.idea,
+      idea: resolvedInput.idea,
       count: 2,
       batches: [],
       presets: [],
-      request: input,
-      options: input,
-      workflowTaskId: input.workflowTaskId,
+      request: resolvedInput,
+      options: resolvedInput,
+      workflowTaskId: resolvedInput.workflowTaskId,
+      productionFoundation: foundation.recommendation,
     });
-    if (!input.workflowTaskId?.trim()) {
+    if (!resolvedInput.workflowTaskId?.trim()) {
       return result;
     }
 
-    const workflowTask = await this.workflowService.bootstrapTask({
-      workflowTaskId: input.workflowTaskId,
+    const workflowTask = await new DirectorTaskStateWriter(this.workflowService).initializeTask({
+      workflowTaskId: resolvedInput.workflowTaskId,
       lane: "auto_director",
-      title: input.title ?? null,
-      seedPayload: buildWorkflowSeedPayload(input, {
+      title: resolvedInput.title ?? null,
+      directorState: buildWorkflowSeedPayload(resolvedInput, {
         batches: [result.batch],
+        productionFoundation: foundation.recommendation,
         candidateStage: {
           mode: "generate",
         },
       }),
     });
-    await this.workflowService.recordCandidateSelectionRequired(workflowTask.id, {
+    await new DirectorTaskStateWriter(this.workflowService).markCandidateSelectionRequired(workflowTask.id, {
       summary: `${result.batch.roundLabel} 已生成 ${result.batch.candidates.length} 套书级方向，并完成每套书名组。`,
-      seedPayload: buildWorkflowSeedPayload(input, {
-        batches: [result.batch],
-        candidateStage: {
-          mode: "generate",
-        },
-      }),
     });
     return {
       ...result,
@@ -303,11 +300,11 @@ export class NovelDirectorCandidateStageService {
 
   async refineCandidates(input: DirectorRefinementRequest): Promise<DirectorRefineResponse> {
     if (input.workflowTaskId?.trim()) {
-      await this.workflowService.bootstrapTask({
+      await new DirectorTaskStateWriter(this.workflowService).initializeTask({
         workflowTaskId: input.workflowTaskId,
         lane: "auto_director",
         title: input.title ?? null,
-        seedPayload: buildWorkflowSeedPayload(input, {
+        directorState: buildWorkflowSeedPayload(input, {
           batches: input.previousBatches,
           candidateStage: {
             mode: "refine",
@@ -346,11 +343,11 @@ export class NovelDirectorCandidateStageService {
     }
 
     const nextBatches = [...input.previousBatches, result.batch];
-    const workflowTask = await this.workflowService.bootstrapTask({
+    const workflowTask = await new DirectorTaskStateWriter(this.workflowService).initializeTask({
       workflowTaskId: input.workflowTaskId,
       lane: "auto_director",
       title: input.title ?? null,
-      seedPayload: buildWorkflowSeedPayload(input, {
+      directorState: buildWorkflowSeedPayload(input, {
         batches: nextBatches,
         candidateStage: {
           mode: "refine",
@@ -359,16 +356,8 @@ export class NovelDirectorCandidateStageService {
         },
       }),
     });
-    await this.workflowService.recordCandidateSelectionRequired(workflowTask.id, {
+    await new DirectorTaskStateWriter(this.workflowService).markCandidateSelectionRequired(workflowTask.id, {
       summary: `${result.batch.roundLabel} 已根据修正意见生成 ${result.batch.candidates.length} 套新方向，并完成标题组增强。`,
-      seedPayload: buildWorkflowSeedPayload(input, {
-        batches: nextBatches,
-        candidateStage: {
-          mode: "refine",
-          presets: input.presets ?? [],
-          feedback: input.feedback?.trim() || null,
-        },
-      }),
     });
     return {
       ...result,
@@ -376,13 +365,18 @@ export class NovelDirectorCandidateStageService {
     };
   }
 
-  async patchCandidate(input: DirectorCandidatePatchRequest): Promise<DirectorCandidatePatchResponse> {
+  async patchCandidate(request: DirectorCandidatePatchRequest): Promise<DirectorCandidatePatchResponse> {
+    const referenceContext = await buildCandidateReferenceContext(request);
+    const input = { ...request, productionFoundationPrompt: [
+      request.productionFoundationPrompt,
+      referenceContext.promptBlock,
+    ].filter(Boolean).join("\n\n") };
     if (input.workflowTaskId?.trim()) {
-      await this.workflowService.bootstrapTask({
+      await new DirectorTaskStateWriter(this.workflowService).initializeTask({
         workflowTaskId: input.workflowTaskId,
         lane: "auto_director",
         title: input.title ?? null,
-        seedPayload: buildWorkflowSeedPayload(input, {
+        directorState: buildWorkflowSeedPayload(input, {
           batches: input.previousBatches,
           candidateStage: {
             mode: "patch_candidate",
@@ -411,7 +405,7 @@ export class NovelDirectorCandidateStageService {
       DIRECTOR_PROGRESS.candidateDirectionBatch,
     );
 
-    const parsed = await runStructuredPrompt({
+    const parsed = await runCandidateStructuredCall({
       asset: directorCandidatePatchPrompt,
       promptInput: {
         idea: input.idea,
@@ -429,10 +423,16 @@ export class NovelDirectorCandidateStageService {
         feedback: input.feedback,
       }),
       options: {
+        writingLanguage: input.writingLanguage,
         provider: input.provider,
         model: input.model,
         temperature: clampTemperature(input.temperature, 0.4),
+        taskId: input.workflowTaskId,
+        stage: "auto_director",
+        itemKey: "candidate_direction_batch",
+        entrypoint: "auto_director_create",
       },
+      candidateCount: 1,
     });
 
     await this.markCandidateProgress(
@@ -444,6 +444,9 @@ export class NovelDirectorCandidateStageService {
     const enrichedCandidate = await enhanceCandidateTitles({
       ...normalizeCandidate(parsed.output, 0),
       id: targetCandidate.id,
+      plannedDirection: targetCandidate.plannedDirection,
+      reviewRevision: (targetCandidate.reviewRevision ?? 0) + 1,
+      productionFoundation: targetCandidate.productionFoundation,
     }, {
       idea: input.idea,
       count: 1,
@@ -452,7 +455,8 @@ export class NovelDirectorCandidateStageService {
       feedback: input.feedback,
       request: input,
       options: input,
-    });
+      workflowTaskId: input.workflowTaskId,
+    }, { roundCandidates: targetBatch.candidates });
 
     const nextBatch = replaceCandidateInBatch(
       targetBatch,
@@ -468,11 +472,11 @@ export class NovelDirectorCandidateStageService {
       };
     }
 
-    const workflowTask = await this.workflowService.bootstrapTask({
+    const workflowTask = await new DirectorTaskStateWriter(this.workflowService).initializeTask({
       workflowTaskId: input.workflowTaskId,
       lane: "auto_director",
       title: input.title ?? null,
-      seedPayload: buildWorkflowSeedPayload(input, {
+      directorState: buildWorkflowSeedPayload(input, {
         batches: nextBatches,
         candidateStage: {
           mode: "patch_candidate",
@@ -483,18 +487,8 @@ export class NovelDirectorCandidateStageService {
         },
       }),
     });
-    await this.workflowService.recordCandidateSelectionRequired(workflowTask.id, {
+    await new DirectorTaskStateWriter(this.workflowService).markCandidateSelectionRequired(workflowTask.id, {
       summary: `已按你的意见定向修正《${targetCandidate.workingTitle}》。`,
-      seedPayload: buildWorkflowSeedPayload(input, {
-        batches: nextBatches,
-        candidateStage: {
-          mode: "patch_candidate",
-          presets: input.presets ?? [],
-          feedback: input.feedback.trim(),
-          batchId: input.batchId,
-          candidateId: input.candidateId,
-        },
-      }),
     });
     return {
       batch: nextBatch,
@@ -505,11 +499,11 @@ export class NovelDirectorCandidateStageService {
 
   async refineCandidateTitleOptions(input: DirectorCandidateTitleRefineRequest): Promise<DirectorCandidateTitleRefineResponse> {
     if (input.workflowTaskId?.trim()) {
-      await this.workflowService.bootstrapTask({
+      await new DirectorTaskStateWriter(this.workflowService).initializeTask({
         workflowTaskId: input.workflowTaskId,
         lane: "auto_director",
         title: input.title ?? null,
-        seedPayload: buildWorkflowSeedPayload(input, {
+        directorState: buildWorkflowSeedPayload(input, {
           batches: input.previousBatches,
           candidateStage: {
             mode: "refine_titles",
@@ -531,14 +525,20 @@ export class NovelDirectorCandidateStageService {
       DIRECTOR_PROGRESS.candidateTitlePack,
     );
 
+    const otherTitles = targetBatch.candidates.filter((item) => item.id !== targetCandidate.id).map((item) => item.workingTitle);
+    const currentTitles = new Set([targetCandidate.workingTitle, ...(targetCandidate.titleOptions ?? []).map((item) => item.title)]);
     const response = await titleGenerationService.generateTitleIdeas({
+      writingLanguage: input.writingLanguage,
+      taskId: input.workflowTaskId,
       mode: "brief",
-      brief: buildTargetedTitleBrief({
-        candidate: targetCandidate,
-        idea: input.idea,
-        context: input,
-        feedback: input.feedback,
-      }),
+      selectionMode: "primary",
+      brief: [
+        buildCandidateTitleBrief(targetCandidate, { idea: input.idea, request: input }, {
+          roundCandidates: targetBatch.candidates, excludedTitles: otherTitles,
+        }),
+        `当前标题组：${[...currentTitles].join("、")}`,
+        `标题修正意见：${input.feedback.trim()}`,
+      ].join("\n"),
       genreId: input.genreId ?? null,
       count: 4,
       provider: input.provider,
@@ -546,9 +546,13 @@ export class NovelDirectorCandidateStageService {
       temperature: clampTemperature(input.temperature, 0.85),
     });
 
-    const titleOptions = mergeTitleOptions(response.titles, targetCandidate);
+    const titleOptions = mergeTitleOptions(response.titles, targetCandidate, otherTitles);
+    if (!titleOptions.length) {
+      throw new Error("生成的书名与同轮其他方案重复，请再试一次。");
+    }
     const nextCandidate: DirectorCandidate = {
       ...targetCandidate,
+      reviewRevision: (targetCandidate.reviewRevision ?? 0) + 1,
       workingTitle: titleOptions[0]?.title?.trim() || targetCandidate.workingTitle,
       titleOptions,
     };
@@ -566,11 +570,11 @@ export class NovelDirectorCandidateStageService {
       };
     }
 
-    const workflowTask = await this.workflowService.bootstrapTask({
+    const workflowTask = await new DirectorTaskStateWriter(this.workflowService).initializeTask({
       workflowTaskId: input.workflowTaskId,
       lane: "auto_director",
       title: input.title ?? null,
-      seedPayload: buildWorkflowSeedPayload(input, {
+      directorState: buildWorkflowSeedPayload(input, {
         batches: nextBatches,
         candidateStage: {
           mode: "refine_titles",
@@ -580,17 +584,8 @@ export class NovelDirectorCandidateStageService {
         },
       }),
     });
-    await this.workflowService.recordCandidateSelectionRequired(workflowTask.id, {
+    await new DirectorTaskStateWriter(this.workflowService).markCandidateSelectionRequired(workflowTask.id, {
       summary: `已按你的意见重做《${targetCandidate.workingTitle}》的标题组。`,
-      seedPayload: buildWorkflowSeedPayload(input, {
-        batches: nextBatches,
-        candidateStage: {
-          mode: "refine_titles",
-          feedback: input.feedback.trim(),
-          batchId: input.batchId,
-          candidateId: input.candidateId,
-        },
-      }),
     });
     return {
       batch: nextBatch,

@@ -1,10 +1,11 @@
+import UiText from "@/components/i18n/LocalizedText";
+import { i18n as uiI18n, useTranslation as useUiTranslation, toUiText as uiTextValue } from "@/i18n";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { BookOpen, Castle, Compass, GitBranch, MapPin, Pencil, Sparkles, Trash2 } from "lucide-react";
+import { BookOpen, Castle, ChevronDown, Compass, GitBranch, LibraryBig, MapPin, Pencil, Sparkles, Trash2 } from "lucide-react";
 import type { WorldStructuredData } from "@ai-novel/shared";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { deleteWorld, getWorldList } from "@/api/world";
 import { queryKeys } from "@/api/queryKeys";
 import { featureFlags } from "@/config/featureFlags";
@@ -61,7 +62,7 @@ function extractStructuredPreview(raw: string): string | null {
       if (parts.length > 0) {
         return parts.join("；");
       }
-      return "包含世界手册内容，进入工作台查看详情。";
+      return uiI18n.t("presentation.containsWorldHandbookContentOpenTheWorkspaceForDetails", {ns: "worlds"});
     }
     if (parsed && typeof parsed === "object") {
       const record = parsed as Record<string, unknown>;
@@ -69,7 +70,7 @@ function extractStructuredPreview(raw: string): string | null {
       if (typeof summary === "string" && summary.trim()) {
         return summary.trim();
       }
-      return "包含世界手册内容，进入工作台查看详情。";
+      return uiI18n.t("presentation.containsWorldHandbookContentOpenTheWorkspaceForDetails", {ns: "worlds"});
     }
   } catch {
     return null;
@@ -123,10 +124,10 @@ function buildWorldLibraryProjection(world: {
   structureJson?: string | null;
 }): WorldLibraryCardProjection {
   const structured = parseStructuredWorldData(world.structureJson);
-  const legacySummary = buildPreview(world.description ?? world.overviewSummary, "等待补充世界概要", 120);
+  const legacySummary = buildPreview(world.description ?? world.overviewSummary, uiI18n.t("presentation.worldOverviewNeeded", {ns: "worlds"}), 120);
   const legacyDetail = buildPreview(
     world.conflicts ?? world.geography ?? world.background ?? world.factions,
-    "进入工作台整理核心规则、主要势力和故事舞台。",
+    uiI18n.t("presentation.openTheWorkspaceToOrganizeCoreRulesMajorOrganizations", {ns: "worlds"}),
     160,
   );
 
@@ -196,6 +197,7 @@ function WorldSampleLine({
   items: string[];
   fallback: string;
 }) {
+  useUiTranslation("worlds");
   return (
     <div className="flex gap-2">
       <Icon className="mt-0.5 h-4 w-4 flex-none text-primary" aria-hidden="true" />
@@ -214,6 +216,7 @@ function WorldSampleLine({
 }
 
 export default function WorldList() {
+  useUiTranslation("worlds");
   const queryClient = useQueryClient();
   const worldListQuery = useQuery({
     queryKey: queryKeys.worlds.all,
@@ -224,17 +227,17 @@ export default function WorldList() {
     mutationFn: (id: string) => deleteWorld(id),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: queryKeys.worlds.all });
-      toast.success("世界样本已删除。");
+      toast.success(uiI18n.t("presentation.worldSampleDeleted", {ns: "worlds"}));
     },
     onError: (error) => {
-      toast.error(error instanceof Error ? error.message : "删除世界样本失败。");
+      toast.error(error instanceof Error ? error.message : uiI18n.t("presentation.unableToDeleteWorldSample", {ns: "worlds"}));
     },
   });
 
   const worlds = worldListQuery.data?.data ?? [];
 
   const handleDelete = (worldId: string, worldName: string) => {
-    const confirmed = window.confirm(`确认删除世界样本「${worldName}」？此操作不可恢复。`);
+    const confirmed = window.confirm(uiI18n.t("presentation.confirmDeleteWorldSample",{ns:"worlds",name:worldName}));
     if (!confirmed) {
       return;
     }
@@ -242,154 +245,163 @@ export default function WorldList() {
   };
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
-        <div>
-          <h1 className="text-xl font-semibold tracking-normal">世界样本库</h1>
-          <p className="mt-1 max-w-3xl text-sm leading-6 text-muted-foreground">
-            这里保存可复用的世界样本。小说需要使用世界时，从小说基础信息页导入为本书世界副本，再决定是否手动同步。
-          </p>
+    <div className="space-y-6">
+      <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+        <div className="flex min-w-0 items-start gap-3">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-primary/[0.07] text-primary">
+            <LibraryBig className="h-5 w-5" aria-hidden="true" />
+          </div>
+          <div>
+            <h1 className="text-xl font-semibold tracking-tight">{uiI18n.t("worldSampleLibrary", {ns: "worlds"})}</h1>
+            <p className="mt-1 max-w-3xl text-sm leading-6 text-muted-foreground">{uiI18n.t("browseReusableWorldSettingsForRulesOrganizationsLocationsAnd", {ns: "worlds"})}</p>
+          </div>
         </div>
         <div className="flex flex-wrap justify-end gap-2">
           {featureFlags.worldWizardEnabled ? (
-            <Button asChild>
-              <Link to="/worlds/generator">生成世界样本</Link>
+            <Button asChild className="rounded-full">
+              <Link to="/worlds/generator">{uiI18n.t("generateWorldSample", {ns: "worlds"})}</Link>
             </Button>
           ) : null}
         </div>
       </div>
 
-      {worlds.length === 0 ? (
-        <Card>
-          <CardHeader>
-            <CardTitle>暂无世界样本</CardTitle>
-            <CardDescription>先生成一个世界样本，后续可以导入到小说中作为本书世界副本。</CardDescription>
-          </CardHeader>
-        </Card>
-      ) : (
-        <>
-        <div className="rounded-md border border-border/70 bg-muted/20 p-4">
-          <div className="text-sm font-medium text-foreground">世界样本的使用方式</div>
-          <div className="mt-2 grid gap-3 text-sm leading-6 text-muted-foreground md:grid-cols-3">
-            <div>1. 在这里整理通用世界手册，让规则、势力、地点和张力清楚可复用。</div>
-            <div>2. 在小说基础信息页导入为“本书世界”，小说会使用自己的副本。</div>
-            <div>3. 本书副本和世界样本有差异时，由你手动决定推送或拉取。</div>
-          </div>
+      <details className="group rounded-2xl bg-muted/20 px-5 py-3">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 text-sm marker:hidden">
+          <span className="font-medium">{uiI18n.t("useASampleInANovel", {ns: "worlds"})}</span>
+          <ChevronDown className="h-4 w-4 text-muted-foreground transition-transform group-open:rotate-180" aria-hidden="true" />
+        </summary>
+        <div className="mt-3 grid gap-3 border-t border-border/30 pt-3 text-sm leading-6 text-muted-foreground md:grid-cols-3">
+          <div><span className="mr-2 font-medium text-foreground">1</span>{uiI18n.t("organizeReusableWorldRulesOrganizationsLocationsAndTensions", {ns: "worlds"})}</div>
+          <div><span className="mr-2 font-medium text-foreground">2</span>{uiI18n.t("importFromTheNovelSBasicInformationPageTo", {ns: "worlds"})}</div>
+          <div><span className="mr-2 font-medium text-foreground">3</span>{uiI18n.t("whenTheSampleAndTheBookSWorldDiffer", {ns: "worlds"})}</div>
         </div>
-        <div className="grid gap-3 md:grid-cols-2">
+      </details>
+
+      {worldListQuery.isLoading ? (
+        <div className="grid gap-4 lg:grid-cols-2 2xl:grid-cols-3" aria-label={uiI18n.t("loadingWorldSamples", {ns: "worlds"})}>
+          {[0, 1, 2].map((item) => (
+            <div key={item} className="h-80 animate-pulse rounded-3xl bg-muted/30" />
+          ))}
+        </div>
+      ) : worldListQuery.isError ? (
+        <div className="flex min-h-52 flex-col items-center justify-center rounded-3xl bg-destructive/[0.04] px-6 text-center">
+          <div className="font-medium">{uiI18n.t("unableToLoadWorldSamples", {ns: "worlds"})}</div>
+          <div className="mt-1 text-sm text-muted-foreground">{uiI18n.t("checkYourNetworkConnectionAndTryAgain", {ns: "worlds"})}</div>
+          <Button type="button" variant="outline" className="mt-4 rounded-full" onClick={() => void worldListQuery.refetch()}>{uiI18n.t("reload", {ns: "worlds"})}</Button>
+        </div>
+      ) : worlds.length === 0 ? (
+        <div className="flex min-h-64 flex-col items-center justify-center rounded-3xl bg-muted/20 px-6 text-center">
+          <BookOpen className="h-7 w-7 text-muted-foreground/60" aria-hidden="true" />
+          <div className="mt-3 font-medium">{uiI18n.t("noWorldSamplesYet", {ns: "worlds"})}</div>
+          <div className="mt-1 text-sm text-muted-foreground">{uiI18n.t("generateAReusableWorldWithRulesLocationsAndConflicts", {ns: "worlds"})}</div>
+          {featureFlags.worldWizardEnabled ? (
+            <Button asChild className="mt-5 rounded-full">
+              <Link to="/worlds/generator">{uiI18n.t("generateYourFirstWorldSample", {ns: "worlds"})}</Link>
+            </Button>
+          ) : null}
+        </div>
+      ) : (
+        <div className="grid gap-4 lg:grid-cols-2 2xl:grid-cols-3">
           {worlds.map((world) => {
             const preview = buildWorldLibraryProjection(world);
 
             return (
-              <Card key={world.id} className="overflow-hidden">
-                <CardHeader className="space-y-3">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <CardTitle className="line-clamp-2 text-lg">{world.name}</CardTitle>
-                      <CardDescription className="mt-2 line-clamp-3 text-sm leading-6">
-                        {preview.summary}
-                      </CardDescription>
-                    </div>
-                    <div className="flex h-10 w-10 flex-none items-center justify-center rounded-md bg-primary/10 text-primary">
-                      <BookOpen className="h-5 w-5" aria-hidden="true" />
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    {world.worldType ? <Badge variant="secondary">{world.worldType}</Badge> : null}
-                    <Badge variant="outline">可复用样本</Badge>
-                    {preview.tone ? <Badge variant="outline">{preview.tone}</Badge> : null}
-                    <Badge variant="outline">v{world.version}</Badge>
-                    <Badge variant="outline">{world.status}</Badge>
-                  </div>
-                </CardHeader>
-                <CardContent className="space-y-4">
-                  <div className="grid grid-cols-4 gap-2 text-center text-xs">
-                    <div className="rounded-md border bg-muted/30 px-2 py-2">
-                      <div className="font-semibold text-foreground">{preview.ruleCount}</div>
-                      <div className="mt-0.5 text-muted-foreground">核心规则</div>
-                    </div>
-                    <div className="rounded-md border bg-muted/30 px-2 py-2">
-                      <div className="font-semibold text-foreground">{preview.forceCount}</div>
-                      <div className="mt-0.5 text-muted-foreground">势力</div>
-                    </div>
-                    <div className="rounded-md border bg-muted/30 px-2 py-2">
-                      <div className="font-semibold text-foreground">{preview.locationCount}</div>
-                      <div className="mt-0.5 text-muted-foreground">地点</div>
-                    </div>
-                    <div className="rounded-md border bg-muted/30 px-2 py-2">
-                      <div className="font-semibold text-foreground">{preview.relationCount}</div>
-                      <div className="mt-0.5 text-muted-foreground">关系</div>
+              <article
+                key={world.id}
+                className="flex min-h-[390px] flex-col rounded-3xl border border-border/35 bg-card/70 p-5 transition-all hover:border-border/60 hover:shadow-[0_14px_36px_rgba(15,23,42,0.04)]"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <h2 className="line-clamp-2 text-lg font-semibold tracking-tight">{world.name}</h2>
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {world.worldType ? <Badge variant="secondary" className="border-0 bg-muted/60 font-normal">{world.worldType}</Badge> : null}
+                      {preview.tone ? <Badge variant="secondary" className="border-0 bg-primary/[0.06] font-normal text-primary">{preview.tone}</Badge> : null}
                     </div>
                   </div>
+                  <div className="flex h-10 w-10 flex-none items-center justify-center rounded-2xl bg-primary/[0.07] text-primary">
+                    <BookOpen className="h-5 w-5" aria-hidden="true" />
+                  </div>
+                </div>
 
-                  {preview.identity || preview.coreConflict ? (
-                    <div className="space-y-1 rounded-md border-l-2 border-primary bg-muted/30 px-3 py-2 text-sm leading-6">
-                      {preview.identity ? <div className="line-clamp-2 text-foreground">{preview.identity}</div> : null}
-                      {preview.coreConflict ? (
-                        <div className="line-clamp-2 text-muted-foreground">关键张力：{preview.coreConflict}</div>
-                      ) : null}
-                    </div>
-                  ) : null}
+                <p className="mt-4 line-clamp-3 text-sm leading-6 text-muted-foreground">{preview.summary}</p>
 
-                  <div className="grid gap-3 text-sm sm:grid-cols-3">
+                {preview.identity || preview.coreConflict ? (
+                  <div className="mt-4 rounded-2xl bg-muted/25 px-4 py-3 text-sm leading-6">
+                    {preview.identity ? <div className="line-clamp-2 font-medium text-foreground">{preview.identity}</div> : null}
+                    {preview.coreConflict ? (
+                      <div className="mt-1 line-clamp-2 text-muted-foreground">{preview.coreConflict}</div>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                <div className="mt-4 flex flex-wrap gap-x-5 gap-y-2 text-xs text-muted-foreground">
+                  <span><strong className="font-semibold tabular-nums text-foreground">{preview.ruleCount}</strong> {(" " + uiI18n.t("rulesCount", {ns: "worlds"}))}</span>
+                  <span><strong className="font-semibold tabular-nums text-foreground">{preview.forceCount}</strong> {(" " + uiI18n.t("organizations3", {ns: "worlds"}))}</span>
+                  <span><strong className="font-semibold tabular-nums text-foreground">{preview.locationCount}</strong> {(" " + uiI18n.t("locations2", {ns: "worlds"}))}</span>
+                  <span><strong className="font-semibold tabular-nums text-foreground">{preview.relationCount}</strong> {(" " + uiI18n.t("relationships", {ns: "worlds"}))}</span>
+                </div>
+
+                <details className="group mt-4 border-t border-border/30 pt-3">
+                  <summary className="flex cursor-pointer list-none items-center justify-between text-xs text-muted-foreground marker:hidden">
+                    <span>{uiI18n.t("expandStoryClues", {ns: "worlds"})}</span>
+                    <ChevronDown className="h-4 w-4 transition-transform group-open:rotate-180" aria-hidden="true" />
+                  </summary>
+                  <div className="mt-4 grid gap-4 sm:grid-cols-2">
                     <WorldSampleLine
                       icon={Sparkles}
-                      label="力量与规则"
+                      label={uiI18n.t("powerAndRules", {ns: "worlds"})}
                       items={preview.coreRules}
-                      fallback="进入工作台整理本世界必须遵守的规则。"
+                      fallback={uiI18n.t("presentation.openTheWorkspaceToOrganizeTheRulesThisWorld", {ns: "worlds"})}
                     />
                     <WorldSampleLine
                       icon={Castle}
-                      label="势力舞台"
+                      label={uiI18n.t("organizationsAndRoles", {ns: "worlds"})}
                       items={preview.majorForces}
-                      fallback="进入工作台补充会推动剧情的组织与阵营。"
+                      fallback={uiI18n.t("presentation.openTheWorkspaceToAddOrganizationsAndFactionsThat", {ns: "worlds"})}
                     />
                     <WorldSampleLine
                       icon={MapPin}
-                      label="故事发生地"
+                      label={uiI18n.t("storySettings", {ns: "worlds"})}
                       items={preview.storyLocations}
-                      fallback="进入工作台标记适合小说开局和冲突升级的地点。"
+                      fallback={uiI18n.t("presentation.openTheWorkspaceToIdentifyLocationsForTheOpening", {ns: "worlds"})}
                     />
-                  </div>
-
-                  {preview.tensions.length > 0 ? (
                     <WorldSampleLine
                       icon={GitBranch}
-                      label="可抽取的冲突线"
+                      label={uiI18n.t("reusableConflictThreads", {ns: "worlds"})}
                       items={preview.tensions}
-                      fallback="进入工作台整理世界矛盾，供小说生成使用。"
+                      fallback={uiI18n.t("presentation.openTheWorkspaceToOrganizeWorldConflictsForNovel", {ns: "worlds"})}
                     />
-                  ) : null}
-
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <Button asChild size="sm">
-                      <Link to={`/worlds/${world.id}/workspace`}>
-                        <Compass className="mr-1 h-4 w-4" aria-hidden="true" />
-                        查看世界手册
-                      </Link>
-                    </Button>
-                    <Button asChild size="sm" variant="outline">
-                      <Link to={`/worlds/${world.id}/workspace`}>
-                        <Pencil className="mr-1 h-4 w-4" aria-hidden="true" />
-                        整理样本
-                      </Link>
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => handleDelete(world.id, world.name)}
-                      disabled={deleteWorldMutation.isPending && deleteWorldMutation.variables === world.id}
-                    >
-                      <Trash2 className="mr-1 h-4 w-4" aria-hidden="true" />
-                      {deleteWorldMutation.isPending && deleteWorldMutation.variables === world.id ? "删除中..." : "删除"}
-                    </Button>
                   </div>
-                </CardContent>
-              </Card>
+                  <div className="mt-4 text-[11px] text-muted-foreground"><UiText namespace="worlds" messageKey="versionV" values={{version: (world.version), status: (world.status)}} /></div>
+                </details>
+
+                <div className="mt-auto flex flex-wrap items-center gap-1 border-t border-border/30 pt-4">
+                  <Button asChild size="sm" className="rounded-full">
+                    <Link to={`/worlds/${world.id}/workspace`}>
+                      <Compass className="mr-1 h-4 w-4" aria-hidden="true" />
+                      {uiI18n.t("viewWorldHandbook", {ns: "worlds"})}</Link>
+                  </Button>
+                  <Button asChild size="sm" variant="ghost" className="rounded-full text-muted-foreground">
+                    <Link to={`/worlds/${world.id}/workspace`}>
+                      <Pencil className="mr-1 h-4 w-4" aria-hidden="true" />
+                      {uiI18n.t("organizeSample", {ns: "worlds"})}</Link>
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="ml-auto rounded-full px-2 text-muted-foreground hover:text-destructive"
+                    onClick={() => handleDelete(world.id, world.name)}
+                    disabled={deleteWorldMutation.isPending && deleteWorldMutation.variables === world.id}
+                    aria-label={uiI18n.t("deleteWorldSample", {ns: "worlds", name: uiTextValue((world.name), "template")})}
+                  >
+                    <Trash2 className="h-4 w-4" aria-hidden="true" />
+                    {deleteWorldMutation.isPending && deleteWorldMutation.variables === world.id ? uiI18n.t("deletingStatus", {ns: "worlds"}) : uiI18n.t("delete", {ns: "worlds"})}
+                  </Button>
+                </div>
+              </article>
             );
           })}
         </div>
-        </>
       )}
     </div>
   );

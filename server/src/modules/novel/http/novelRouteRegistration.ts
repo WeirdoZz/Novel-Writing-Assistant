@@ -5,6 +5,10 @@ import { registerNovelChapterEditorRoutes } from "../production/http/novelChapte
 import { registerNovelChapterRoutes } from "../production/http/novelChapterRoutes";
 import { registerNovelChapterGenerationRoutes } from "../production/http/novelChapterGeneration";
 import { registerNovelCharacterDynamicsRoutes } from "../characters/http/novelCharacterDynamicsRoutes";
+import { registerNovelCharacterForwardAdjustmentRoutes } from "../characters/http/novelCharacterForwardAdjustmentRoutes";
+import { registerNovelCharacterInfluenceRoutes } from "../characters/http/novelCharacterInfluenceRoutes";
+import { registerNovelCharacterDialogueRoutes } from "../characters/http/novelCharacterDialogueRoutes";
+import { registerNovelCharacterMindRoutes } from "../characters/http/novelCharacterMindRoutes";
 import { registerNovelCharacterPreparationRoutes } from "../characters/http/novelCharacterPreparationRoutes";
 import { registerNovelCharacterResourceRoutes } from "../characters/http/novelCharacterResourceRoutes";
 import { registerNovelCharacterSyncRoutes } from "../characters/http/novelCharacterSyncRoutes";
@@ -21,20 +25,27 @@ import { registerNovelWorldSliceRoutes } from "../setup/http/novelWorldSliceRout
 import novelChapterSummaryRouter from "../production/http/novelChapterSummary";
 import novelDecisionsRouter from "../state/http/novelDecisions";
 import type { NovelHttpServices } from "./novelHttpServices";
+import { registerShortStoryRoutes } from "../short-story/http/shortStoryRoutes";
+import { registerWritingPlatformRoutes } from "../writing-platform/http/writingPlatformRoutes";
+import { registerDirectorIssuePolicyRoutes } from "../../../services/novel/director/issues/directorIssuePolicyRoutes";
 import {
   aiRevisionPreviewSchema,
+  cursorContinuationPreviewSchema,
   arcPlanParamsSchema,
   auditIssueParamsSchema,
   beatGenerateSchema,
   chapterExecutionContractSchema,
   chapterParamsSchema,
+  chapterProvenanceSchema,
   chapterSchema,
   characterParamsSchema,
   characterSchema,
   characterTimelineSyncSchema,
   draftOptimizeSchema,
   hookGenerateSchema,
+  humanStyleFeedbackSchema,
   idParamsSchema,
+  removeHumanStyleFeedbackSchema,
   llmGenerateSchema,
   outlineGenerateSchema,
   pipelineJobParamsSchema,
@@ -80,6 +91,11 @@ export function registerNovelHttpRoutes(router: Router, services: NovelHttpServi
     novelService,
   });
 
+  registerShortStoryRoutes(router);
+  registerWritingPlatformRoutes(router);
+  registerDirectorIssuePolicyRoutes(router);
+  registerNovelCharacterForwardAdjustmentRoutes(router, characterParamsSchema);
+
   registerNovelFramingRoutes({
     router,
   });
@@ -91,15 +107,20 @@ export function registerNovelHttpRoutes(router: Router, services: NovelHttpServi
     chapterParamsSchema,
     chapterSchema,
     updateChapterSchema,
+    chapterProvenanceSchema,
     chapterExecutionContractSchema,
   });
 
   registerNovelChapterEditorRoutes({
     router,
     novelService,
+    idParamsSchema,
     chapterParamsSchema,
     rewritePreviewSchema,
     aiRevisionPreviewSchema,
+    cursorContinuationPreviewSchema,
+    humanStyleFeedbackSchema,
+    removeHumanStyleFeedbackSchema,
     forwardBusinessError,
   });
 
@@ -119,6 +140,21 @@ export function registerNovelHttpRoutes(router: Router, services: NovelHttpServi
     router,
     novelService,
     idParamsSchema,
+  });
+
+  registerNovelCharacterMindRoutes({
+    router,
+    novelService,
+  });
+
+  registerNovelCharacterInfluenceRoutes({
+    router,
+    novelService,
+  });
+
+  registerNovelCharacterDialogueRoutes({
+    router,
+    novelService,
   });
 
   registerNovelCharacterPreparationRoutes({

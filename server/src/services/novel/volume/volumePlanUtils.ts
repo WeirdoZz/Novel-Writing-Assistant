@@ -12,6 +12,7 @@ export {
   buildVolumeDiff,
   buildVolumeDiffSummary,
   buildVolumeImpactResult,
+  buildForwardVolumeBeatImpactItems,
   buildVolumeSyncPlan,
 } from "./volumePlanChangeDetection";
 export type {
@@ -46,11 +47,13 @@ const volumeChapterInputSchema = z.object({
   beatKey: z.string().trim().nullable().optional(),
   title: z.string().trim().min(1),
   summary: z.string().trim().min(1),
+  plannedCharacterIds: z.array(z.string().trim().min(1)).optional(),
   purpose: z.string().trim().nullable().optional(),
   exclusiveEvent: z.string().trim().nullable().optional(),
   endingState: z.string().trim().nullable().optional(),
   nextChapterEntryState: z.string().trim().nullable().optional(),
   conflictLevel: z.number().int().min(0).max(100).nullable().optional(),
+  conflictLevelSource: z.enum(["ai", "user"]).nullable().optional(),
   revealLevel: z.number().int().min(0).max(100).nullable().optional(),
   targetWordCount: z.number().int().min(200).max(20000).nullable().optional(),
   mustAvoid: z.string().trim().nullable().optional(),
@@ -148,8 +151,58 @@ function normalizeText(value: string | null | undefined): string | null {
   return trimmed ? trimmed : null;
 }
 
+import {
+  INITIALIZATION_PLACEHOLDER_VOLUME_ID_PREFIX as SHARED_INITIALIZATION_PLACEHOLDER_VOLUME_ID_PREFIX,
+  isInitializationPlaceholderVolume as sharedIsInitializationPlaceholderVolume,
+} from "@ai-novel/shared/types/volumePlanning";
+
+export const INITIALIZATION_PLACEHOLDER_VOLUME_ID_PREFIX = SHARED_INITIALIZATION_PLACEHOLDER_VOLUME_ID_PREFIX;
+
+interface InitializationPlaceholderVolumeLike {
+  id: string;
+  sortOrder?: number | null;
+  status?: string | null;
+  sourceVersionId?: string | null;
+  summary?: string | null;
+  mainPromise?: string | null;
+  escalationMode?: string | null;
+  protagonistChange?: string | null;
+  nextVolumeHook?: string | null;
+}
+
+/**
+ * Server adapter for the shared initialization placeholder detection.
+ * Delegates to the canonical shared helper.
+ */
+export function isInitializationPlaceholderVolumePlan(
+  volume: InitializationPlaceholderVolumeLike,
+  input: { volumeCount: number; hasChapterPlans: boolean; hasOpenPayoffs: boolean },
+): boolean {
+  if (input.volumeCount !== 1) {
+    return false;
+  }
+  // Delegate to the shared helper with appropriate context
+  return sharedIsInitializationPlaceholderVolume({
+    id: volume.id,
+    sortOrder: volume.sortOrder ?? 1,
+    status: volume.status ?? "active",
+    sourceVersionId: volume.sourceVersionId ?? null,
+    chapters: input.hasChapterPlans ? [{ id: "dummy" } as any] : [],
+    openPayoffs: input.hasOpenPayoffs ? ["dummy"] : [],
+    summary: volume.summary ?? null,
+    mainPromise: volume.mainPromise ?? null,
+    escalationMode: volume.escalationMode ?? null,
+    protagonistChange: volume.protagonistChange ?? null,
+    nextVolumeHook: volume.nextVolumeHook ?? null,
+  });
+}
+
 function normalizeNullableNumber(value: number | null | undefined): number | null {
   return typeof value === "number" && Number.isFinite(value) ? Math.round(value) : null;
+}
+
+function hasOwn(record: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(record, key);
 }
 
 function pickFirstString(record: JsonRecord, keys: string[]): string | null {
@@ -212,6 +265,8 @@ function sanitizeVolumeChapter(
   chapter: z.infer<typeof volumeChapterInputSchema>,
   index: number,
 ): VolumeChapterPlan {
+  const hasConflictLevel = hasOwn(chapter, "conflictLevel");
+  const hasConflictLevelSource = hasOwn(chapter, "conflictLevelSource");
   return {
     id: chapter.id?.trim() || createLocalId(`${novelId}-chapter`),
     volumeId,
@@ -220,11 +275,13 @@ function sanitizeVolumeChapter(
     beatKey: normalizeText(chapter.beatKey),
     title: chapter.title.trim(),
     summary: chapter.summary.trim(),
+    ...(chapter.plannedCharacterIds !== undefined ? {plannedCharacterIds: [...new Set(chapter.plannedCharacterIds)]} : {}),
     purpose: normalizeText(chapter.purpose),
     exclusiveEvent: normalizeText(chapter.exclusiveEvent),
     endingState: normalizeText(chapter.endingState),
     nextChapterEntryState: normalizeText(chapter.nextChapterEntryState),
-    conflictLevel: normalizeNullableNumber(chapter.conflictLevel),
+    ...(hasConflictLevel ? { conflictLevel: normalizeNullableNumber(chapter.conflictLevel) } : {}),
+    ...(hasConflictLevelSource ? { conflictLevelSource: chapter.conflictLevelSource ?? null } : {}),
     revealLevel: normalizeNullableNumber(chapter.revealLevel),
     targetWordCount: normalizeNullableNumber(chapter.targetWordCount),
     mustAvoid: normalizeText(chapter.mustAvoid),
@@ -318,6 +375,7 @@ function normalizeLegacyChapter(raw: unknown, index: number): VolumeChapterPlan 
     endingState,
     nextChapterEntryState,
     conflictLevel: parseScore(raw.conflictLevel ?? raw.conflict_level),
+    conflictLevelSource: "ai",
     revealLevel: parseScore(raw.revealLevel ?? raw.reveal_level),
     targetWordCount: parsePositiveInteger(raw.targetWordCount ?? raw.target_word_count ?? raw.wordCount),
     mustAvoid,

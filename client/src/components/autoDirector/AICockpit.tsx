@@ -1,12 +1,17 @@
+import UiText from "@/components/i18n/LocalizedText";
+import { formatNumber, i18n as uiI18n, localizeMessage, useTranslation as useUiTranslation } from "@/i18n";
+import { presentDirectorField, presentDirectorLabel } from "@/lib/directorPresentation";
+import type { ReactNode } from "react";
 import type {
   DirectorBookAutomationAction,
   DirectorBookAutomationDisplayState,
   DirectorBookAutomationProjection,
 } from "@ai-novel/shared/types/directorRuntime";
-import { getDirectorNodeDisplayLabel } from "@ai-novel/shared/types/directorRuntime";
+import { cockpitText, formatDate, formatDuration, formatUsageCount, formatUsageLine, nodeLabel, presentDirectorProgressSummary } from "./presentation";
 import {
   Activity,
   AlertTriangle,
+  ChevronDown,
   CheckCircle2,
   Clock3,
   Database,
@@ -33,15 +38,7 @@ export interface AICockpitProps {
 }
 
 function displayStateLabel(state: DirectorBookAutomationDisplayState): string {
-  const labels: Record<DirectorBookAutomationDisplayState, string> = {
-    processing: "AI 正在处理",
-    needs_confirmation: "等你确认",
-    paused: "已暂停",
-    needs_attention: "出错需处理",
-    completed: "已完成",
-    idle: "未开启",
-  };
-  return labels[state];
+  return cockpitText(`state.${state}`, { defaultValue: state });
 }
 
 function stateBadgeVariant(state: DirectorBookAutomationDisplayState): "default" | "secondary" | "outline" | "destructive" {
@@ -59,19 +56,19 @@ function stateBadgeVariant(state: DirectorBookAutomationDisplayState): "default"
 
 function stateClassName(state: DirectorBookAutomationDisplayState): string {
   if (state === "processing") {
-    return "border-sky-200 bg-sky-50/70";
+    return "border-sky-500/25 bg-sky-500/10";
   }
   if (state === "needs_confirmation") {
-    return "border-amber-200 bg-amber-50/70";
+    return "border-amber-500/25 bg-amber-500/10";
   }
   if (state === "paused") {
-    return "border-indigo-200 bg-indigo-50/60";
+    return "border-indigo-500/25 bg-indigo-500/10";
   }
   if (state === "needs_attention") {
     return "border-destructive/30 bg-destructive/5";
   }
   if (state === "completed") {
-    return "border-emerald-200 bg-emerald-50/60";
+    return "border-emerald-500/25 bg-emerald-500/10";
   }
   return "border-border/70 bg-muted/20";
 }
@@ -95,141 +92,98 @@ function stateIcon(state: DirectorBookAutomationDisplayState) {
   return <ShieldCheck className="h-4 w-4" />;
 }
 
-function formatDate(value: string | null | undefined): string {
-  if (!value) {
-    return "暂无";
+function stateAccentClassName(state: DirectorBookAutomationDisplayState): string {
+  if (state === "processing") {
+    return "text-sky-700 dark:text-sky-300";
   }
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    return "暂无";
+  if (state === "needs_confirmation") {
+    return "text-amber-700 dark:text-amber-300";
   }
-  return date.toLocaleString();
+  if (state === "paused") {
+    return "text-indigo-700 dark:text-indigo-300";
+  }
+  if (state === "needs_attention") {
+    return "text-destructive";
+  }
+  if (state === "completed") {
+    return "text-emerald-700 dark:text-emerald-300";
+  }
+  return "text-muted-foreground";
 }
 
-function formatTokenCount(value: number | null | undefined): string {
-  const count = Math.max(0, Math.round(Number(value ?? 0)));
-  return count.toLocaleString();
-}
-
-function formatDuration(value: number | null | undefined): string | null {
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
-    return null;
+function stateSoftSurfaceClassName(state: DirectorBookAutomationDisplayState): string {
+  if (state === "processing") {
+    return "bg-sky-500/10";
   }
-  const seconds = Math.round(value / 1000);
-  if (seconds <= 0) {
-    return "<1 秒";
+  if (state === "needs_confirmation") {
+    return "bg-amber-500/10";
   }
-  if (seconds < 60) {
-    return `${seconds} 秒`;
+  if (state === "paused") {
+    return "bg-indigo-500/10";
   }
-  const minutes = Math.floor(seconds / 60);
-  const restSeconds = seconds % 60;
-  return restSeconds > 0 ? `${minutes} 分 ${restSeconds} 秒` : `${minutes} 分`;
-}
-
-function formatUsageLine(usage: {
-  llmCallCount: number;
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  durationMs?: number | null;
-}): string {
-  const duration = formatDuration(usage.durationMs);
-  return [
-    `${formatTokenCount(usage.llmCallCount)} 次调用`,
-    `输入 ${formatTokenCount(usage.promptTokens)}`,
-    `输出 ${formatTokenCount(usage.completionTokens)}`,
-    `总计 ${formatTokenCount(usage.totalTokens)} Tokens`,
-    duration ? `累计调用耗时 ${duration}` : null,
-  ].filter(Boolean).join(" · ");
+  if (state === "needs_attention") {
+    return "bg-destructive/5";
+  }
+  if (state === "completed") {
+    return "bg-emerald-500/10";
+  }
+  return "bg-muted/20";
 }
 
 function fallbackProjectionReason(props: Pick<AICockpitProps, "fallbackSummary">): string {
-  return props.fallbackSummary?.trim() || "没有需要你处理的 AI 自动推进任务。";
-}
-
-function renderActionLabel(
-  action: DirectorBookAutomationAction,
-  displayState?: DirectorBookAutomationDisplayState,
-): string {
-  if (
-    displayState === "needs_confirmation"
-    && (action.type === "continue" || action.type === "auto_execute_range")
-  ) {
-    return "确认并继续";
-  }
-  return action.label || "继续处理";
-}
-
-function artifactTypeLabel(type: string): string {
-  const labels: Record<string, string> = {
-    book_contract: "书级约定",
-    story_macro: "故事规划",
-    character_cast: "角色",
-    volume_strategy: "分卷",
-    chapter_task_sheet: "任务单",
-    chapter_draft: "正文",
-    audit_report: "审校",
-    repair_ticket: "修复",
-    reader_promise: "读者承诺",
-    character_governance_state: "角色状态",
-    world_skeleton: "世界框架",
-    source_knowledge_pack: "资料包",
-    chapter_retention_contract: "留存约定",
-    continuity_state: "连续性",
-    rolling_window_review: "近期复盘",
-  };
-  return labels[type] ?? type;
-}
-
-function recoveryActionLabel(
-  action: NonNullable<DirectorBookAutomationProjection["circuitBreaker"]>["recoveryAction"],
-): string | null {
-  const labels: Record<string, string> = {
-    retry: "重试当前步骤",
-    resume_after_review: "查看原因后继续",
-    switch_model: "切换模型后继续",
-    confirm_protected_content: "确认保护内容边界",
-    manual_repair: "先处理章节问题",
-  };
-  return action ? labels[action] ?? null : null;
-}
-
-function workerStateLabel(
-  state: NonNullable<DirectorBookAutomationProjection["workerHealth"]>["derivedState"],
-): string {
-  const labels: Record<NonNullable<DirectorBookAutomationProjection["workerHealth"]>["derivedState"], string> = {
-    idle: "未运行",
-    queued_waiting_worker: "等待接手",
-    leased_starting: "正在接手",
-    running_step: "自动推进中",
-    waiting_gate: "等待确认",
-    auto_recovering: "恢复中",
-    cancelled: "已停止",
-    failed_recoverable: "等待恢复",
-    failed_hard: "需要处理",
-    succeeded: "已完成",
-  };
-  return labels[state] ?? state;
+  return props.fallbackSummary?.trim() || cockpitText("noTasks");
 }
 
 function workerStateDetail(health: NonNullable<DirectorBookAutomationProjection["workerHealth"]>): string {
-  if (health.message?.trim()) {
-    return health.message.trim();
-  }
-  if (health.queuedCommandCount > 0) {
-    return "任务已排队，后台执行接手后会继续推进。";
-  }
-  if (health.runningCommandCount > 0 || health.leasedCommandCount > 0) {
-    return "后台执行正在处理当前任务。";
-  }
-  if (health.staleCommandCount > 0) {
-    return "后台执行中断后会从最近进度尝试恢复。";
-  }
-  return "当前没有正在排队或执行的后台动作。";
+  if (health.message?.trim()) return localizeMessage(health.messageUiMessage, health.message.trim());
+  if (health.queuedCommandCount > 0) return cockpitText("workerDetail.queued");
+  if (health.runningCommandCount > 0 || health.leasedCommandCount > 0) return cockpitText("workerDetail.running");
+  if (health.staleCommandCount > 0) return cockpitText("workerDetail.recovering");
+  return cockpitText("workerDetail.idle");
+}
+
+function SummaryMetric(props: {
+  label: string;
+  value: ReactNode;
+  className?: string;
+}) {
+  return (
+    <div className="min-w-0">
+      <div className="text-[11px] text-muted-foreground">{props.label}</div>
+      <div className={cn("mt-1 truncate text-sm font-medium text-foreground", props.className)}>
+        {props.value}
+      </div>
+    </div>
+  );
+}
+
+function DetailPanel(props: {
+  title: string;
+  summary?: ReactNode;
+  icon?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <details className="group rounded-2xl bg-muted/25">
+      <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium text-foreground [&::-webkit-details-marker]:hidden">
+        <span className="flex min-w-0 items-center gap-2">
+          {props.icon ? <span className="shrink-0 text-muted-foreground">{props.icon}</span> : null}
+          <span className="truncate">{props.title}</span>
+        </span>
+        <span className="flex shrink-0 items-center gap-2 text-xs font-normal text-muted-foreground">
+          {props.summary}
+          <ChevronDown className="h-4 w-4 transition group-open:rotate-180" />
+        </span>
+      </summary>
+      <div className="px-4 pb-4 pt-1">
+        {props.children}
+      </div>
+    </details>
+  );
 }
 
 export default function AICockpit(props: AICockpitProps) {
+  useUiTranslation("autoDirector");
   const {
     mode = "focusedNovel",
     fallbackStatusLabel,
@@ -245,21 +199,19 @@ export default function AICockpit(props: AICockpitProps) {
 
   if (!focusProjection) {
     return (
-      <div className={cn("rounded-lg border p-3", stateClassName("idle"))}>
+      <div className="rounded-2xl bg-muted/25 p-4">
         <div className="flex items-start justify-between gap-2">
           <div className="flex min-w-0 items-start gap-2">
-            <span className="mt-0.5 shrink-0 text-foreground">{stateIcon("idle")}</span>
+            <span className="mt-0.5 shrink-0 text-muted-foreground">{stateIcon("idle")}</span>
             <div className="min-w-0">
-              <div className="text-sm font-semibold text-foreground">AI 驾驶舱</div>
+              <div className="text-sm font-semibold text-foreground">{uiI18n.t("aiCockpit", {ns: "autoDirector"})}</div>
               <div className="mt-1 text-xs leading-5 text-muted-foreground">{fallbackProjectionReason(props)}</div>
             </div>
           </div>
-          <Badge variant="secondary" className="shrink-0">{fallbackStatusLabel ?? "未开启"}</Badge>
+          <Badge variant="secondary" className="shrink-0">{fallbackStatusLabel ?? uiI18n.t("notEnabled", {ns: "autoDirector"})}</Badge>
         </div>
         {onOpenFallbackDetails ? (
-          <Button type="button" size="sm" variant="outline" className="mt-3 w-full" onClick={onOpenFallbackDetails}>
-            查看
-          </Button>
+          <Button type="button" size="sm" variant="outline" className="mt-3 w-full" onClick={onOpenFallbackDetails}>{uiI18n.t("view", {ns: "autoDirector"})}</Button>
         ) : null}
       </div>
     );
@@ -274,27 +226,35 @@ export default function AICockpit(props: AICockpitProps) {
   const stepUsage = focusProjection.stepUsage?.slice(0, 2) ?? [];
   const promptUsage = focusProjection.promptUsage?.slice(0, 6) ?? [];
   const circuitBreaker = focusProjection.circuitBreaker?.status === "open" ? focusProjection.circuitBreaker : null;
-  const circuitRecovery = recoveryActionLabel(circuitBreaker?.recoveryAction ?? null);
+  const circuitRecovery = circuitBreaker?.recoveryAction
+    ? cockpitText(`recovery.${circuitBreaker.recoveryAction}`, { defaultValue: "" }) : null;
   const workerHealth = focusProjection.workerHealth ?? null;
   const artifactInsightLines = [
     focusProjection.artifactSummary.affectedChapterCount
-      ? `影响 ${focusProjection.artifactSummary.affectedChapterCount} 个章节`
+      ? cockpitText("affectedChapters", { count: focusProjection.artifactSummary.affectedChapterCount })
       : null,
     focusProjection.artifactSummary.recentStaleArtifacts?.length
-      ? `${focusProjection.artifactSummary.recentStaleArtifacts.length} 个产物需复核`
+      ? cockpitText("staleArtifacts", { count: focusProjection.artifactSummary.recentStaleArtifacts.length })
       : null,
     focusProjection.artifactSummary.recentRepairArtifacts?.length
-      ? `${focusProjection.artifactSummary.recentRepairArtifacts.length} 条修复记录`
+      ? cockpitText("repairRecords", { count: focusProjection.artifactSummary.recentRepairArtifacts.length })
       : null,
     focusProjection.artifactSummary.recentVersionedArtifacts?.length
-      ? `${focusProjection.artifactSummary.recentVersionedArtifacts.length} 个产物有新版本`
+      ? cockpitText("newVersions", { count: focusProjection.artifactSummary.recentVersionedArtifacts.length })
       : null,
   ].filter((line): line is string => Boolean(line));
-  const reason = focusProjection.userReason?.trim()
-    || focusProjection.blockedReason?.trim()
-    || focusProjection.detail?.trim()
-    || focusProjection.automationSummary?.trim()
+  const reason = presentDirectorField(focusProjection, "userReason")?.trim()
+    || presentDirectorField(focusProjection, "blockedReason")?.trim()
+    || presentDirectorField(focusProjection, "detail")?.trim()
+    || presentDirectorField(focusProjection, "automationSummary")?.trim()
     || fallbackProjectionReason(props);
+  const headline = presentDirectorField(focusProjection, "userHeadline")?.trim()
+    || presentDirectorField(focusProjection, "headline")?.trim();
+  const statusHeadline = headline || displayStateLabel(focusProjection.displayState);
+  const statusDetail = reason === statusHeadline
+    ? presentDirectorProgressSummary(focusProjection)?.trim() || cockpitText("statusSummary")
+    : reason;
+  const latestRecordText = formatDate(recentItems[0]?.occurredAt);
 
   const handlePrimaryAction = () => {
     if (primaryAction && onAction) {
@@ -327,9 +287,9 @@ export default function AICockpit(props: AICockpitProps) {
           <div className="flex min-w-0 items-start gap-2">
             <span className="mt-0.5 shrink-0 text-foreground">{stateIcon(focusProjection.displayState)}</span>
             <div className="min-w-0">
-              <div className="text-sm font-semibold text-foreground">AI 驾驶舱</div>
+              <div className="text-sm font-semibold text-foreground">{uiI18n.t("aiCockpit", {ns: "autoDirector"})}</div>
               <div className="mt-1 line-clamp-1 text-xs leading-5 text-muted-foreground">
-                {focusProjection.userHeadline || focusProjection.headline || reason}
+                {headline || reason}
               </div>
             </div>
           </div>
@@ -337,183 +297,185 @@ export default function AICockpit(props: AICockpitProps) {
             {displayStateLabel(focusProjection.displayState)}
           </Badge>
         </div>
-        <Button type="button" size="sm" variant="outline" className="mt-3 w-full" onClick={handleCompactOpen}>
-          查看
-        </Button>
+        <Button type="button" size="sm" variant="outline" className="mt-3 w-full" onClick={handleCompactOpen}>{uiI18n.t("view", {ns: "autoDirector"})}</Button>
       </div>
     );
   }
 
   return (
-    <div className={cn("rounded-lg border p-3", stateClassName(focusProjection.displayState))}>
-      <div className="flex items-start justify-between gap-2">
-        <div className="flex min-w-0 items-start gap-2">
-          <span className="mt-0.5 shrink-0 text-foreground">{stateIcon(focusProjection.displayState)}</span>
+    <div className="space-y-4">
+      <section className={cn("rounded-2xl p-5 shadow-sm", stateSoftSurfaceClassName(focusProjection.displayState))}>
+        <div className="flex items-center justify-between gap-3">
+          <div className={cn("flex min-w-0 items-center gap-2 text-xs font-medium", stateAccentClassName(focusProjection.displayState))}>
+            <span className="shrink-0">
+              {stateIcon(focusProjection.displayState)}
+            </span>
+            <span className="truncate">{displayStateLabel(focusProjection.displayState)}</span>
+          </div>
+          <span className="min-w-0 max-w-[52%] truncate rounded-full bg-background/60 px-2.5 py-1 text-xs text-muted-foreground">
+            {localizeMessage(focusProjection.focusNovel.titleUiMessage, focusProjection.focusNovel.title)}
+          </span>
+        </div>
+
+        <div className="mt-4 max-w-[46rem]">
+          <h3 className="text-base font-semibold leading-7 text-foreground">{statusHeadline}</h3>
+          <p className="mt-2 text-sm leading-6 text-muted-foreground">{statusDetail}</p>
+        </div>
+
+        <div className="mt-5 grid gap-3 rounded-xl bg-background/60 p-3 sm:grid-cols-3">
+          <SummaryMetric
+            label={uiI18n.t("currentStatus", {ns: "autoDirector"})}
+            value={displayStateLabel(focusProjection.displayState)}
+            className={stateAccentClassName(focusProjection.displayState)}
+          />
+          <SummaryMetric label={uiI18n.t("progressOverview", {ns: "autoDirector"})} value={presentDirectorProgressSummary(focusProjection) || cockpitText("noProgress")} />
+          <SummaryMetric label={uiI18n.t("recentRecords", {ns: "autoDirector"})} value={latestRecordText} />
+        </div>
+
+        <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
           <div className="min-w-0">
-            <div className="text-sm font-semibold text-foreground">AI 驾驶舱</div>
-            {!isCompact ? (
-              <div className="mt-1 truncate text-xs font-medium text-foreground">{focusProjection.focusNovel.title}</div>
+            <div className="text-[11px] text-muted-foreground">{uiI18n.t("nextStep", {ns: "autoDirector"})}</div>
+            <div className="mt-1 text-sm font-medium leading-5 text-foreground">
+              {presentDirectorField(focusProjection, "nextActionLabel") || uiI18n.t("openNovelToViewContent", {ns: "autoDirector"})}
+            </div>
+          </div>
+          <div className="flex shrink-0 flex-col gap-2 sm:flex-row">
+            <Button type="button" size="sm" onClick={handlePrimaryAction} disabled={isActionPending}>
+              {isActionPending ? uiI18n.t("processing", {ns: "autoDirector"}) : primaryAction
+                ? presentDirectorLabel(primaryAction) || cockpitText("continueTask")
+                : cockpitText("action.openNovel")}
+            </Button>
+            {canOpenDetails ? (
+              <Button type="button" size="sm" variant="secondary" onClick={handleDetails}>
+                <ExternalLink className="h-4 w-4" />
+                {uiI18n.t("executionDetails", {ns: "autoDirector"})}</Button>
             ) : null}
-            <div className="mt-1 line-clamp-2 text-xs leading-5 text-muted-foreground">
-              {focusProjection.userHeadline || focusProjection.headline}
-            </div>
           </div>
         </div>
-        <Badge variant={stateBadgeVariant(focusProjection.displayState)} className="shrink-0">
-          {displayStateLabel(focusProjection.displayState)}
-        </Badge>
-      </div>
-
-      <div className="mt-3 rounded-md border bg-background/70 px-3 py-2 text-xs leading-5 text-muted-foreground">
-        {reason}
-      </div>
-
-      {!isCompact && focusProjection.progressSummary ? (
-        <div className="mt-2 text-xs leading-5 text-muted-foreground">{focusProjection.progressSummary}</div>
-      ) : null}
-
-      {!isCompact && workerHealth ? (
-        <div className="mt-3 rounded-md border bg-background/70 px-3 py-2 text-xs leading-5 text-muted-foreground">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 font-medium text-foreground">
-              <Database className="h-3.5 w-3.5" />
-              后台执行
-            </div>
-            <Badge variant="outline">{workerStateLabel(workerHealth.derivedState)}</Badge>
-          </div>
-          <div className="mt-1">{workerStateDetail(workerHealth)}</div>
-          <div className="mt-2 grid gap-2 sm:grid-cols-4">
-            <div className="rounded-md bg-muted/40 px-2 py-1">
-              <div className="text-[11px] text-muted-foreground">排队</div>
-              <div className="font-medium text-foreground">{workerHealth.queuedCommandCount}</div>
-            </div>
-            <div className="rounded-md bg-muted/40 px-2 py-1">
-              <div className="text-[11px] text-muted-foreground">接手</div>
-              <div className="font-medium text-foreground">{workerHealth.leasedCommandCount}</div>
-            </div>
-            <div className="rounded-md bg-muted/40 px-2 py-1">
-              <div className="text-[11px] text-muted-foreground">执行</div>
-              <div className="font-medium text-foreground">{workerHealth.runningCommandCount}</div>
-            </div>
-            <div className="rounded-md bg-muted/40 px-2 py-1">
-              <div className="text-[11px] text-muted-foreground">恢复</div>
-              <div className="font-medium text-foreground">{workerHealth.staleCommandCount}</div>
-            </div>
-          </div>
-          {workerHealth.oldestQueuedWaitMs ? (
-            <div className="mt-2 text-[11px] text-muted-foreground">
-              等待接手 {formatDuration(workerHealth.oldestQueuedWaitMs) ?? "<1 秒"}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
+      </section>
 
       {circuitBreaker ? (
-        <div className="mt-3 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs leading-5 text-destructive">
-          <div className="font-medium">自动推进已暂停</div>
-          <div className="mt-1">{circuitBreaker.message || "系统检测到继续自动推进可能反复失败。"}</div>
-          {circuitRecovery ? <div className="mt-1">建议：{circuitRecovery}。</div> : null}
-        </div>
+        <section className="rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm leading-6 text-destructive">
+          <div className="font-medium">{uiI18n.t("autoAdvancePaused", {ns: "autoDirector"})}</div>
+          <div className="mt-1">{circuitBreaker.message || uiI18n.t("repeatedFailureWarning", {ns: "autoDirector"})}</div>
+          {circuitRecovery ? <div className="mt-1"><UiText namespace="autoDirector" messageKey="suggestion" values={{circuitRecovery: (circuitRecovery)}} /></div> : null}
+        </section>
       ) : null}
 
-      {usageSummary ? (
-        <div className="mt-3 rounded-md border bg-background/70 px-3 py-2 text-xs leading-5 text-muted-foreground">
-          <div className="font-medium text-foreground">AI 用量</div>
-          <div className="mt-1">{formatUsageLine(usageSummary)}</div>
-          {promptUsage.length > 0 ? (
-            <div className="mt-2 space-y-1">
-              <div className="text-[11px] font-medium text-muted-foreground">阶段用量</div>
-              {promptUsage.map((item) => (
-                <div key={`${item.promptAssetKey}:${item.promptVersion ?? ""}:${item.nodeKey ?? ""}`} className="flex flex-wrap items-center justify-between gap-2 border-t pt-1">
-                  <span className="min-w-0 truncate text-foreground">
-                    {getDirectorNodeDisplayLabel({ label: item.label ?? item.promptAssetKey, nodeKey: item.nodeKey })}
-                  </span>
-                  <span className="shrink-0">{formatUsageLine(item)}</span>
-                </div>
-              ))}
-            </div>
+      {workerHealth ? (
+        <section className="rounded-2xl bg-muted/25 px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+              <Database className="h-4 w-4 text-muted-foreground" />
+              {uiI18n.t("backgroundExecution", {ns: "autoDirector"})}</div>
+            <span className="text-xs text-muted-foreground">{cockpitText(`workerState.${workerHealth.derivedState}`, { defaultValue: workerHealth.derivedState })}</span>
+          </div>
+          <div className="mt-1 text-xs leading-5 text-muted-foreground">{workerStateDetail(workerHealth)}</div>
+          <div className="mt-3 grid grid-cols-4 gap-3">
+            <SummaryMetric label={uiI18n.t("queued", {ns: "autoDirector"})} value={formatNumber(workerHealth.queuedCommandCount)} />
+            <SummaryMetric label={uiI18n.t("takeOver", {ns: "autoDirector"})} value={formatNumber(workerHealth.leasedCommandCount)} />
+            <SummaryMetric label={uiI18n.t("executing", {ns: "autoDirector"})} value={formatNumber(workerHealth.runningCommandCount)} />
+            <SummaryMetric label={uiI18n.t("recover", {ns: "autoDirector"})} value={formatNumber(workerHealth.staleCommandCount)} />
+          </div>
+          {workerHealth.oldestQueuedWaitMs ? (
+            <div className="mt-2 text-[11px] text-muted-foreground"><UiText namespace="autoDirector" messageKey="queuedWaitSummary" values={{value1: (formatDuration(workerHealth.oldestQueuedWaitMs) ?? uiI18n.t("lessThanOneSecond", {ns: "autoDirector"}))}} /></div>
           ) : null}
-          {stepUsage.length > 0 ? (
-            <div className="mt-2 space-y-1">
-              <div className="text-[11px] font-medium text-muted-foreground">推进步骤</div>
-              {stepUsage.map((item) => (
-                <div key={item.stepIdempotencyKey} className="flex flex-wrap items-center justify-between gap-2 border-t pt-1">
-                  <span className="min-w-0 truncate text-foreground">
-                    {getDirectorNodeDisplayLabel({ label: item.label, nodeKey: item.nodeKey })}
-                  </span>
-                  <span className="shrink-0">{formatUsageLine(item)}</span>
-                </div>
-              ))}
-            </div>
-          ) : null}
-        </div>
+        </section>
       ) : null}
 
       {artifactRows.length > 0 ? (
-        <div className="mt-3 rounded-md border bg-background/70 px-3 py-2">
-          <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground">
-            <Database className="h-3.5 w-3.5" />
-            产物记录
+        <section className="rounded-2xl bg-muted/25 px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+              <Database className="h-4 w-4 text-muted-foreground" />
+              {uiI18n.t("artifactRecords", {ns: "autoDirector"})}</div>
+            {artifactInsightLines.length > 0 ? (
+              <span className="text-xs text-muted-foreground">{artifactInsightLines[0]}</span>
+            ) : null}
           </div>
-          <div className="mt-2 flex flex-wrap gap-1.5">
+          <div className="mt-3 flex flex-wrap gap-x-3 gap-y-2 text-xs text-muted-foreground">
             {artifactRows.map((item) => (
-              <Badge key={item.artifactType} variant={item.staleCount > 0 ? "outline" : "secondary"} className="text-[11px]">
-                {artifactTypeLabel(String(item.artifactType))}
-                <span className="ml-1 text-muted-foreground">{item.activeCount}/{item.totalCount}</span>
-              </Badge>
+              <span key={item.artifactType}>
+                <span className="font-medium text-foreground">{cockpitText(`artifact.${item.artifactType}`, { defaultValue: item.artifactType })}</span>
+                <span className="ml-1">{formatNumber(item.activeCount)}/{formatNumber(item.totalCount)}</span>
+              </span>
             ))}
           </div>
-          {artifactInsightLines.length > 0 ? (
-            <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
-              {artifactInsightLines.map((line) => (
-                <span key={line} className="rounded-full bg-muted/40 px-2 py-0.5">{line}</span>
+          {artifactInsightLines.length > 1 ? (
+            <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+              {artifactInsightLines.slice(1).map((line, index) => (
+                <span key={index}>{line}</span>
               ))}
             </div>
           ) : null}
-        </div>
+        </section>
       ) : null}
 
-      {focusProjection.nextActionLabel ? (
-        <div className="mt-2 rounded-md border bg-background/70 px-3 py-2 text-xs leading-5 text-muted-foreground">
-          下一步：{focusProjection.nextActionLabel}
-        </div>
+      {usageSummary ? (
+        <DetailPanel
+          title={uiI18n.t("aiUsage", {ns: "autoDirector"})}
+          summary={`${formatUsageCount("calls", usageSummary.llmCallCount)} · ${formatUsageCount("tokens", usageSummary.totalTokens)}`}
+          icon={<Activity className="h-4 w-4" />}
+        >
+          <div className="space-y-3 text-xs leading-5 text-muted-foreground">
+            <div>{formatUsageLine(usageSummary)}</div>
+            {promptUsage.length > 0 ? (
+              <div className="space-y-1">
+                <div className="font-medium text-foreground">{uiI18n.t("stageUsage", {ns: "autoDirector"})}</div>
+                <div className="divide-y divide-border/60">
+                  {promptUsage.map((item) => (
+                    <div key={`${item.promptAssetKey}:${item.promptVersion ?? ""}:${item.nodeKey ?? ""}`} className="grid gap-1 py-2 md:grid-cols-[minmax(0,1fr)_auto] md:items-center">
+                      <span className="min-w-0 truncate text-foreground">
+                        {nodeLabel({ label: item.label ?? item.promptAssetKey, nodeKey: item.nodeKey })}
+                      </span>
+                      <span>{formatUsageLine(item)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+            {stepUsage.length > 0 ? (
+              <div className="space-y-1">
+                <div className="font-medium text-foreground">{uiI18n.t("advanceSteps", {ns: "autoDirector"})}</div>
+                <div className="divide-y divide-border/60">
+                  {stepUsage.map((item) => (
+                    <div key={item.stepIdempotencyKey} className="grid gap-1 py-2 md:grid-cols-[minmax(0,1fr)_auto] md:items-center">
+                      <span className="min-w-0 truncate text-foreground">
+                        {nodeLabel({ label: item.label, nodeKey: item.nodeKey })}
+                      </span>
+                      <span>{formatUsageLine(item)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </DetailPanel>
       ) : null}
 
       {recentItems.length > 0 ? (
-        <div className="mt-3 space-y-2">
-          <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground">
-            <History className="h-3.5 w-3.5" />
-            自动化记录
+        <DetailPanel
+          title={uiI18n.t("automationRecords", {ns: "autoDirector"})}
+          summary={cockpitText("records", { count: recentItems.length })}
+          icon={<History className="h-4 w-4" />}
+        >
+          <div className="divide-y divide-border/60 text-xs leading-5">
+            {recentItems.map((item) => (
+              <div key={item.id} className="py-2">
+                <div className="line-clamp-2 text-foreground">{item.usageStep
+                  ? cockpitText("usageStep", { step: nodeLabel(item.usageStep) })
+                  : localizeMessage(item.titleUiMessage, item.title)}</div>
+                {item.usage ? (
+                  <div className="mt-1 text-muted-foreground">{formatUsageLine(item.usage)}</div>
+                ) : item.durationMs ? (
+                  <div className="mt-1 text-muted-foreground"><UiText namespace="autoDirector" messageKey="duration" values={{value1: (formatDuration(item.durationMs))}} /></div>
+                ) : null}
+                <div className="mt-1 text-muted-foreground">{formatDate(item.occurredAt)}</div>
+              </div>
+            ))}
           </div>
-          {recentItems.map((item) => (
-            <div key={item.id} className="rounded-md border bg-background/70 px-3 py-2 text-xs leading-5">
-              <div className="line-clamp-2 text-foreground">{item.title}</div>
-              {item.usage ? (
-                <div className="mt-1 text-muted-foreground">{formatUsageLine(item.usage)}</div>
-              ) : item.durationMs ? (
-                <div className="mt-1 text-muted-foreground">耗时 {formatDuration(item.durationMs)}</div>
-              ) : null}
-              <div className="mt-1 text-muted-foreground">{formatDate(item.occurredAt)}</div>
-            </div>
-          ))}
-        </div>
+        </DetailPanel>
       ) : null}
-
-      <div className={cn("mt-3 flex gap-2", isCompact && canOpenDetails && "grid grid-cols-2")}>
-        <Button type="button" size="sm" className="flex-1" onClick={handlePrimaryAction} disabled={isActionPending}>
-          {isActionPending ? "处理中..." : renderActionLabel(primaryAction ?? {
-            type: "open_novel",
-            label: "打开小说",
-            target: { novelId: focusProjection.novelId },
-          }, focusProjection.displayState)}
-        </Button>
-        {canOpenDetails ? (
-          <Button type="button" size="sm" variant="outline" onClick={handleDetails}>
-            <ExternalLink className="h-4 w-4" />
-            执行详情
-          </Button>
-        ) : null}
-      </div>
     </div>
   );
 }

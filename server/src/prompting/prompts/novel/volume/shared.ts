@@ -6,6 +6,7 @@ import type {
   VolumeStrategyPlan,
 } from "@ai-novel/shared/types/novel";
 import { parseChapterScenePlan } from "@ai-novel/shared/types/chapterLengthControl";
+import { formatCreativeCarryoverForVolumePlanning } from "@ai-novel/shared/types/creativeCarryoverContract";
 import type { StoryMacroPlan } from "@ai-novel/shared/types/storyMacro";
 import type {
   ChapterDetailMode,
@@ -50,6 +51,8 @@ export interface VolumeBeatSheetPromptInput {
 }
 
 export interface VolumeChapterListPromptInput {
+  chapterSlots?: Array<{volumeId: string; chapterOrder: number}>;
+  chapterOrderOffset?: number;
   novel: VolumeGenerationNovel;
   workspace: VolumeWorkspace;
   storyMacroPlan: StoryMacroPlan | null;
@@ -68,10 +71,12 @@ export interface VolumeChapterListPromptInput {
   nextAvailableChapterOrder: number;
   previousBeatChapterSummary?: string | null;
   preservedBeatChapterSummary?: string | null;
+  reservedChapterTitles?: string[];
   retryReason?: string | null;
 }
 
 export interface VolumeChapterDetailPromptInput {
+  previousChapterResult?: import("@ai-novel/shared/types/chapterTaskSheetQuality").ChapterExecutionContractQualityCandidate["previousChapterResult"];
   novel: VolumeGenerationNovel;
   workspace: VolumeWorkspace;
   storyMacroPlan: StoryMacroPlan | null;
@@ -118,8 +123,15 @@ function summarizeCharacters(novel: VolumeGenerationNovel): string {
     .join("\n");
 }
 
-export function buildCommonNovelContext(novel: VolumeGenerationNovel): string {
+export function buildCommonNovelContext(novel: VolumeGenerationNovel, stage: "volume" | "chapter" = "volume"): string {
   const commercialTags = parseCommercialTags(novel.commercialTagsJson);
+  const completion = novel.completionProfile;
+  const promiseLabel = completion?.promiseScope === "whole_book"
+    ? "whole-book core promise"
+    : "first 30 chapter promise";
+  const structureLine = completion?.mode === "compact_book"
+    ? `compact book structure: three acts; target ${completion.targetChapterCount} chapters; closure required by chapter ${completion.endingRequiredBy}; up to ${completion.maxChapterCount} chapters may be used for closing.`
+    : "serial structure: staged continuation; preserve the next-stage reading pull.";
   return [
     `title: ${novel.title}`,
     `genre: ${novel.genre?.name ?? "unset"}`,
@@ -127,12 +139,17 @@ export function buildCommonNovelContext(novel: VolumeGenerationNovel): string {
     `description: ${compactText(novel.description)}`,
     `target audience: ${compactText(novel.targetAudience)}`,
     `selling point: ${compactText(novel.bookSellingPoint)}`,
-    `first 30 chapter promise: ${compactText(novel.first30ChapterPromise)}`,
+    `${promiseLabel}: ${compactText(novel.first30ChapterPromise)}`,
+    structureLine,
     `narrative pov: ${compactText(novel.narrativePov, "unset")}`,
     `pace preference: ${compactText(novel.pacePreference, "unset")}`,
     `emotion intensity: ${compactText(novel.emotionIntensity, "unset")}`,
     `commercial tags: ${commercialTags.join(" | ") || "none"}`,
     `character context:\n${summarizeCharacters(novel)}`,
+    novel.confirmedCast?.length ? `作者确认的角色设定（分卷安排须体现这些人物选择）：\n${JSON.stringify(novel.confirmedCast)}` : "",
+    stage === "volume" && novel.creativeCarryoverContract
+      ? formatCreativeCarryoverForVolumePlanning(novel.creativeCarryoverContract)
+      : "",
   ].filter(Boolean).join("\n");
 }
 
@@ -242,7 +259,11 @@ export function buildStrategyContext(strategyPlan: VolumeStrategyPlan | null): s
 
 export function buildStoryMacroContext(storyMacroPlan: StoryMacroPlan | null): string {
   if (!storyMacroPlan) {
-    return "none";
+    return [
+      "none",
+      "degradation rule: story macro is missing, so volume strategy must stay conservative.",
+      "uncertainty rule: add uncertainty markers for macro-level selling point, conflict escalation, progression loop, and payoff mapping.",
+    ].join("\n");
   }
   return [
     storyMacroPlan.decomposition?.selling_point ? `selling point: ${storyMacroPlan.decomposition.selling_point}` : "",
@@ -260,6 +281,9 @@ export function buildVolumeCountGuidanceContext(volumeCountGuidance: VolumeCount
     `chapter budget: ${volumeCountGuidance.chapterBudget}`,
     `target chapter range per volume: ${volumeCountGuidance.targetChapterRange.min}-${volumeCountGuidance.targetChapterRange.max} chapters (ideal ${volumeCountGuidance.targetChapterRange.ideal})`,
     `allowed volume count range: ${volumeCountGuidance.allowedVolumeCountRange.min}-${volumeCountGuidance.allowedVolumeCountRange.max}`,
+    `decision volume count range: ${volumeCountGuidance.decisionVolumeCountRange.min}-${volumeCountGuidance.decisionVolumeCountRange.max}`,
+    `volume scale profile: ${volumeCountGuidance.volumeScaleProfile}`,
+    `volume count rationale: ${volumeCountGuidance.volumeCountRationale}`,
     `system recommended volume count: ${volumeCountGuidance.systemRecommendedVolumeCount}`,
     `active recommended volume count: ${volumeCountGuidance.recommendedVolumeCount}`,
     `hard planned volume range: ${volumeCountGuidance.hardPlannedVolumeRange.min}-${volumeCountGuidance.hardPlannedVolumeRange.max}`,
@@ -323,6 +347,56 @@ export function buildBeatChapterRangeContext(input: {
 export function buildBeatChapterSummary(summary: string | null | undefined): string {
   const normalized = summary?.trim();
   return normalized ? normalized : "none";
+}
+
+function formatConflictLevel(value: number | null | undefined): string {
+  return typeof value === "number" && Number.isFinite(value) ? String(Math.round(value)) : "none";
+}
+
+function describeConflictStep(
+  previous: number | null | undefined,
+  current: number | null | undefined,
+): string {
+  if (typeof previous !== "number" || typeof current !== "number") {
+    return "unknown";
+  }
+  if (current > previous) {
+    return "rise";
+  }
+  if (current < previous) {
+    return "fall";
+  }
+  return "flat";
+}
+
+export function buildConflictLevelCurveContext(
+  volume: VolumePlan,
+  targetChapterId?: string,
+  options: {
+    includeChapterTitles?: boolean;
+  } = {},
+): string {
+  const sortedChapters = volume.chapters
+    .slice()
+    .sort((left, right) => left.chapterOrder - right.chapterOrder);
+  if (sortedChapters.length === 0) {
+    return "none";
+  }
+
+  return sortedChapters.map((chapter, index) => {
+    const previous = index > 0 ? sortedChapters[index - 1] : null;
+    const next = index < sortedChapters.length - 1 ? sortedChapters[index + 1] : null;
+    const isTarget = targetChapterId ? chapter.id === targetChapterId : false;
+    const isUserAnchored = chapter.conflictLevelSource === "user" && typeof chapter.conflictLevel === "number";
+    return [
+      `${isTarget ? "target " : ""}chapter ${chapter.chapterOrder}${options.includeChapterTitles === false ? "" : `: ${chapter.title}`}`,
+      `conflictLevel=${formatConflictLevel(chapter.conflictLevel)}`,
+      `source=${chapter.conflictLevelSource ?? "ai"}`,
+      `fromPrevious=${describeConflictStep(previous?.conflictLevel, chapter.conflictLevel)}`,
+      `toNext=${describeConflictStep(chapter.conflictLevel, next?.conflictLevel)}`,
+      isUserAnchored ? "constraint=用户锚定，不可更改" : "",
+    ].filter(Boolean).join(" | ");
+  }).join("\n");
 }
 
 export function buildChapterNeighborContext(volume: VolumePlan, chapterId: string): string {

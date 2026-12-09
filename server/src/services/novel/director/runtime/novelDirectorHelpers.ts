@@ -1,4 +1,6 @@
+import { normalizeWritingLanguage } from "@ai-novel/shared/types/novel";
 import { randomUUID } from "node:crypto";
+import type { CreativeCarryoverContract } from "@ai-novel/shared/types/creativeCarryoverContract";
 import type {
   DirectorAutoExecutionPlan,
   DirectorAutoExecutionState,
@@ -16,6 +18,7 @@ import type {
   DirectorTaskNotice,
 } from "@ai-novel/shared/types/novelDirector";
 import type { DirectorRuntimeSnapshot } from "@ai-novel/shared/types/directorRuntime";
+import type { DirectorIssuePolicy } from "@ai-novel/shared/types/directorIssue";
 import {
   DIRECTOR_CORRECTION_PRESETS,
   DIRECTOR_MAX_TARGET_CHAPTER_COUNT,
@@ -29,15 +32,13 @@ import {
   normalizeDirectorAutoApprovalConfig,
   type DirectorAutoApprovalConfig,
 } from "@ai-novel/shared/types/autoDirectorApproval";
-import type { BookContractDraft } from "@ai-novel/shared/types/novelWorkflow";
 import type { TitleFactorySuggestion } from "@ai-novel/shared/types/title";
 import { titleGenerationService } from "../../../title/TitleGenerationService";
 import { isNearDuplicateTitle } from "../../../title/titleGeneration.shared";
 import type { NovelWorkflowResumeTarget } from "@ai-novel/shared/types/novelWorkflow";
-import type {
-  DirectorBookContractParsed,
-  DirectorCandidateResponse,
-} from "./novelDirectorSchemas";
+export { normalizeBookContract } from "../../bookContract";
+import type { DirectorCompletionProfile } from "@ai-novel/shared/types/directorCompletion";
+import { buildDirectorCompletionProfile } from "@ai-novel/shared/types/directorCompletion";
 
 export type LLMOptions = Pick<DirectorCandidatesRequest, "provider" | "model" | "temperature">;
 
@@ -56,11 +57,17 @@ export interface DirectorCandidateStageState {
 }
 
 export interface DirectorWorkflowSeedPayload extends Record<string, unknown> {
+  productionExperience?: "simple" | "professional";
+  startupPreparation?: DirectorConfirmRequest["startupPreparation"];
+  completionProfile?: DirectorCompletionProfile;
   novelId?: string | null;
   provider?: DirectorLLMOptions["provider"] | null;
   model?: string | null;
   temperature?: number | null;
   runMode?: DirectorRunMode;
+  issueGovernanceVersion?: 1;
+  issuePolicy?: DirectorIssuePolicy;
+  issuePolicySource?: "global" | "novel";
   autoExecutionPlan?: DirectorAutoExecutionPlan;
   autoApproval?: DirectorAutoApprovalConfig | null;
   batches?: DirectorCandidateBatch[];
@@ -76,6 +83,16 @@ export interface DirectorWorkflowSeedPayload extends Record<string, unknown> {
   autoExecution?: DirectorAutoExecutionState;
   taskNotice?: DirectorTaskNotice | null;
   directorRuntime?: DirectorRuntimeSnapshot | null;
+  stepReview?: {
+    stepId: string;
+    nodeKey: string;
+    label: string;
+    targetType: string;
+    targetId?: string | null;
+    completedAt: string;
+  } | null;
+  creativeCarryoverContract?: CreativeCarryoverContract | null;
+  referenceClosenessMode?: DirectorProjectContextInput["referenceClosenessMode"];
 }
 
 export interface CandidateGenerationContext {
@@ -86,6 +103,7 @@ export interface CandidateGenerationContext {
   feedback?: string;
   request: DirectorProjectContextInput;
   options: LLMOptions;
+  workflowTaskId?: string;
 }
 
 const DIRECTOR_ALL_MUTATING_SCOPES: DirectorLockScope[] = [
@@ -126,11 +144,12 @@ export function applyDirectorRunModeContract<T extends {
   return {
     ...input,
     runMode,
-    autoExecutionPlan: buildFullBookAutopilotExecutionPlan(),
+    autoExecutionPlan: input.autoExecutionPlan?.mode === "chapter_range"
+      ? input.autoExecutionPlan
+      : buildFullBookAutopilotExecutionPlan(),
     autoApproval: buildFullDirectorAutoApprovalConfig(),
   };
 }
-
 export function normalizeDirectorTargetChapterCount(value: number | null | undefined, fallback = 80): number {
   const numericValue = typeof value === "number" && Number.isFinite(value) ? value : fallback;
   return Math.max(
@@ -221,7 +240,7 @@ function resolveDirectorReviewScope(phase: DirectorSessionState["phase"]): Direc
 }
 
 export function normalizeCandidate(
-  candidate: DirectorCandidateResponse["candidates"][number],
+  candidate: Omit<DirectorCandidate, "id"> & { id?: string },
   index: number,
 ): DirectorCandidate {
   return {
@@ -237,6 +256,8 @@ export function normalizeCandidate(
     hookStrategy: candidate.hookStrategy.trim(),
     progressionLoop: candidate.progressionLoop.trim(),
     whyItFits: candidate.whyItFits.trim(),
+    recommendedWritingPlatform: candidate.recommendedWritingPlatform,
+    writingPlatformReason: candidate.writingPlatformReason?.trim(),
     toneKeywords: Array.from(
       new Set(candidate.toneKeywords.map((item) => item.trim()).filter(Boolean)),
     ).slice(0, 4),
@@ -244,22 +265,32 @@ export function normalizeCandidate(
   };
 }
 
+interface CandidateTitleContext {
+  roundCandidates?: DirectorCandidate[];
+  excludedTitles?: string[];
+}
+
 export async function enhanceCandidateTitles(
   candidate: DirectorCandidate,
   context: CandidateGenerationContext,
+  options: CandidateTitleContext = {},
 ): Promise<DirectorCandidate> {
-  const fallbackOptions = [buildFallbackTitleOption(candidate)];
+  const excludedTitles = options.excludedTitles ?? [];
+  const fallbackOptions = mergeTitleOptions([], candidate, excludedTitles);
 
   try {
     const response = await titleGenerationService.generateTitleIdeas({
       mode: "brief",
-      brief: buildCandidateTitleBrief(candidate, context),
+      selectionMode: "primary",
+      brief: buildCandidateTitleBrief(candidate, context, options),
       genreId: context.request.genreId ?? null,
+      writingLanguage: context.request.writingLanguage,
+      taskId: context.workflowTaskId,
       count: 4,
       provider: context.options.provider,
       model: context.options.model,
     });
-    const mergedOptions = mergeTitleOptions(response.titles, candidate);
+    const mergedOptions = mergeTitleOptions(response.titles, candidate, excludedTitles);
     const primaryTitle = mergedOptions[0]?.title?.trim();
     return {
       ...candidate,
@@ -274,12 +305,15 @@ export async function enhanceCandidateTitles(
   }
 }
 
-function buildCandidateTitleBrief(
+export function buildCandidateTitleBrief(
   candidate: DirectorCandidate,
-  context: CandidateGenerationContext,
+  context: Pick<CandidateGenerationContext, "idea" | "request">,
+  { roundCandidates = [], excludedTitles = [] }: CandidateTitleContext = {},
 ): string {
   const lines = [
     `故事灵感：${context.idea.trim()}`,
+    candidate.plannedDirection && `本案方向：${candidate.plannedDirection}`,
+    `故事梗概：${candidate.logline}`,
     `方案定位：${candidate.positioning}`,
     `核心卖点：${candidate.sellingPoint}`,
     `主线冲突：${candidate.coreConflict}`,
@@ -287,32 +321,94 @@ function buildCandidateTitleBrief(
     `开篇钩子：${candidate.hookStrategy}`,
     `推进循环：${candidate.progressionLoop}`,
     `结局方向：${candidate.endingDirection}`,
+    candidate.recommendedWritingPlatform && `推荐发布平台：${candidate.recommendedWritingPlatform === "qidian_male"
+      ? "起点男频"
+      : candidate.recommendedWritingPlatform === "jinjiang_female"
+        ? "晋江女频"
+        : "番茄免费网文"}`,
+    candidate.writingPlatformReason?.trim() ? `平台判断理由：${candidate.writingPlatformReason.trim()}` : "",
+    context.request.readerChannelPreference === "male_oriented" ? "读者频道：男频向" : "",
+    context.request.readerChannelPreference === "female_oriented" ? "读者频道：女频向" : "",
+    context.request.readerChannelPreference === "general" ? "读者频道：泛读者" : "",
+    context.request.targetAudience?.trim() ? `目标读者：${context.request.targetAudience.trim()}` : "",
+    context.request.competingFeel?.trim() ? `对标气质：${context.request.competingFeel.trim()}` : "",
+    context.request.creativeCarryoverContract?.adopted && context.request.creativeCarryoverContract.adaptationFocus?.targetGenreCue?.trim()
+      ? `参考题材赛道：${context.request.creativeCarryoverContract.adaptationFocus.targetGenreCue.trim()}`
+      : "",
+    context.request.creativeCarryoverContract?.adopted && context.request.creativeCarryoverContract.documentTitle?.trim()
+      ? `参考书名气质对标：《${context.request.creativeCarryoverContract.documentTitle.trim()}》（仅对齐书名的凝练度、格局与赛道语感，严禁复用或近义改写原书名）`
+      : "",
+    context.request.marketBriefPrompt?.trim() ? `开书市场简报：\n${context.request.marketBriefPrompt.trim()}` : "",
     candidate.toneKeywords.length > 0 ? `气质关键词：${candidate.toneKeywords.join("、")}` : "",
     context.request.title?.trim() ? `用户当前草拟标题：${context.request.title.trim()}` : "",
-    `当前方案原始命名：${candidate.workingTitle}`,
-    "请生成更适合中文网文封面展示和点击测试的书名，突出卖点、反差、异常规则、主角优势或追更钩子。",
-    "不要写成策划案标题、世界观概念短语、流水线土味套壳名，也不要为了文艺感牺牲点击感。",
+    ...roundCandidates.filter((other) => other.id !== candidate.id)
+      .map((other) => `同轮另一方案（仅作比较）：${other.plannedDirection || other.logline}`),
+    excludedTitles.length > 0 ? `其他方案已占用书名：${excludedTitles.join("、")}` : "",
   ].filter(Boolean);
   return lines.join("\n");
 }
 
-function mergeTitleOptions(
+export function mergeTitleOptions(
   generatedTitles: TitleFactorySuggestion[],
   candidate: DirectorCandidate,
+  excludedTitles: string[] = [],
 ): TitleFactorySuggestion[] {
   const merged: TitleFactorySuggestion[] = [];
   for (const option of generatedTitles) {
-    if (!merged.some((existing) => isNearDuplicateTitle(existing.title, option.title))) {
+    const conflictsWithExcluded = excludedTitles.some((title) => isNearDuplicateTitle(title, option.title));
+    if (!conflictsWithExcluded && !merged.some((existing) => isNearDuplicateTitle(existing.title, option.title))) {
       merged.push(option);
     }
   }
 
   const originalOption = buildFallbackTitleOption(candidate);
-  if (!merged.some((existing) => isNearDuplicateTitle(existing.title, originalOption.title))) {
+  const originalConflictsWithExcluded = excludedTitles.some((title) => (
+    isNearDuplicateTitle(title, originalOption.title)
+  ));
+  if (
+    !originalConflictsWithExcluded
+    && !merged.some((existing) => isNearDuplicateTitle(existing.title, originalOption.title))
+  ) {
     merged.push(originalOption);
   }
 
   return merged.slice(0, 4);
+}
+
+export function selectDistinctCandidateTitle(
+  candidate: DirectorCandidate,
+  excludedTitles: string[],
+): DirectorCandidate | null {
+  const availableOptions: TitleFactorySuggestion[] = [];
+  for (const option of candidate.titleOptions ?? []) {
+    const conflictsWithExcluded = excludedTitles.some((title) => isNearDuplicateTitle(title, option.title));
+    if (
+      !conflictsWithExcluded
+      && !availableOptions.some((existing) => isNearDuplicateTitle(existing.title, option.title))
+    ) {
+      availableOptions.push(option);
+    }
+  }
+
+  const currentTitleAvailable = !excludedTitles.some((title) => (
+    isNearDuplicateTitle(title, candidate.workingTitle)
+  ));
+  const selectedOption = currentTitleAvailable
+    ? availableOptions.find((option) => isNearDuplicateTitle(option.title, candidate.workingTitle))
+      ?? buildFallbackTitleOption(candidate)
+    : availableOptions[0];
+  if (!selectedOption) {
+    return null;
+  }
+
+  return {
+    ...candidate,
+    workingTitle: selectedOption.title.trim(),
+    titleOptions: [
+      selectedOption,
+      ...availableOptions.filter((option) => !isNearDuplicateTitle(option.title, selectedOption.title)),
+    ].slice(0, 4),
+  };
 }
 
 function buildFallbackTitleOption(candidate: DirectorCandidate): TitleFactorySuggestion {
@@ -339,8 +435,9 @@ export function toBookSpec(
     endingDirection: candidate.endingDirection.trim(),
     hookStrategy: candidate.hookStrategy.trim(),
     progressionLoop: candidate.progressionLoop.trim(),
-    targetChapterCount: normalizeDirectorTargetChapterCount(
-      overrideTargetChapterCount ?? candidate.targetChapterCount,
+    targetChapterCount: normalizeDirectorTargetChapterCount(overrideTargetChapterCount ?? candidate.targetChapterCount),
+    completionProfile: buildDirectorCompletionProfile(
+      normalizeDirectorTargetChapterCount(overrideTargetChapterCount ?? candidate.targetChapterCount),
     ),
   };
 }
@@ -365,6 +462,11 @@ export function buildRefinementSummary(
 }
 
 export function buildStoryInput(input: DirectorConfirmRequest, bookSpec: BookSpec): string {
+  const powerSystem = input.candidate.productionFoundation?.powerSystem;
+  const powerSystemMode = powerSystem?.mode
+    ?? (input.powerSystemPreference && input.powerSystemPreference !== "ai_recommend"
+      ? input.powerSystemPreference
+      : null);
   const lines = [
     input.idea.trim(),
     input.description?.trim() ? `补充概述：${input.description.trim()}` : "",
@@ -376,6 +478,8 @@ export function buildStoryInput(input: DirectorConfirmRequest, bookSpec: BookSpe
     input.genreId?.trim() ? `题材基底：${input.genreId.trim()}` : "",
     input.primaryStoryModeId?.trim() ? `主推进模式：${input.primaryStoryModeId.trim()}` : "",
     input.secondaryStoryModeId?.trim() ? `副推进模式：${input.secondaryStoryModeId.trim()}` : "",
+    powerSystemMode ? `战力体系模式：${powerSystemMode}` : "",
+    powerSystem?.reason ? `战力体系说明：${powerSystem.reason}` : "",
     `确认方案：${input.candidate.workingTitle}`,
     `作品定位：${bookSpec.positioning}`,
     `核心卖点：${bookSpec.sellingPoint}`,
@@ -384,24 +488,11 @@ export function buildStoryInput(input: DirectorConfirmRequest, bookSpec: BookSpe
     `主钩子：${bookSpec.hookStrategy}`,
     `推进循环：${bookSpec.progressionLoop}`,
     `结局方向：${bookSpec.endingDirection}`,
+    input.stepCalibrationInstruction?.trim()
+      ? `当前步骤校准要求：${input.stepCalibrationInstruction.trim()}`
+      : "",
   ].filter(Boolean);
   return lines.join("\n");
-}
-
-export function normalizeBookContract(parsed: DirectorBookContractParsed): BookContractDraft {
-  return {
-    readingPromise: parsed.readingPromise.trim(),
-    protagonistFantasy: parsed.protagonistFantasy.trim(),
-    coreSellingPoint: parsed.coreSellingPoint.trim(),
-    chapter3Payoff: parsed.chapter3Payoff.trim(),
-    chapter10Payoff: parsed.chapter10Payoff.trim(),
-    chapter30Payoff: parsed.chapter30Payoff.trim(),
-    escalationLadder: parsed.escalationLadder.trim(),
-    relationshipMainline: parsed.relationshipMainline.trim(),
-    absoluteRedLines: Array.from(
-      new Set(parsed.absoluteRedLines.map((item) => item.trim()).filter(Boolean)),
-    ).slice(0, 6),
-  };
 }
 
 export function buildWorkflowSeedPayload(
@@ -409,6 +500,7 @@ export function buildWorkflowSeedPayload(
     idea: string;
     autoExecutionPlan?: DirectorAutoExecutionPlan;
     autoApproval?: DirectorAutoApprovalConfig;
+    completionProfile?: DirectorCompletionProfile;
   },
   extra?: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -425,9 +517,12 @@ export function buildWorkflowSeedPayload(
     secondaryStoryModeId: input.secondaryStoryModeId ?? "",
     worldId: input.worldId ?? "",
     worldSetupMode: input.worldId ? "auto_generate" : input.worldSetupMode ?? "auto_generate",
+    writingLanguage: normalizeWritingLanguage(input.writingLanguage),
     writingMode: input.writingMode ?? "original",
     projectMode: input.projectMode ?? "co_pilot",
     readerChannelPreference: input.readerChannelPreference ?? "ai_judge",
+    powerSystemPreference: input.powerSystemPreference ?? "ai_recommend",
+    writingPlatformPreference: input.writingPlatformPreference ?? "ai_recommend",
     narrativePov: input.narrativePov ?? "third_person",
     pacePreference: input.pacePreference ?? "balanced",
     styleTone: input.styleTone?.trim() || "",
@@ -436,6 +531,8 @@ export function buildWorkflowSeedPayload(
     postGenerationStyleReviewEnabled: input.postGenerationStyleReviewEnabled ?? true,
     defaultChapterLength: input.defaultChapterLength ?? 2800,
     estimatedChapterCount: input.estimatedChapterCount ?? null,
+    estimatedChapterCountSource: input.estimatedChapterCount == null ? "default" : "user",
+    userPreferredVolumeCount: input.userPreferredVolumeCount,
     projectStatus: input.projectStatus ?? "not_started",
     storylineStatus: input.storylineStatus ?? "not_started",
     outlineStatus: input.outlineStatus ?? "not_started",
@@ -444,10 +541,15 @@ export function buildWorkflowSeedPayload(
     sourceKnowledgeDocumentId: input.sourceKnowledgeDocumentId ?? "",
     continuationBookAnalysisId: input.continuationBookAnalysisId ?? "",
     continuationBookAnalysisSections: input.continuationBookAnalysisSections ?? [],
+    referenceBookAnalysisId: input.referenceBookAnalysisId ?? "",
+    referenceBookAnalysisSections: input.referenceBookAnalysisSections ?? [],
+    referenceClosenessMode: input.referenceClosenessMode,
   };
   const autoApproval = Object.prototype.hasOwnProperty.call(input, "autoApproval")
     ? normalizeDirectorAutoApprovalConfig(input.autoApproval)
     : null;
+  const completionProfile = input.completionProfile
+    ?? buildDirectorCompletionProfile(basicForm.estimatedChapterCount ?? 80);
   return {
     title: basicForm.title || null,
     description: basicForm.description || null,
@@ -461,9 +563,12 @@ export function buildWorkflowSeedPayload(
     secondaryStoryModeId: basicForm.secondaryStoryModeId || null,
     worldId: basicForm.worldId || null,
     worldSetupMode: basicForm.worldId ? undefined : basicForm.worldSetupMode,
+    writingLanguage: basicForm.writingLanguage,
     writingMode: basicForm.writingMode,
     projectMode: basicForm.projectMode,
     readerChannelPreference: basicForm.readerChannelPreference,
+    powerSystemPreference: basicForm.powerSystemPreference,
+    writingPlatformPreference: basicForm.writingPlatformPreference,
     narrativePov: basicForm.narrativePov,
     pacePreference: basicForm.pacePreference,
     styleTone: basicForm.styleTone || null,
@@ -476,10 +581,33 @@ export function buildWorkflowSeedPayload(
     model: input.model?.trim() || null,
     temperature: typeof input.temperature === "number" ? input.temperature : null,
     runMode: input.runMode ?? "auto_to_ready",
+    ...("issueGovernanceVersion" in input && input.issueGovernanceVersion === 1
+      ? { issueGovernanceVersion: input.issueGovernanceVersion }
+      : {}),
+    ...("issuePolicy" in input && input.issuePolicy
+      ? { issuePolicy: input.issuePolicy }
+      : {}),
+    ...("issuePolicySource" in input && (input.issuePolicySource === "global" || input.issuePolicySource === "novel")
+      ? { issuePolicySource: input.issuePolicySource }
+      : {}),
     ...(input.autoExecutionPlan ? { autoExecutionPlan: input.autoExecutionPlan } : {}),
     ...(autoApproval ? { autoApproval } : {}),
     estimatedChapterCount: basicForm.estimatedChapterCount,
+    userPreferredVolumeCount: basicForm.userPreferredVolumeCount,
+    completionProfile,
     idea: input.idea.trim(),
+    ...(input.referenceBookAnalysisId ? {
+      referenceBookAnalysisId: input.referenceBookAnalysisId,
+      referenceBookAnalysisSections: input.referenceBookAnalysisSections,
+      referenceClosenessMode: input.referenceClosenessMode,
+    } : {}),
+    ...(input.continuationBookAnalysisId ? {
+      continuationBookAnalysisId: input.continuationBookAnalysisId,
+      continuationBookAnalysisSections: input.continuationBookAnalysisSections,
+    } : {}),
+    ...(input.creativeCarryoverContract !== undefined
+      ? { creativeCarryoverContract: input.creativeCarryoverContract }
+      : {}),
     basicForm,
     ...extra,
   };
@@ -513,16 +641,16 @@ export function buildDirectorWorkflowSeedPayload(
       id: input.batchId,
       round: input.round,
     },
-    directorInput: input,
+    directorInput: {...input, writingLanguage: normalizeWritingLanguage(input.writingLanguage)},
     ...extra,
     candidateStage: nextCandidateStage,
   });
 }
 
 export function getDirectorInputFromSeedPayload(
-  seedPayload: DirectorWorkflowSeedPayload | null | undefined,
+  directorTaskData: DirectorWorkflowSeedPayload | null | undefined,
 ): DirectorConfirmRequest | null {
-  const directorInput = seedPayload?.directorInput;
+  const directorInput = directorTaskData?.directorInput;
   if (!directorInput || typeof directorInput !== "object") {
     return null;
   }
@@ -530,18 +658,18 @@ export function getDirectorInputFromSeedPayload(
 }
 
 export function getDirectorLlmOptionsFromSeedPayload(
-  seedPayload: DirectorWorkflowSeedPayload | null | undefined,
+  directorTaskData: DirectorWorkflowSeedPayload | null | undefined,
 ): Pick<DirectorLLMOptions, "provider" | "model" | "temperature"> | null {
-  if (!seedPayload) {
+  if (!directorTaskData) {
     return null;
   }
-  const directorInput = getDirectorInputFromSeedPayload(seedPayload);
-  const provider = seedPayload.provider ?? directorInput?.provider ?? undefined;
-  const model = typeof seedPayload.model === "string"
-    ? (seedPayload.model.trim() || undefined)
+  const directorInput = getDirectorInputFromSeedPayload(directorTaskData);
+  const provider = directorTaskData.provider ?? directorInput?.provider ?? undefined;
+  const model = typeof directorTaskData.model === "string"
+    ? (directorTaskData.model.trim() || undefined)
     : (directorInput?.model?.trim() || undefined);
-  const temperature = typeof seedPayload.temperature === "number"
-    ? seedPayload.temperature
+  const temperature = typeof directorTaskData.temperature === "number"
+    ? directorTaskData.temperature
     : directorInput?.temperature;
   if (!provider && !model && typeof temperature !== "number") {
     return null;
@@ -550,37 +678,5 @@ export function getDirectorLlmOptionsFromSeedPayload(
     provider,
     model,
     temperature,
-  };
-}
-
-export function applyDirectorLlmOverride(
-  seedPayload: DirectorWorkflowSeedPayload | null | undefined,
-  llmOverride: Pick<DirectorLLMOptions, "provider" | "model" | "temperature">,
-): DirectorWorkflowSeedPayload | null {
-  if (!seedPayload) {
-    return null;
-  }
-  const directorInput = getDirectorInputFromSeedPayload(seedPayload);
-  const nextModel = llmOverride.model?.trim()
-    || (typeof seedPayload.model === "string" ? seedPayload.model.trim() : directorInput?.model?.trim() || null);
-  const nextTemperature = typeof llmOverride.temperature === "number"
-    ? llmOverride.temperature
-    : (typeof seedPayload.temperature === "number" ? seedPayload.temperature : directorInput?.temperature ?? null);
-  const nextProvider = llmOverride.provider ?? seedPayload.provider ?? directorInput?.provider ?? null;
-  return {
-    ...seedPayload,
-    provider: nextProvider,
-    model: nextModel,
-    temperature: nextTemperature,
-    directorInput: directorInput
-      ? {
-        ...directorInput,
-        provider: nextProvider ?? directorInput.provider,
-        model: nextModel || directorInput.model,
-        temperature: typeof nextTemperature === "number"
-          ? nextTemperature
-          : directorInput.temperature,
-      }
-      : undefined,
   };
 }

@@ -1,11 +1,12 @@
-import type { NovelWorkflowCheckpoint } from "./novelWorkflow";
-import type { TaskStatus, UnifiedTaskDetail } from "./task";
+import type { UiMessage } from "./api.js";
+import type { NovelWorkflowCheckpoint } from "./novelWorkflow.js";
+import type { TaskStatus, UnifiedTaskDetail } from "./task.js";
 import type {
   AutoDirectorAffectedScope,
   AutoDirectorFollowUpSection,
   AutoDirectorValidationResult,
   AutoDirectorValidationRequiredAction,
-} from "./autoDirectorValidation";
+} from "./autoDirectorValidation.js";
 
 export const AUTO_DIRECTOR_FOLLOW_UP_REASONS = [
   "manual_recovery_required",
@@ -44,6 +45,7 @@ export type AutoDirectorNavigationActionCode =
 export type AutoDirectorActionCode = AutoDirectorMutationActionCode | AutoDirectorNavigationActionCode;
 
 export interface AutoDirectorAction {
+  labelUiMessage?: UiMessage;
   code: AutoDirectorActionCode;
   kind: "mutation" | "navigation";
   label: string;
@@ -57,6 +59,7 @@ export interface AutoDirectorAction {
 export interface AutoDirectorChannelCapabilities {
   dingtalk: boolean;
   wecom: boolean;
+  feishu?: boolean;
 }
 
 export interface AutoDirectorFollowUpResolverInput {
@@ -71,6 +74,7 @@ export interface AutoDirectorFollowUpResolverInput {
 export interface AutoDirectorResolvedFollowUpReason {
   reason: AutoDirectorFollowUpReason;
   reasonLabel: string;
+  reasonLabelUiMessage?: UiMessage;
   priority: AutoDirectorFollowUpPriority;
   availableActions: AutoDirectorAction[];
   batchActionCodes: AutoDirectorMutationActionCode[];
@@ -78,7 +82,7 @@ export interface AutoDirectorResolvedFollowUpReason {
   channelCapabilities: AutoDirectorChannelCapabilities;
 }
 
-export const AUTO_DIRECTOR_CHANNEL_TYPES = ["dingtalk", "wecom"] as const;
+export const AUTO_DIRECTOR_CHANNEL_TYPES = ["dingtalk", "wecom", "feishu"] as const;
 
 export type AutoDirectorChannelType = (typeof AUTO_DIRECTOR_CHANNEL_TYPES)[number];
 
@@ -110,6 +114,7 @@ export interface AutoDirectorFollowUpItem {
   reason: AutoDirectorFollowUpReason;
   section: AutoDirectorFollowUpSection;
   reasonLabel: string;
+  reasonLabelUiMessage?: UiMessage;
   priority: AutoDirectorFollowUpPriority;
   followUpSummary: string;
   blockingReason: string | null;
@@ -203,7 +208,7 @@ export interface AutoDirectorActionRequest {
   /** @deprecated Use directorTaskId when the caller is auto-director-specific. */
   taskId: string;
   actionCode: AutoDirectorMutationActionCode;
-  source: "web" | "dingtalk" | "wecom";
+  source: "web" | "dingtalk" | "wecom" | "feishu";
   operatorId: string;
   idempotencyKey: string;
   metadata?: Record<string, unknown>;
@@ -232,7 +237,7 @@ export interface AutoDirectorActionExecutionResult {
 export interface AutoDirectorBatchActionRequest {
   actionCode: AutoDirectorMutationActionCode;
   taskIds: string[];
-  source: "web" | "dingtalk" | "wecom";
+  source: "web" | "dingtalk" | "wecom" | "feishu";
   operatorId: string;
   batchRequestKey: string;
   metadata?: Record<string, unknown>;
@@ -318,7 +323,8 @@ export interface AutoDirectorChannelNotificationPayload {
     followUpCenterUrl: string;
     detailUrl: string;
   };
-  msgtype?: "markdown";
+  msgtype?: "markdown" | "actionCard";
+  actionCard?: {title: string; text: string; btnOrientation: "0" | "1"; btns: {title: string; actionURL: string}[]};
   markdown?: {
     content: string;
   };

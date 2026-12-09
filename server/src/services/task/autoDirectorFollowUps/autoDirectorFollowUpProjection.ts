@@ -18,6 +18,7 @@ import {
 } from "@ai-novel/shared/types/autoDirectorValidation";
 import type { NovelWorkflowCheckpoint } from "@ai-novel/shared/types/novelWorkflow";
 import type { TaskStatus } from "@ai-novel/shared/types/task";
+import { readDirectorReplacementTaskId } from "../../novel/director/state/DirectorStateReader";
 import {
   getDirectorLlmOptionsFromSeedPayload,
   type DirectorWorkflowSeedPayload,
@@ -42,16 +43,19 @@ import type { AutoDirectorAutoApprovalRecordRow } from "./autoDirectorAutoApprov
 function resolveAutoApprovalRecordReason(checkpointType: string | null | undefined): {
   reason: AutoDirectorFollowUpReason;
   reasonLabel: string;
+  reasonLabelUiMessage: NonNullable<AutoDirectorFollowUpItem["reasonLabelUiMessage"]>;
 } {
   if (checkpointType === "replan_required") {
     return {
       reason: "auto_progress_running",
       reasonLabel: "重规划提醒已记录",
+      reasonLabelUiMessage: { key: "autoDirectorFollowUps:presentation.replanRecorded" },
     };
   }
   return {
     reason: "auto_approval_completed",
     reasonLabel: "最近自动通过",
+    reasonLabelUiMessage: { key: "autoDirectorFollowUps:presentation.reason.auto_approval_completed" },
   };
 }
 
@@ -196,9 +200,7 @@ function getCurrentModel(seedPayloadJson: string | null | undefined): string | n
 }
 
 export function getReplacementTaskId(seedPayloadJson: string | null | undefined): string | null {
-  const seedPayload = parseWorkflowSeedPayload(seedPayloadJson);
-  const replacementTaskId = (seedPayload as { replacementTaskId?: unknown } | null)?.replacementTaskId;
-  return typeof replacementTaskId === "string" && replacementTaskId.trim() ? replacementTaskId.trim() : null;
+  return readDirectorReplacementTaskId(seedPayloadJson);
 }
 
 function getKnownReplacementTaskId(seedPayloadJson: string | null | undefined, knownTaskIds: ReadonlySet<string>): string | null {
@@ -282,6 +284,7 @@ function getRuntimeChannelCapabilities(channelSettings?: Awaited<ReturnType<type
   return {
     dingtalk: Boolean(channelSettings?.dingtalk.webhookUrl?.trim()),
     wecom: Boolean(channelSettings?.wecom.webhookUrl?.trim()),
+    feishu: Boolean(channelSettings?.feishu?.enabled && channelSettings.feishu.appId && channelSettings.feishu.appSecret && channelSettings.feishu.receiveId),
   };
 }
 
@@ -330,6 +333,7 @@ export function projectFollowUpItem(
     reason: resolved.reason,
     section,
     reasonLabel: resolved.reasonLabel,
+    reasonLabelUiMessage: resolved.reasonLabelUiMessage,
     priority: resolved.priority,
     followUpSummary: buildFollowUpSummary(row, resolved),
     blockingReason: buildBlockingReason(row),
@@ -342,6 +346,7 @@ export function projectFollowUpItem(
     channelCapabilities: {
       dingtalk: resolved.channelCapabilities.dingtalk && getRuntimeChannelCapabilities(channelSettings).dingtalk,
       wecom: resolved.channelCapabilities.wecom && getRuntimeChannelCapabilities(channelSettings).wecom,
+      ...(getRuntimeChannelCapabilities(channelSettings).feishu ? {feishu: resolved.channelCapabilities.feishu} : {}),
     },
     pendingManualRecovery: row.pendingManualRecovery,
     lastMilestoneAt: getLatestMilestoneAt(row.milestonesJson),
@@ -370,6 +375,7 @@ export function projectAutoApprovalRecordItem(
     reason: resolvedReason.reason,
     section: "auto_progress",
     reasonLabel: resolvedReason.reasonLabel,
+    reasonLabelUiMessage: resolvedReason.reasonLabelUiMessage,
     priority: "P2",
     followUpSummary: row.summary,
     blockingReason: null,
@@ -380,6 +386,7 @@ export function projectAutoApprovalRecordItem(
       code: "open_detail",
       kind: "navigation",
       label: "查看任务详情",
+      labelUiMessage: { key: "autoDirectorFollowUps:presentation.action.taskDetails" },
       riskLevel: "low",
       requiresConfirm: false,
       targetUrl: `/tasks?kind=novel_workflow&id=${row.taskId}`,

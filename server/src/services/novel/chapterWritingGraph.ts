@@ -6,6 +6,7 @@ import type {
 import type { LLMProvider } from "@ai-novel/shared/types/llm";
 import type { TaskType } from "../../llm/modelRouter";
 import { createContextBlock } from "../../prompting/core/contextBudget";
+import type { PromptStreamModelSummary } from "../../prompting/core/promptTypes";
 import { runTextPrompt, streamTextPrompt } from "../../prompting/core/promptRunner";
 import { resolvePromptContextBlocksForAsset } from "../../prompting/context/promptContextResolution";
 import {
@@ -16,6 +17,38 @@ import {
 import { chapterWriterPrompt } from "../../prompting/prompts/novel/chapterWriter.prompts";
 import { NovelContinuationService } from "./NovelContinuationService";
 import { assertChapterContentNotEmpty } from "./runtime/chapterEmptyContentError";
+import { prisma } from "../../db/prisma";
+import { resolveModel } from "../../llm/modelRouter";
+import { normalizeWritingLanguage } from "@ai-novel/shared/types/novel";
+import type { WritingPlatformSnapshot } from "@ai-novel/shared/types/writingPlatform";
+import { formatActiveSteeringDirectivesForPrompt, readBookSteeringDirectives } from "./steering/bookSteeringDirectives";
+import { toText } from "./novelP0Utils";
+import { buildContinuationBudget, type ContinuationBudget } from "./runtime/writing";
+
+async function loadWritingPlatformBlock(novelId: string) {
+  const [novel, directives] = await Promise.all([
+    prisma.novel.findUnique({
+      where: { id: novelId },
+      select: { writingPlatformSnapshotJson: true, writingLanguage: true },
+    }),
+    readBookSteeringDirectives(novelId),
+  ]);
+  let content = "沿用通用中文商业网文写法，保持情节推进、人物主动、因果清晰和章节回报。";
+  if (novel?.writingPlatformSnapshotJson) {
+    try {
+      const snapshot = JSON.parse(novel.writingPlatformSnapshotJson) as WritingPlatformSnapshot;
+      content = `${snapshot.label}（配置版本 ${snapshot.profileVersion}）：${snapshot.guidance.drafting}`;
+    } catch { /* 旧数据继续使用通用合同。 */ }
+  }
+  const steeringBlock = formatActiveSteeringDirectivesForPrompt(
+    directives,
+    novel ? normalizeWritingLanguage(novel.writingLanguage) : undefined,
+  );
+  if (steeringBlock) {
+    content = `${content}\n\n${steeringBlock}`;
+  }
+  return createContextBlock({ id: "writing_platform", group: "writing_platform", priority: 105, required: true, content });
+}
 
 export interface ChapterGraphLLMOptions {
   provider?: LLMProvider;
@@ -65,12 +98,84 @@ export interface ChapterStreamInput {
   chapter: ChapterRef;
   contextPackage?: GenerationContextPackage;
   options: ChapterGraphGenerateOptions;
+  onDraftProgress?: (content: string, state: "writing" | "checking") => void;
 }
 
 const continuationService = new NovelContinuationService();
 
 function countChapterCharacters(content: string): number {
   return content.replace(/\s+/g, "").trim().length;
+}
+
+function readTruncationFinishReason(chunk: BaseMessageChunk): string | null {
+  const metadata = chunk.response_metadata as Record<string, unknown> | undefined;
+  const additional = chunk.additional_kwargs as Record<string, unknown> | undefined;
+  const finishReason = metadata?.finish_reason ?? metadata?.stop_reason ?? additional?.finish_reason;
+  return finishReason === "length" || finishReason === "max_tokens" ? finishReason : null;
+}
+
+function formatBudgetSourceLabel(
+  source: NonNullable<PromptStreamModelSummary["budgetTrace"]>["source"] | undefined,
+  stage: "writer_draft" | "writer_extend",
+): string {
+  switch (source) {
+    case "route":
+      return "模型路由上限";
+    case "endpoint":
+      return "模型兼容性输出上限";
+    case "frozen":
+      return "当前任务已锁定预算";
+    case "task":
+      return stage === "writer_extend" ? "单次续写预算" : "本次请求上限";
+    case "automatic":
+      return "系统默认上限";
+    case "provider":
+      return "服务商默认上限";
+    case "structured":
+      return "结构化输出上限";
+    default:
+      return "输出上限";
+  }
+}
+
+function buildTruncationRecoveryHint(
+  source: NonNullable<PromptStreamModelSummary["budgetTrace"]>["source"] | undefined,
+): string {
+  switch (source) {
+    case "provider":
+      return "本次使用服务商默认上限。可在「设置 → 模型路由管理」关闭此选项并调高章节正文写作的输出上限，或更换模型后重试。";
+    case "route":
+      return "请在「设置 → 模型路由管理」调高章节正文写作（writer）的单次最大输出 Tokens（或留空使用默认值）后重试。";
+    case "endpoint":
+      return "请在「设置 → 模型与厂商 → 模型兼容性」调高该模型的输出上限（Token）后重试。";
+    case "frozen":
+      return "请在「设置 → 模型路由管理」调高章节正文写作（writer）的输出上限后重新发起写作。";
+    case "task":
+      return "请检查「设置 → 模型路由管理」中的写作输出上限；若使用推理型模型，建议关闭深度思考或换用非推理写作模型后重试。";
+    default:
+      return "可能是上游模型/中转站自身输出上限偏低，或推理型模型思考消耗了额度；请检查模型兼容性上限、关闭深度思考，或在「设置 → 模型路由管理」调高写作输出上限后重试。";
+  }
+}
+
+function outputTruncatedError(options?: {
+  resolvedModel?: PromptStreamModelSummary;
+  stage?: "writer_draft" | "writer_extend";
+}): Error {
+  const stage = options?.stage ?? "writer_draft";
+  const resolved = options?.resolvedModel;
+  const effectiveMaxTokens = resolved?.budgetTrace?.finalMaxTokens ?? resolved?.maxTokens;
+  const source = resolved?.budgetTrace?.source;
+  const modelLabel = resolved?.model
+    ? (resolved.provider ? `${resolved.provider}/${resolved.model}` : resolved.model)
+    : undefined;
+  const details: string[] = [];
+  if (modelLabel) details.push(`当前模型：${modelLabel}`);
+  if (typeof effectiveMaxTokens === "number" && effectiveMaxTokens > 0) {
+    details.push(`本次上限：${effectiveMaxTokens} Token（来源：${formatBudgetSourceLabel(source, stage)}）`);
+  }
+  const detailText = details.length > 0 ? `（${details.join("，")}）` : "";
+  const hint = buildTruncationRecoveryHint(source);
+  return new Error(`章节正文达到模型输出上限后被截断，未保存不完整草稿${detailText}。${hint}`);
 }
 
 function buildLengthInstruction(targetWordCount?: number | null): {
@@ -88,16 +193,16 @@ function buildLengthInstruction(targetWordCount?: number | null): {
   }
   return {
     ...range,
-    instruction: `Write about ${range.targetWordCount} Chinese characters. Acceptable range: ${range.minWordCount}-${range.maxWordCount}. Do not end clearly below the minimum.`,
+    instruction: `Write about ${range.targetWordCount} non-whitespace characters. Acceptable range: ${range.minWordCount}-${range.maxWordCount}. Do not end clearly below the minimum.`,
   };
 }
 
-function buildDraftContinuationBlock(content: string, targetWordCount: number, minWordCount: number): string {
+function buildDraftContinuationBlock(content: string, budget: ContinuationBudget): string {
   const trimmed = content.trim();
   const excerpt = trimmed.length > 1400 ? trimmed.slice(-1400) : trimmed;
   return [
-    `Current saved draft length: ${countChapterCharacters(trimmed)} Chinese characters.`,
-    `Target length: about ${targetWordCount} Chinese characters. Minimum acceptable length: ${minWordCount}.`,
+    `Current saved draft length: ${countChapterCharacters(trimmed)} non-whitespace characters.`,
+    `Append only ${budget.minAdditionalCharacters}-${budget.maxAdditionalCharacters} non-whitespace characters; aim for ${budget.targetAdditionalCharacters}. These are additional characters, not a new whole chapter.`,
     "Continue from the existing ending. Do not restart the chapter. Do not repeat already written events.",
     "Current draft tail (continue after this):",
     excerpt || "none",
@@ -129,6 +234,7 @@ export class ChapterWritingGraph {
     }
 
     const continuationGuard = await continuationService.rewriteIfTooSimilar({
+      novelId,
       chapterTitle: chapter.title,
       content: openingGuard.content,
       continuationPack,
@@ -152,6 +258,7 @@ export class ChapterWritingGraph {
     content: string;
     contextPackage: GenerationContextPackage;
     options: ChapterGraphLLMOptions;
+    onDraftProgress?: ChapterStreamInput["onDraftProgress"];
   }): Promise<string> {
     const writeContext = input.contextPackage.chapterWriteContext;
     const lengthGoal = buildLengthInstruction(
@@ -165,15 +272,23 @@ export class ChapterWritingGraph {
     }
 
     const currentLength = countChapterCharacters(input.content);
-    if (currentLength >= lengthGoal.minWordCount) {
+    const continuationBudget = buildContinuationBudget(currentLength, lengthGoal);
+    if (!continuationBudget) {
       return input.content;
     }
+    const writerRoute = await resolveModel(chapterWriterPrompt.taskType, {
+      ...(input.options.provider != null ? { provider: input.options.provider } : {}),
+      ...(input.options.model != null ? { model: input.options.model } : {}),
+    });
+    const boundedContinuationBudget = {
+      ...continuationBudget,
+      maxOutputTokens: Math.min(
+        continuationBudget.maxOutputTokens,
+        writerRoute.routeMaxTokens ?? writerRoute.maxTokens ?? continuationBudget.maxOutputTokens,
+      ),
+    };
 
-    const missingWordGap = Math.max(
-      lengthGoal.targetWordCount - currentLength,
-      lengthGoal.minWordCount - currentLength,
-    );
-    const builtBlocks = buildChapterWriterContextBlocks(writeContext);
+    const builtBlocks = [await loadWritingPlatformBlock(input.novelId), ...buildChapterWriterContextBlocks(writeContext)];
     const sanitized = sanitizeWriterContextBlocks([
       createContextBlock({
         id: "current_draft_excerpt",
@@ -182,8 +297,7 @@ export class ChapterWritingGraph {
         required: true,
         content: buildDraftContinuationBlock(
           input.content,
-          lengthGoal.targetWordCount,
-          lengthGoal.minWordCount,
+          boundedContinuationBudget,
         ),
       }),
       ...builtBlocks,
@@ -210,35 +324,81 @@ export class ChapterWritingGraph {
       fallbackBlocks: sanitized.allowedBlocks,
     });
 
-    const completion = await runTextPrompt({
+    const promptRequest = {
       asset: chapterWriterPrompt,
       promptInput: {
         novelTitle: input.novelTitle,
         chapterOrder: input.chapter.order,
         chapterTitle: input.chapter.title,
-        mode: "continue",
+        mode: "continue" as const,
         targetWordCount: lengthGoal.targetWordCount,
         minWordCount: lengthGoal.minWordCount,
         maxWordCount: lengthGoal.maxWordCount,
-        missingWordGap,
+        continuationBudget: boundedContinuationBudget,
       },
       contextBlocks: resolvedContext.blocks,
       options: {
         provider: input.options.provider,
         model: input.options.model,
         temperature: input.options.temperature ?? 0.8,
+        reasoningEnabled: false,
+        maxTokens: boundedContinuationBudget.maxOutputTokens,
         novelId: input.novelId,
         chapterId: input.chapter.id,
         stage: "writer_extend",
         triggerReason: "length_recovery",
       },
-    });
-    const appended = completion.output.trim();
+    };
+    let output: string;
+    if (input.onDraftProgress) {
+      const streamed = await streamTextPrompt(promptRequest);
+      let completionError: unknown;
+      const completion = streamed.complete.catch((error) => {
+        completionError = error;
+        return null;
+      });
+      let continuation = "";
+      for await (const chunk of streamed.stream) {
+        const finishReason = readTruncationFinishReason(chunk as BaseMessageChunk);
+        if (finishReason) {
+          this.deps.logWarn("Chapter continuation output truncated", {
+            chapterOrder: input.chapter.order,
+            stage: "writer_extend",
+            finishReason,
+            provider: streamed.resolvedModel?.provider,
+            model: streamed.resolvedModel?.model,
+            maxTokens: streamed.resolvedModel?.budgetTrace?.finalMaxTokens ?? streamed.resolvedModel?.maxTokens,
+            budgetSource: streamed.resolvedModel?.budgetTrace?.source,
+          });
+          throw outputTruncatedError({ resolvedModel: streamed.resolvedModel, stage: "writer_extend" });
+        }
+        continuation += toText(chunk.content);
+        input.onDraftProgress(`${input.content.trim()}\n\n${continuation}`, "writing");
+      }
+      const completed = await completion;
+      if (completionError) throw completionError;
+      if (!completed) throw new Error("章节续写流未能完成。");
+      output = completed.output;
+    } else {
+      output = (await runTextPrompt(promptRequest)).output;
+    }
+    const appended = output.trim();
     if (!appended) {
+      input.onDraftProgress?.(input.content, "checking");
+      return input.content;
+    }
+    const additionalCharacters = countChapterCharacters(appended);
+    if (additionalCharacters > continuationBudget.maxAdditionalCharacters) {
+      this.deps.logWarn("Chapter continuation rejected: additional length exceeded allowance", {
+        chapterOrder: input.chapter.order, beforeLength: currentLength,
+        additionalCharacters, ...continuationBudget,
+      });
+      input.onDraftProgress?.(input.content, "checking");
       return input.content;
     }
 
     const merged = `${input.content.trim()}\n\n${appended}`.trim();
+    input.onDraftProgress?.(merged, "checking");
     this.deps.logInfo("Chapter draft auto-extended for target length", {
       chapterOrder: input.chapter.order,
       beforeLength: currentLength,
@@ -266,7 +426,7 @@ export class ChapterWritingGraph {
     }
     const contextPackage = input.contextPackage;
     const targetRange = resolveTargetWordRange(chapterWriteContext.chapterMission.targetWordCount);
-    const builtBlocks = buildChapterWriterContextBlocks(chapterWriteContext);
+    const builtBlocks = [await loadWritingPlatformBlock(input.novelId), ...buildChapterWriterContextBlocks(chapterWriteContext)];
     const sanitized = sanitizeWriterContextBlocks(builtBlocks);
     if (sanitized.removedBlockIds.length > 0) {
       this.deps.logWarn("Writer context blocks removed by guard", {
@@ -305,19 +465,53 @@ export class ChapterWritingGraph {
         provider: input.options.provider,
         model: input.options.model,
         temperature: input.options.temperature ?? 0.8,
-        maxTokens: undefined,
+        reasoningEnabled: false,
         novelId: input.novelId,
         chapterId: input.chapter.id,
         stage: "writer_draft",
         triggerReason: "chapter_initial_draft",
       },
     });
+    let completionError: unknown;
+    const completion = streamed.complete.catch((error) => {
+      completionError = error;
+      return null;
+    });
+
+    const logWarn = this.deps.logWarn;
+    const chapterOrder = input.chapter.order;
+    const guardedStream = (async function* () {
+      for await (const chunk of streamed.stream) {
+        yield chunk;
+        const finishReason = readTruncationFinishReason(chunk as BaseMessageChunk);
+        if (finishReason) {
+          logWarn("Chapter initial draft output truncated", {
+            chapterOrder,
+            stage: "writer_draft",
+            finishReason,
+            provider: streamed.resolvedModel?.provider,
+            model: streamed.resolvedModel?.model,
+            maxTokens: streamed.resolvedModel?.budgetTrace?.finalMaxTokens ?? streamed.resolvedModel?.maxTokens,
+            budgetSource: streamed.resolvedModel?.budgetTrace?.source,
+          });
+          throw outputTruncatedError({ resolvedModel: streamed.resolvedModel, stage: "writer_draft" });
+        }
+      }
+    })();
 
     return {
-      stream: streamed.stream as AsyncIterable<BaseMessageChunk>,
+      stream: guardedStream as AsyncIterable<BaseMessageChunk>,
       onDone: async (fullContent: string) => {
-        const completed = await streamed.complete.catch(() => null);
-        const rawContent = completed?.output ?? fullContent;
+        const completed = await completion;
+        if (completionError) throw completionError;
+        if (!completed) throw new Error("章节初稿流未能完成。");
+        const rawContent = completed.output ?? fullContent;
+        assertChapterContentNotEmpty(rawContent, {
+          novelId: input.novelId,
+          chapterId: input.chapter.id,
+          chapterOrder: input.chapter.order,
+          source: "chapter_writer_stream",
+        });
         const normalized = await this.continuityNode(
           input.novelId,
           input.chapter,
@@ -332,6 +526,7 @@ export class ChapterWritingGraph {
           content: normalized,
           contextPackage,
           options: input.options,
+          onDraftProgress: input.onDraftProgress,
         });
         const safeContent = assertChapterContentNotEmpty(lengthAdjusted, {
           novelId: input.novelId,

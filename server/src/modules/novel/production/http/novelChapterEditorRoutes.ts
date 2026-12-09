@@ -10,11 +10,19 @@ interface RegisterNovelChapterEditorRoutesInput {
   novelService: Pick<NovelApplicationServices,
     | "getChapterEditorWorkspace"
     | "previewChapterAiRevision"
+    | "previewChapterCursorContinuation"
     | "previewChapterRewrite"
+    | "getNovelHumanStyleFeedback"
+    | "recordNovelHumanStyleFeedback"
+    | "removeNovelHumanStyleFeedback"
   >;
+  idParamsSchema: z.ZodType<{ id: string }>;
   chapterParamsSchema: z.ZodType<{ id: string; chapterId: string }>;
   rewritePreviewSchema: z.ZodTypeAny;
   aiRevisionPreviewSchema: z.ZodTypeAny;
+  cursorContinuationPreviewSchema: z.ZodTypeAny;
+  humanStyleFeedbackSchema: z.ZodTypeAny;
+  removeHumanStyleFeedbackSchema: z.ZodTypeAny;
   forwardBusinessError: (error: unknown, next: (err?: unknown) => void) => boolean;
 }
 
@@ -22,9 +30,13 @@ export function registerNovelChapterEditorRoutes(input: RegisterNovelChapterEdit
   const {
     router,
     novelService,
+    idParamsSchema,
     chapterParamsSchema,
     rewritePreviewSchema,
     aiRevisionPreviewSchema,
+    cursorContinuationPreviewSchema,
+    humanStyleFeedbackSchema,
+    removeHumanStyleFeedbackSchema,
     forwardBusinessError,
   } = input;
 
@@ -45,6 +57,40 @@ export function registerNovelChapterEditorRoutes(input: RegisterNovelChapterEdit
           return;
         }
         if (error instanceof Error && ["小说不存在。", "章节不存在。"].includes(error.message)) {
+          next(new AppError(error.message, 400));
+          return;
+        }
+        next(error);
+      }
+    },
+  );
+
+  router.post(
+    "/:id/chapters/:chapterId/editor/continue-preview",
+    validate({ params: chapterParamsSchema, body: cursorContinuationPreviewSchema }),
+    async (req, res, next) => {
+      try {
+        const { id, chapterId } = req.params as z.infer<typeof chapterParamsSchema>;
+        const data = await novelService.previewChapterCursorContinuation(id, chapterId, req.body as any);
+        res.status(200).json({
+          success: true,
+          data,
+          message: "Chapter editor cursor continuation preview generated.",
+        } satisfies ApiResponse<typeof data>);
+      } catch (error) {
+        if (forwardBusinessError(error, next)) {
+          return;
+        }
+        if (
+          error instanceof Error
+          && [
+            "小说不存在。",
+            "章节不存在。",
+            "当前章节正文为空，无法发起 AI 续写。请先写下至少一段正文。",
+            "正文光标位置已变化，请重新定位光标后再试。",
+            "AI 未返回足够的续写候选版本，请重试。",
+          ].includes(error.message)
+        ) {
           next(new AppError(error.message, 400));
           return;
         }
@@ -123,6 +169,61 @@ export function registerNovelChapterEditorRoutes(input: RegisterNovelChapterEdit
           next(new AppError(error.message, 400));
           return;
         }
+        next(error);
+      }
+    },
+  );
+
+  router.get(
+    "/:id/human-style-feedback",
+    validate({ params: idParamsSchema }),
+    async (req, res, next) => {
+      try {
+        const { id } = req.params as z.infer<typeof idParamsSchema>;
+        const data = await novelService.getNovelHumanStyleFeedback(id);
+        res.status(200).json({
+          success: true,
+          data,
+          message: "Book human style feedback loaded.",
+        } satisfies ApiResponse<typeof data>);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.post(
+    "/:id/chapters/:chapterId/human-style-feedback",
+    validate({ params: chapterParamsSchema, body: humanStyleFeedbackSchema }),
+    async (req, res, next) => {
+      try {
+        const { id, chapterId } = req.params as z.infer<typeof chapterParamsSchema>;
+        const data = await novelService.recordNovelHumanStyleFeedback(id, chapterId, req.body as any);
+        res.status(200).json({
+          success: true,
+          data,
+          message: "Human style feedback saved to book profile.",
+        } satisfies ApiResponse<typeof data>);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.delete(
+    "/:id/human-style-feedback",
+    validate({ params: idParamsSchema, body: removeHumanStyleFeedbackSchema }),
+    async (req, res, next) => {
+      try {
+        const { id } = req.params as z.infer<typeof idParamsSchema>;
+        const { aiPattern } = req.body as { aiPattern: string };
+        const data = await novelService.removeNovelHumanStyleFeedback(id, aiPattern);
+        res.status(200).json({
+          success: true,
+          data,
+          message: "Human style feedback removed.",
+        } satisfies ApiResponse<typeof data>);
+      } catch (error) {
         next(error);
       }
     },

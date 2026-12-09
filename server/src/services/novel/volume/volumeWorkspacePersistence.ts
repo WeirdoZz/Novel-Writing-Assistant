@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { assertOutlineWorkspaceWrite } from "../../../modules/planning/outline/constraints";
 import type { VolumeChapterPlan, VolumePlan, VolumePlanDocument } from "@ai-novel/shared/types/novel";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../../../db/prisma";
@@ -73,58 +75,73 @@ async function syncArcCompatibility(
     },
   });
 
-  for (const volume of volumes) {
-    const externalRef = `volume:${volume.sortOrder}`;
-    const existing = await tx.storyPlan.findFirst({
-      where: { novelId, level: "arc", externalRef },
-      select: { id: true },
+  for (const volume of volumes) await syncVolumeArc(tx, novelId, volume);
+}
+
+type VolumeReviewField = typeof import("@ai-novel/shared/types/director/revision").volumeReviewFields[number];
+
+export async function syncVolumeArc(tx: Prisma.TransactionClient, novelId: string, volume: VolumePlan, editedFields?: VolumeReviewField[]) {
+  const externalRef = `volume:${volume.sortOrder}`;
+  const existing = await tx.storyPlan.findFirst({
+    where: { novelId, level: "arc", externalRef },
+    select: { id: true, rawPlanJson: true },
+  });
+  const objective = volume.mainPromise ?? volume.summary ?? `推进第${volume.sortOrder}卷主线。`;
+  if (existing && editedFields) {
+    const raw = JSON.parse(existing.rawPlanJson ?? "{}");
+    for (const field of editedFields) raw[field] = volume[field] ?? null;
+    await tx.storyPlan.update({where: {id: existing.id}, data: {
+      rawPlanJson: JSON.stringify(raw),
+      ...(editedFields.includes("mainPromise") || (!volume.mainPromise && editedFields.includes("summary")) ? {objective} : {}),
+      ...(editedFields.includes("nextVolumeHook") ? {hookTarget: volume.nextVolumeHook ?? null} : {}),
+    }});
+    return;
+  }
+  const payload = {
+    title: volume.title,
+    objective,
+    phaseLabel: volume.escalationMode ?? null,
+    hookTarget: volume.nextVolumeHook ?? null,
+    rawPlanJson: JSON.stringify({
+      volumeTitle: volume.title,
+      summary: volume.summary,
+      openingHook: volume.openingHook,
+      mainPromise: volume.mainPromise,
+      primaryPressureSource: volume.primaryPressureSource,
+      coreSellingPoint: volume.coreSellingPoint,
+      escalationMode: volume.escalationMode,
+      protagonistChange: volume.protagonistChange,
+      midVolumeRisk: volume.midVolumeRisk,
+      climax: volume.climax,
+      payoffType: volume.payoffType,
+      nextVolumeHook: volume.nextVolumeHook,
+      resetPoint: volume.resetPoint,
+      openPayoffs: volume.openPayoffs,
+      chapters: volume.chapters.map((chapter) => ({
+        chapterOrder: chapter.chapterOrder,
+        beatKey: chapter.beatKey ?? null,
+        title: chapter.title,
+        summary: chapter.summary,
+      })),
+    }),
+    revealsJson: volume.openPayoffs.length > 0 ? JSON.stringify(volume.openPayoffs) : null,
+    mustAdvanceJson: JSON.stringify(volume.chapters.map((chapter) => `第${chapter.chapterOrder}章 ${chapter.title}`)),
+    status: "active",
+    externalRef,
+  };
+  if (existing) {
+    await tx.storyPlan.update({
+      where: { id: existing.id },
+      data: payload,
     });
-    const payload = {
-      title: volume.title,
-      objective: volume.mainPromise ?? volume.summary ?? `推进第${volume.sortOrder}卷主线。`,
-      phaseLabel: volume.escalationMode ?? null,
-      hookTarget: volume.nextVolumeHook ?? null,
-      rawPlanJson: JSON.stringify({
-        volumeTitle: volume.title,
-        summary: volume.summary,
-        openingHook: volume.openingHook,
-        mainPromise: volume.mainPromise,
-        primaryPressureSource: volume.primaryPressureSource,
-        coreSellingPoint: volume.coreSellingPoint,
-        escalationMode: volume.escalationMode,
-        protagonistChange: volume.protagonistChange,
-        midVolumeRisk: volume.midVolumeRisk,
-        climax: volume.climax,
-        payoffType: volume.payoffType,
-        nextVolumeHook: volume.nextVolumeHook,
-        resetPoint: volume.resetPoint,
-        openPayoffs: volume.openPayoffs,
-        chapters: volume.chapters.map((chapter) => ({
-          chapterOrder: chapter.chapterOrder,
-          beatKey: chapter.beatKey ?? null,
-          title: chapter.title,
-          summary: chapter.summary,
-        })),
-      }),
-      revealsJson: volume.openPayoffs.length > 0 ? JSON.stringify(volume.openPayoffs) : null,
-      mustAdvanceJson: JSON.stringify(volume.chapters.map((chapter) => `第${chapter.chapterOrder}章 ${chapter.title}`)),
-      status: "active",
-      externalRef,
-    };
-    if (existing) {
-      await tx.storyPlan.update({
-        where: { id: existing.id },
-        data: payload,
-      });
-    } else {
-      await tx.storyPlan.create({
-        data: {
-          novelId,
-          level: "arc",
-          ...payload,
-        },
-      });
-    }
+  } else {
+    await tx.storyPlan.create({
+      data: {
+        novelId,
+        level: "arc",
+        ...payload,
+      },
+    });
   }
 }
 
@@ -161,6 +178,10 @@ function toVolumePlanUpdateData(
 }
 
 function toVolumeChapterPlanData(volumeId: string, chapter: VolumeChapterPlan): Prisma.VolumeChapterPlanUncheckedCreateInput {
+  const hasConflictLevel = Object.prototype.hasOwnProperty.call(chapter, "conflictLevel");
+  const conflictLevelSource = hasConflictLevel
+    ? chapter.conflictLevelSource ?? "ai"
+    : chapter.conflictLevelSource ?? null;
   return {
     id: chapter.id,
     volumeId,
@@ -170,6 +191,7 @@ function toVolumeChapterPlanData(volumeId: string, chapter: VolumeChapterPlan): 
     summary: chapter.summary,
     purpose: chapter.purpose ?? null,
     conflictLevel: chapter.conflictLevel ?? null,
+    conflictLevelSource,
     revealLevel: chapter.revealLevel ?? null,
     targetWordCount: chapter.targetWordCount ?? null,
     mustAvoid: chapter.mustAvoid ?? null,
@@ -179,11 +201,62 @@ function toVolumeChapterPlanData(volumeId: string, chapter: VolumeChapterPlan): 
   };
 }
 
+function isExplicitConflictLevelRelease(params: {
+  existingSource?: string | null;
+  existingValue?: number | null;
+  incomingSource?: VolumeChapterPlan["conflictLevelSource"];
+  incomingValue?: number | null;
+  hasConflictLevel: boolean;
+}): boolean {
+  return params.existingSource === "user"
+    && params.incomingSource === "ai"
+    && params.hasConflictLevel
+    && (params.existingValue ?? null) === (params.incomingValue ?? null);
+}
+
+function shouldPreserveUserConflictLevel(params: {
+  existingSource?: string | null;
+  existingValue?: number | null;
+  incomingSource?: VolumeChapterPlan["conflictLevelSource"];
+  incomingValue?: number | null;
+  hasConflictLevel: boolean;
+  hasConflictLevelSource: boolean;
+}): boolean {
+  const hasConflictPatch = params.hasConflictLevel || params.hasConflictLevelSource;
+  return params.existingSource === "user"
+    && params.incomingSource !== "user"
+    && hasConflictPatch
+    && !isExplicitConflictLevelRelease(params);
+}
+
 function toVolumeChapterPlanUpdateData(
   volumeId: string,
   chapter: VolumeChapterPlan,
+  existingChapter?: ExistingVolumeWorkspaceRow["chapters"][number],
 ): Prisma.VolumeChapterPlanUncheckedUpdateInput {
-  const { id: _id, ...data } = toVolumeChapterPlanData(volumeId, chapter);
+  const { id: _id, conflictLevel, conflictLevelSource, ...baseData } = toVolumeChapterPlanData(volumeId, chapter);
+  const data: Prisma.VolumeChapterPlanUncheckedUpdateInput = baseData;
+  const hasConflictLevel = Object.prototype.hasOwnProperty.call(chapter, "conflictLevel");
+  const hasConflictLevelSource = Object.prototype.hasOwnProperty.call(chapter, "conflictLevelSource");
+  const incomingSource = hasConflictLevel ? chapter.conflictLevelSource ?? "ai" : chapter.conflictLevelSource ?? null;
+  const preserveUserConflictLevel = shouldPreserveUserConflictLevel({
+    existingSource: existingChapter?.conflictLevelSource,
+    existingValue: existingChapter?.conflictLevel,
+    incomingSource,
+    incomingValue: chapter.conflictLevel ?? null,
+    hasConflictLevel,
+    hasConflictLevelSource,
+  });
+  if (hasConflictLevel) {
+    if (!preserveUserConflictLevel) {
+      data.conflictLevel = conflictLevel;
+      data.conflictLevelSource = incomingSource;
+    }
+  } else if (hasConflictLevelSource) {
+    if (!preserveUserConflictLevel) {
+      data.conflictLevelSource = conflictLevelSource;
+    }
+  }
   return data;
 }
 
@@ -212,6 +285,7 @@ type ExistingVolumeWorkspaceRow = Prisma.VolumePlanGetPayload<{
         summary: true;
         purpose: true;
         conflictLevel: true;
+        conflictLevelSource: true;
         revealLevel: true;
         targetWordCount: true;
         mustAvoid: true;
@@ -227,8 +301,8 @@ function sameNullableText(left: string | null | undefined, right: string | null 
   return (left ?? null) === (right ?? null);
 }
 
-function isVolumeRowCurrent(
-  row: ExistingVolumeWorkspaceRow,
+export function isVolumeRowCurrent(
+  row: Omit<ExistingVolumeWorkspaceRow, "chapters">,
   volume: VolumePlan,
   sourceVersionId: string | null,
 ): boolean {
@@ -251,13 +325,33 @@ function isChapterRowCurrent(
   volumeId: string,
   chapter: VolumeChapterPlan,
 ): boolean {
+  const hasConflictLevel = Object.prototype.hasOwnProperty.call(chapter, "conflictLevel");
+  const hasConflictLevelSource = Object.prototype.hasOwnProperty.call(chapter, "conflictLevelSource");
+  const incomingSource = hasConflictLevel ? chapter.conflictLevelSource ?? "ai" : chapter.conflictLevelSource ?? null;
+  const preserveUserConflictLevel = shouldPreserveUserConflictLevel({
+    existingSource: row.conflictLevelSource,
+    existingValue: row.conflictLevel,
+    incomingSource,
+    incomingValue: chapter.conflictLevel ?? null,
+    hasConflictLevel,
+    hasConflictLevelSource,
+  });
   return row.volumeId === volumeId
     && sameNullableText(row.chapterId, chapter.chapterId)
     && row.chapterOrder === chapter.chapterOrder
     && row.title === chapter.title
     && row.summary === chapter.summary
     && sameNullableText(row.purpose, chapter.purpose)
-    && (row.conflictLevel ?? null) === (chapter.conflictLevel ?? null)
+    && (
+      preserveUserConflictLevel
+      || !hasConflictLevel
+      || (row.conflictLevel ?? null) === (chapter.conflictLevel ?? null)
+    )
+    && (
+      preserveUserConflictLevel
+      || (!hasConflictLevel && !hasConflictLevelSource)
+      || sameNullableText(row.conflictLevelSource, incomingSource)
+    )
     && (row.revealLevel ?? null) === (chapter.revealLevel ?? null)
     && (row.targetWordCount ?? null) === (chapter.targetWordCount ?? null)
     && sameNullableText(row.mustAvoid, chapter.mustAvoid)
@@ -292,6 +386,23 @@ function requiresOrderParking(existingVolumes: ExistingVolumeWorkspaceRow[], doc
   return false;
 }
 
+function assertUniqueWorkspaceOrders(document: VolumePlanDocument): void {
+  const volumeOrders = new Set<number>();
+  for (const volume of document.volumes) {
+    if (volumeOrders.has(volume.sortOrder)) {
+      throw new Error(`卷规划中存在重复的卷序号 ${volume.sortOrder}，请调整序号后重新保存。`);
+    }
+    volumeOrders.add(volume.sortOrder);
+    const chapterOrders = new Set<number>();
+    for (const chapter of volume.chapters) {
+      if (chapterOrders.has(chapter.chapterOrder)) {
+        throw new Error(`《${volume.title}》中存在重复的章节序号 ${chapter.chapterOrder}，请调整本卷章节序号后重新保存。`);
+      }
+      chapterOrders.add(chapter.chapterOrder);
+    }
+  }
+}
+
 async function parkExistingVolumeWorkspaceRows(
   tx: Prisma.TransactionClient,
   existingVolumes: ExistingVolumeWorkspaceRow[],
@@ -323,6 +434,8 @@ export async function persistActiveVolumeWorkspace(
   document: VolumePlanDocument,
   sourceVersionId: string | null,
 ): Promise<void> {
+  assertUniqueWorkspaceOrders(document);
+  await assertOutlineWorkspaceWrite(tx, novelId, document);
   const existingVolumes = await tx.volumePlan.findMany({
     where: { novelId },
     select: {
@@ -349,6 +462,7 @@ export async function persistActiveVolumeWorkspace(
           summary: true,
           purpose: true,
           conflictLevel: true,
+          conflictLevelSource: true,
           revealLevel: true,
           targetWordCount: true,
           mustAvoid: true,
@@ -394,7 +508,7 @@ export async function persistActiveVolumeWorkspace(
       } else if (shouldParkOrders || !isChapterRowCurrent(existingChapter, volume.id, chapter)) {
         await tx.volumeChapterPlan.update({
           where: { id: chapter.id },
-          data: toVolumeChapterPlanUpdateData(volume.id, chapter),
+          data: toVolumeChapterPlanUpdateData(volume.id, chapter, existingChapter),
         });
       }
     }
@@ -507,25 +621,20 @@ export async function ensureVolumeWorkspaceDocument(params: {
     source: "legacy",
     activeVersionId: null,
   });
-  const createdVersion = await runVolumeWorkspaceTransaction(async (tx) => {
-    const version = await tx.volumePlanVersion.create({
-      data: {
-        novelId,
-        version: 1,
-        status: "active",
-        contentJson: serializeVolumeWorkspaceDocument(legacyDocument),
-        diffSummary: "从旧版主线/大纲自动回填为卷级方案。",
-      },
-    });
-    await persistActiveVolumeWorkspace(tx, novelId, {
-      ...legacyDocument,
-      activeVersionId: version.id,
-    }, version.id);
-    return version;
+  const versionId = randomUUID();
+  const versionNumber = (latestVersion?.version ?? 0) + 1;
+  const document = { ...legacyDocument, activeVersionId: versionId };
+  const created = await runVolumeWorkspaceTransaction(async (tx) => {
+    // Concurrent first reads may generate different legacy volume IDs. Only the winner installs its rows.
+    const count = await tx.$executeRaw`
+      INSERT INTO "VolumePlanVersion" ("id", "novelId", "version", "status", "contentJson", "diffSummary", "updatedAt")
+      VALUES (${versionId}, ${novelId}, ${versionNumber}, 'active', ${serializeVolumeWorkspaceDocument(document)},
+        '从旧版主线/大纲自动回填为卷级方案。', CURRENT_TIMESTAMP)
+      ON CONFLICT ("novelId", "version") DO NOTHING
+    `;
+    if (count === 0) return false;
+    await persistActiveVolumeWorkspace(tx, novelId, document, versionId);
+    return true;
   });
-
-  return {
-    ...legacyDocument,
-    activeVersionId: createdVersion.id,
-  };
+  return created ? document : ensureVolumeWorkspaceDocument(params);
 }

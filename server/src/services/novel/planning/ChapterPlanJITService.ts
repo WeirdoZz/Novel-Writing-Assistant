@@ -1,33 +1,47 @@
-import { parseChapterScenePlan } from "@ai-novel/shared/types/chapterLengthControl";
 import type { ChapterTaskSheetQualityMode } from "@ai-novel/shared/types/chapterTaskSheetQuality";
+import type { LLMProvider } from "@ai-novel/shared/types/llm";
 import { prisma } from "../../../db/prisma";
 import { novelFactService } from "../fact/NovelFactService";
+import type { ChapterRouteWindowOptions, ChapterRouteWindowResult } from "./ChapterRouteWindowService";
 
 /**
  * 章节规划即时生成服务（Just-In-Time）
  *
  * 在执行第 N 章之前被调用，确保 task sheet 已就绪。
- * 若章节尚无 task sheet，或 factLedger 有新数据（前文已写），
- * 则调用 volumeService 即时生成，将已发生事实注入到生成上下文中。
+ * 若章节尚无 task sheet，则调用 volumeService 即时生成，并将已发生事实
+ * 注入到生成上下文中。已有完整执行合同还须与实际前文核对；相同输入复用
+ * 核对结果，只有 AI 明确给出修订指导时才进入现有合同生成链。
  *
  * 兼容性：
- * - 旧小说若 factLedger 为空（前文未写），回退到现有 taskSheet。
- * - 旧小说若 taskSheet 已存在且 factLedger 为空，直接跳过不重新生成。
- * - 只在 autopilot 流水线路径调用（manual 单章模式继续用 ChapterExecutionContractService）。
+ * - 不按事实数量重建合同；准备度和语义核对均由中央合同服务拥有。
+ * - 选定范围的导演执行只准备当前合同，不自动扩展路线窗口。
  */
-
-const JIT_MIN_FACTS_FOR_REFRESH = 3;
 
 export interface ChapterPlanJITDeps {
   ensureChapterExecutionContract: (
     novelId: string,
     chapterId: string,
     options: {
+      provider?: LLMProvider;
+      model?: string;
+      temperature?: number;
+      taskId?: string;
       guidance?: string;
       entrypoint?: string;
       chapterTaskSheetQualityMode?: ChapterTaskSheetQualityMode;
+      skipContinuityReview?: boolean;
     },
   ) => Promise<unknown>;
+  ensureRouteWindow?: (
+    novelId: string,
+    fromChapterOrder: number,
+    options?: ChapterRouteWindowOptions,
+  ) => Promise<ChapterRouteWindowResult>;
+  loadChapter?: (novelId: string, chapterId: string) => Promise<{
+    id: string;
+    order: number;
+  } | null>;
+  listFacts?: typeof novelFactService.listForChapter;
 }
 
 export class ChapterPlanJITService {
@@ -36,62 +50,45 @@ export class ChapterPlanJITService {
   /**
    * 确保第 N 章的执行合同（task sheet / sceneCards / targetWordCount / mustAvoid）就绪。
    *
-   * 调用时机：GenerationContextAssembler.assemble 中，plannerService.ensureChapterPlan 之前。
+   * 调用时机：ChapterExecutionPreparationService 中，plannerService.ensureChapterPlan 之前。
    * 仅在 advanceMode === "full_book_autopilot" 时调用。
    */
-  async ensureExecutionReady(novelId: string, chapterId: string): Promise<void> {
-    const chapter = await prisma.chapter.findFirst({
-      where: { id: chapterId, novelId },
+  async ensureExecutionReady(
+    novelId: string,
+    chapterId: string,
+    routeOptions: ChapterRouteWindowOptions & { prepareRouteWindow?: boolean; skipContinuityReview?: boolean } = {},
+  ): Promise<void> {
+    const loadChapter = this.deps.loadChapter ?? ((targetNovelId: string, targetChapterId: string) => prisma.chapter.findFirst({
+      where: { id: targetChapterId, novelId: targetNovelId },
       select: {
         id: true,
         order: true,
-        taskSheet: true,
-        sceneCards: true,
-        targetWordCount: true,
-        mustAvoid: true,
-        conflictLevel: true,
-        revealLevel: true,
       },
-    });
+    }));
+    let chapter = await loadChapter(novelId, chapterId);
     if (!chapter) {
       return;
     }
 
-    const hasCompleteTaskSheet = Boolean(chapter.taskSheet?.trim())
-      && Boolean(chapter.sceneCards?.trim())
-      && typeof chapter.targetWordCount === "number"
-      && Boolean(parseChapterScenePlan(chapter.sceneCards, {
-        targetWordCount: chapter.targetWordCount ?? undefined,
-      }));
+    if (routeOptions.prepareRouteWindow !== false) await this.deps.ensureRouteWindow?.(novelId, chapter.order, routeOptions);
 
-    // 拉取前文事实账本
-    const facts = await novelFactService.listForChapter({
+    // 合同是否可复用由唯一的准备度策略判断；JIT 不再维护第二套字段规则。
+    const facts = await (this.deps.listFacts ?? novelFactService.listForChapter)({
       novelId,
       beforeChapterOrder: chapter.order,
     });
 
-    if (hasCompleteTaskSheet && facts.length < JIT_MIN_FACTS_FOR_REFRESH) {
-      // task sheet 已存在，且前文事实不足（旧小说 / 首章），跳过
-      return;
-    }
-
-    if (hasCompleteTaskSheet && facts.length >= JIT_MIN_FACTS_FOR_REFRESH) {
-      // task sheet 已存在但前文有足够事实 —— 重新生成以纳入实际进度
-      const factGuidance = buildFactLedgerGuidance(facts);
-      await this.deps.ensureChapterExecutionContract(novelId, chapterId, {
-        guidance: factGuidance,
-        entrypoint: "jit_planner",
-        chapterTaskSheetQualityMode: "full_book_autopilot",
-      });
-      return;
-    }
-
-    // task sheet 缺失 —— 生成（含 factLedger 上下文）
+    // 中央准备服务会自行判断复用或刷新；事实账本仅作为确需刷新时的生成上下文。
     const factGuidance = facts.length > 0 ? buildFactLedgerGuidance(facts) : undefined;
     await this.deps.ensureChapterExecutionContract(novelId, chapterId, {
+      provider: routeOptions.provider,
+      model: routeOptions.model,
+      temperature: routeOptions.temperature,
+      taskId: routeOptions.taskId,
       guidance: factGuidance,
       entrypoint: "jit_planner",
       chapterTaskSheetQualityMode: "full_book_autopilot",
+      ...(routeOptions.skipContinuityReview ? { skipContinuityReview: true } : {}),
     });
   }
 }

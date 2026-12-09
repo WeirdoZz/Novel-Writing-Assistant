@@ -1,22 +1,25 @@
 import type { BookAnalysisDetail, BookAnalysisSection, BookAnalysisStatus } from "@ai-novel/shared/types/bookAnalysis";
 import type { SectionDraft } from "./bookAnalysis.types";
+import { i18n, formatDateTime } from "../../i18n/index.ts";
 
 export function formatStatus(status: BookAnalysisStatus | BookAnalysisSection["status"]): string {
   switch (status) {
     case "draft":
-      return "草稿";
+      return i18n.t("presentation.statuses.draft", {ns:"bookAnalysis"});
     case "queued":
-      return "排队中";
+      return i18n.t("presentation.statuses.queued", {ns:"bookAnalysis"});
     case "running":
-      return "运行中";
+      return i18n.t("presentation.statuses.running", {ns:"bookAnalysis"});
     case "succeeded":
-      return "成功";
+      return i18n.t("presentation.statuses.succeeded", {ns:"bookAnalysis"});
     case "failed":
-      return "失败";
+      return i18n.t("presentation.statuses.failed", {ns:"bookAnalysis"});
+    case "cancelled":
+      return i18n.t("presentation.statuses.cancelled", {ns:"bookAnalysis"});
     case "archived":
-      return "已归档";
+      return i18n.t("presentation.statuses.archived", {ns:"bookAnalysis"});
     case "idle":
-      return "待处理";
+      return i18n.t("presentation.statuses.idle", {ns:"bookAnalysis"});
     default:
       return status;
   }
@@ -25,36 +28,29 @@ export function formatStatus(status: BookAnalysisStatus | BookAnalysisSection["s
 export function formatStage(stage?: string | null): string {
   switch (stage) {
     case "loading_cache":
-      return "查缓存";
+      return i18n.t("presentation.stages.loading_cache", {ns:"bookAnalysis"});
     case "preparing_notes":
-      return "准备 notes";
+      return i18n.t("presentation.stages.preparing_notes", {ns:"bookAnalysis"});
+    case "generating_overview":
+      return i18n.t("presentation.stages.generating_overview", {ns:"bookAnalysis"});
     case "generating_sections":
-      return "生成章节";
+      return i18n.t("presentation.stages.generating_sections", {ns:"bookAnalysis"});
     default:
-      return stage?.trim() || "暂无";
+      return stage?.trim() || i18n.t("presentation.unavailable", {ns:"bookAnalysis"});
   }
 }
+
+export { BOOK_ANALYSIS_BUDGET_EXCEEDED_CODE, isBookAnalysisBudgetExceeded } from "./domain/analysisBudget.ts";
 
 export function formatDate(value?: string | null): string {
   if (!value) {
-    return "暂无";
+    return i18n.t("presentation.unavailable", {ns:"bookAnalysis"});
   }
-  return new Date(value).toLocaleString();
+  return formatDateTime(value);
 }
 
 export function syncDrafts(detail: BookAnalysisDetail): Record<string, SectionDraft> {
-  return Object.fromEntries(
-    detail.sections.map((section) => [
-      section.id,
-      {
-        editedContent: section.editedContent ?? section.aiContent ?? "",
-        notes: section.notes ?? "",
-        frozen: section.frozen,
-        optimizeInstruction: "",
-        optimizePreview: "",
-      },
-    ]),
-  );
+  return Object.fromEntries(detail.sections.map((section) => [section.id, buildSectionDraft(section)]));
 }
 
 export function createDownload(blob: Blob, fileName: string): void {
@@ -70,10 +66,22 @@ export function createDownload(blob: Blob, fileName: string): void {
 
 export function buildSectionDraft(section: BookAnalysisSection): SectionDraft {
   return {
-    editedContent: section.editedContent ?? section.aiContent ?? "",
+    editedContent: section.editedContent?.trim() ? section.editedContent : section.aiContent ?? "",
     notes: section.notes ?? "",
+    focusInstruction: section.focusInstruction ?? "",
     frozen: section.frozen,
     optimizeInstruction: "",
     optimizePreview: "",
+  };
+}
+
+export function buildSectionUpdate(draft: SectionDraft, savedDraft: SectionDraft) {
+  return {
+    ...(draft.editedContent !== savedDraft.editedContent
+      ? { editedContent: draft.editedContent.trim() ? draft.editedContent : null }
+      : {}),
+    notes: draft.notes.trim() ? draft.notes : null,
+    focusInstruction: draft.focusInstruction.trim() ? draft.focusInstruction : null,
+    frozen: draft.frozen,
   };
 }

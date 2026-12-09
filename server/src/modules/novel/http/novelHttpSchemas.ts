@@ -70,6 +70,7 @@ const volumeChapterSchema = z.object({
   summary: z.string().trim().min(1),
   purpose: z.string().trim().nullable().optional(),
   conflictLevel: z.number().int().min(0).max(100).nullable().optional(),
+  conflictLevelSource: z.enum(["ai", "user"]).nullable().optional(),
   revealLevel: z.number().int().min(0).max(100).nullable().optional(),
   targetWordCount: z.number().int().min(200).max(20000).nullable().optional(),
   mustAvoid: z.string().trim().nullable().optional(),
@@ -166,7 +167,9 @@ const volumeRebalanceDecisionSchema = z.object({
 });
 
 export const volumeDocumentSchema = z.object({
-  volumes: z.array(volumeSchema).default([]),
+  // Keep partial workspace updates partial: defaulting an omitted field to []
+  // turns a critique-only save into a destructive volume reset.
+  volumes: z.array(volumeSchema).optional(),
   strategyPlan: volumeStrategyPlanSchema.nullish(),
   critiqueReport: volumeCritiqueReportSchema.nullish(),
   beatSheets: z.array(volumeBeatSheetSchema).optional(),
@@ -216,6 +219,8 @@ export const chapterSchema = z.object({
 });
 
 export const updateChapterSchema = z.object({
+  expectedUpdatedAt: z.iso.datetime().optional(),
+  expectedContent: z.string().nullable().optional(),
   title: z.string().trim().min(1).optional(),
   order: z.number().int().nonnegative().optional(),
   content: z.string().optional(),
@@ -233,6 +238,11 @@ export const updateChapterSchema = z.object({
   characterScore: z.number().int().min(0).max(100).nullable().optional(),
   pacingScore: z.number().int().min(0).max(100).nullable().optional(),
   riskFlags: z.string().nullable().optional(),
+});
+
+export const chapterProvenanceSchema = z.object({
+  locked: z.boolean(),
+  expectedUpdatedAt: z.iso.datetime().optional(),
 });
 
 export const characterSchema = z.object({
@@ -493,6 +503,14 @@ export const aiRevisionPreviewSchema = z.object({
   scope: z.enum(["selection", "chapter"]),
   presetOperation: z.enum(["polish", "expand", "compress", "emotion", "conflict", "custom"]).optional(),
   instruction: z.string().trim().max(800).optional(),
+  repairBrief: z.object({
+    title: z.string().trim().min(1).max(120),
+    problemSummary: z.string().trim().min(1).max(1000),
+    whyItMatters: z.string().trim().min(1).max(1000),
+    repairGoal: z.string().trim().min(1).max(1000).optional(),
+    repairApproach: z.string().trim().min(1).max(1000).optional(),
+    mustPreserve: z.array(z.string().trim().min(1).max(400)).max(8).optional(),
+  }).optional(),
   contentSnapshot: z.string(),
   selection: z.object({
     from: z.number().int().min(0),
@@ -546,4 +564,29 @@ export const aiRevisionPreviewSchema = z.object({
   }
 });
 
+export const cursorContinuationPreviewSchema = z.object({
+  operation: z.enum(["continue", "transition", "dialogue", "description", "inner_thought", "conflict"]),
+  contentSnapshot: z.string(),
+  cursorOffset: z.number().int().min(0),
+  context: z.object({
+    beforeParagraphs: z.array(z.string()).max(3),
+    afterParagraphs: z.array(z.string()).max(2),
+  }),
+  instruction: z.string().trim().max(800).optional(),
+  provider: llmProviderSchema.optional(),
+  model: z.string().trim().max(120).optional(),
+  temperature: z.number().min(0).max(2).optional(),
+});
+
 export const chapterExecutionContractSchema = chapterRuntimeRequestSchema;
+
+export const humanStyleFeedbackSchema = z.object({
+  excerpt: z.string().trim().min(2, "请先选中至少两个字的正文片段。").max(1200),
+  preferredText: z.string().trim().max(1200).optional(),
+  issueTags: z.array(z.enum(["ai_taste", "padded_filler", "off_voice", "pacing_flat", "custom"])).max(5).default([]),
+  feedbackNote: z.string().trim().max(400).optional(),
+});
+
+export const removeHumanStyleFeedbackSchema = z.object({
+  aiPattern: z.string().trim().min(1, "缺少要移除的反例条目。").max(500),
+});

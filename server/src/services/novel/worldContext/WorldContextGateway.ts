@@ -52,6 +52,7 @@ export interface WorldContextGatewayOptions {
 export interface WorldContextGatewayGenerateOptions extends NovelWorldGenerateInput {
   storyMacroContext?: string;
   bookContractContext?: string;
+  openingOnly?: boolean;
 }
 
 function compactList(items: string[], fallback = "暂无"): string {
@@ -223,6 +224,9 @@ export class WorldContextGateway {
       : await this.worldSliceService.ensureStoryWorldSlice(novelId, {
         builderMode,
         storyInput: options.storyInput,
+        provider: options.provider,
+        model: options.model,
+        temperature: options.temperature,
       });
 
     if (!slice) {
@@ -251,6 +255,7 @@ export class WorldContextGateway {
       temperature: options.temperature,
       storyMacroContext: options.storyMacroContext,
       bookContractContext: options.bookContractContext,
+      openingOnly: options.openingOnly,
     });
   }
 }

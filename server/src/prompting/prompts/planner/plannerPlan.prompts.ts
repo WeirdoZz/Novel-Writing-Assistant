@@ -1,6 +1,7 @@
 import { HumanMessage, SystemMessage } from "@langchain/core/messages";
 import type { StoryPlanLevel } from "@ai-novel/shared/types/novel";
 import type { PromptAsset } from "../../core/promptTypes";
+import { renderCacheContextSections } from "../../core/cache";
 import { normalizePlannerOutput, type PlannerOutput } from "../../../services/planner/plannerOutputNormalization";
 import { plannerOutputSchema } from "../../../services/planner/plannerSchemas";
 
@@ -21,6 +22,7 @@ function buildPlannerPlanAsset(input: {
     taskType: "planner",
     mode: "structured",
     language: "zh",
+    cacheBoundary: input.planLevel === "chapter" ? { messageIndex: 0, contentBlockIndex: 0 } : undefined,
     contextPolicy: {
       maxTokensBudget: input.maxTokensBudget,
       requiredGroups:
@@ -47,6 +49,8 @@ function buildPlannerPlanAsset(input: {
         : undefined,
     outputSchema: plannerOutputSchema,
     structuredOutputHint: {
+      compact: input.planLevel === "chapter",
+      placement: input.planLevel === "chapter" ? "stable_prefix" : undefined,
       example: {
         title: "示例标题",
         objective: "示例目标",
@@ -74,6 +78,7 @@ function buildPlannerPlanAsset(input: {
     },
     render: (promptInput, context) => {
       const contextText = context.blocks.map((block) => block.content).join("\n\n");
+      const sections = renderCacheContextSections(context);
 
       const systemPrompt = [
         "你是长篇小说规划助手，负责把当前层级的故事需求整理成可直接进入下一步写作或细化流程的结构化规划结果。",
@@ -91,11 +96,13 @@ function buildPlannerPlanAsset(input: {
           : "当规划层级为 book 或 arc 时，planRole 可为空字符串，但不得乱填无效值。",
         "",
         "全局硬规则：",
-        "1. 所有内容必须使用简体中文。",
+        "1. 规划标题、目标及说明使用作品所选创作语言（默认简体中文），枚举值保持原样。",
         "2. 只能基于给定上下文规划，不得补写上下文之外的关键设定、人物关系或重大剧情。",
         "3. 输出必须服务于后续创作执行，而不是写分析说明。",
         "4. 各字段之间必须自洽，不得互相冲突。",
         "5. mustAdvance 和 mustPreserve 必须简短、具体、可直接用于后续写作。",
+        "6. 审校代码、问题 ID、JSON 字段名只用于关联定位，不能作为创作要求原样输出。结合问题描述、证据和修复建议，用作品创作语言写清具体动作及结果。",
+        "7. 待处理问题是规划参考；由你判断哪些应在本章落实，哪些留给后续。不得把所有审校问题都列为本章必须完成，也不得为修复提前兑现后续剧情。",
         "",
         "字段要求：",
         "1. title：写当前层级规划条目的标题，简洁明确，不要占位词。",
@@ -123,10 +130,11 @@ function buildPlannerPlanAsset(input: {
       ].join("\n");
 
       const userPrompt = [
+        ...(input.planLevel === "chapter" ? [sections.stable, ""] : []),
         promptInput.scopeLabel,
         "",
         "上下文：",
-        contextText || "无",
+        (input.planLevel === "chapter" ? sections.dynamic : contextText) || "无",
         "",
         "输出要求：",
         "1. objective 必须明确回答“这一层现在到底要推进什么”。",
@@ -225,7 +233,7 @@ export const plannerArcPlanPrompt = buildPlannerPlanAsset({
 
 export const plannerChapterPlanPrompt = buildPlannerPlanAsset({
   id: "planner.chapter.plan",
-  version: "v1",
+  version: "v4",
   planLevel: "chapter",
   includeScenes: true,
   maxTokensBudget: 2400,

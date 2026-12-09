@@ -1,6 +1,5 @@
 import type {
   BookContractContext,
-  ChapterExecutionObligationContract,
   ChapterMissionContext,
   ChapterRepairContext,
   ChapterReviewContext,
@@ -17,17 +16,22 @@ import {
 import { sanitizeCreativeMustAdvanceItems } from "@ai-novel/shared/types/chapterCreativeContract";
 import type { ReviewIssue } from "@ai-novel/shared/types/novel";
 import type { StoryMacroPlan } from "@ai-novel/shared/types/storyMacro";
+import {
+  hasReaderExperienceContractValue,
+  normalizeReaderExperienceContract,
+  type ReaderExperienceContract,
+} from "@ai-novel/shared/types/novel/readerExperience";
 import { createContextBlock } from "../../core/contextBudget";
 import type { PromptContextBlock } from "../../core/promptTypes";
-import { buildWriterStyleContractText } from "../../../services/styleEngine/styleContractText";
 import { buildDynamicCharacterGuidance, buildParticipants } from "./chapterLayeredContextCharacters";
 import {
   buildCharacterGuidanceText,
-  buildLedgerItemLine,
   buildParticipantText,
   buildPendingCandidateGuardText,
   buildRelationStageText,
   compactText,
+  renderBookContractText,
+  renderStoryMacroText,
   resolveTargetWordRange,
   splitLines,
   summarizeContinuationConstraints,
@@ -40,39 +44,23 @@ import {
   toListBlock,
 } from "./chapterLayeredContextShared";
 import { RUNTIME_PROMPT_BUDGET_PROFILES } from "./promptBudgetProfiles";
-import { timelinePromptAdapter } from "../../../modules/timeline/timeline-prompt-adapter";
+import { buildChapterWriterContextBlocks } from "./context/chapterContextBlocks";
+import {
+  normalizeChapterWriteContext,
+  selectCharacterHardFactsForWriter,
+} from "./context/chapterContextPolicies";
 
-export const WRITER_FORBIDDEN_GROUPS = [
-  "full_outline",
-  "full_bible",
-  "all_characters",
-  "all_audit_issues",
-  "anti_copy_corpus",
-  "raw_rag_dump",
-] as const;
+export {
+  WRITER_FORBIDDEN_GROUPS,
+  buildChapterRepairContextBlocks,
+  buildChapterPatchRepairContextBlocks,
+  buildChapterReviewContextBlocks,
+  buildChapterWriterContextBlocks,
+  sanitizeWriterContextBlocks,
+} from "./context/chapterContextBlocks";
+export type { ChapterWriterBlockMode } from "./context/chapterContextBlocks";
 
 export { resolveTargetWordRange } from "./chapterLayeredContextShared";
-
-export type ChapterWriterBlockMode = "full" | "incremental" | "review" | "repair";
-
-const EMPTY_OBLIGATION_CONTRACT: ChapterExecutionObligationContract = {
-  mustHitNow: [],
-  mustPreserve: [],
-  requiredPayoffTouches: [],
-  requiredCharacterAppearances: [],
-  requiredGoalChanges: [],
-  canDefer: [],
-  forbiddenCrossings: [],
-};
-
-interface ChapterWriterBlockOptions {
-  mode?: ChapterWriterBlockMode;
-  incrementalContext?: {
-    previousRoundSummary?: string | null;
-    roundInstruction?: string | null;
-    currentSceneProgress?: string | null;
-  } | null;
-}
 
 type RuntimeVolumeSeed = {
   currentVolume?: {
@@ -82,6 +70,8 @@ type RuntimeVolumeSeed = {
     summary?: string | null;
     mainPromise?: string | null;
     openPayoffs?: string[];
+    readerRewardLadder?: string | null;
+    coreReward?: string | null;
   } | null;
   previousVolume?: {
     title?: string | null;
@@ -105,6 +95,19 @@ export function buildBookContractContext(input: {
   emotionIntensity?: string | null;
   toneGuardrails?: string[];
   hardConstraints?: string[];
+  readingPromise?: string | null;
+  protagonistFantasy?: string | null;
+  coreSellingPoint?: string | null;
+  chapter3Payoff?: string | null;
+  chapter10Payoff?: string | null;
+  chapter30Payoff?: string | null;
+  escalationLadder?: string | null;
+  relationshipMainline?: string | null;
+  activeMilestonePayoffs?: string[];
+  completionMode?: "compact_book" | "serial_book";
+  promiseScope?: "whole_book" | "first_30_chapters";
+  targetChapterCount?: number | null;
+  endingRequiredBy?: number | null;
 }): BookContractContext {
   return {
     title: compactText(input.title),
@@ -117,6 +120,19 @@ export function buildBookContractContext(input: {
     emotionIntensity: compactText(input.emotionIntensity, "not specified"),
     toneGuardrails: takeUnique(input.toneGuardrails ?? [], 4),
     hardConstraints: takeUnique(input.hardConstraints ?? [], 6),
+    readingPromise: compactText(input.readingPromise),
+    protagonistFantasy: compactText(input.protagonistFantasy),
+    coreSellingPoint: compactText(input.coreSellingPoint || input.sellingPoint),
+    chapter3Payoff: compactText(input.chapter3Payoff),
+    chapter10Payoff: compactText(input.chapter10Payoff),
+    chapter30Payoff: compactText(input.chapter30Payoff),
+    escalationLadder: compactText(input.escalationLadder),
+    relationshipMainline: compactText(input.relationshipMainline),
+    activeMilestonePayoffs: takeUnique(input.activeMilestonePayoffs ?? [], 2),
+    completionMode: input.completionMode ?? "serial_book",
+    promiseScope: input.promiseScope ?? "first_30_chapters",
+    targetChapterCount: input.targetChapterCount ?? null,
+    endingRequiredBy: input.endingRequiredBy ?? null,
   };
 }
 
@@ -156,17 +172,70 @@ export function buildVolumeWindowContext(seed: RuntimeVolumeSeed): VolumeWindowC
     pendingPayoffs: takeUnique(current.openPayoffs ?? [], 5),
     softFutureSummary: compactText(seed.softFutureSummary, "No future volume summary."),
     keyMilestoneGuards: [],
+    readerRewardLadder: compactText(current.readerRewardLadder),
+    coreReward: compactText(current.coreReward),
   };
 }
 
-export function buildChapterMissionContext(contextPackage: GenerationContextPackage): ChapterMissionContext {
+function buildCompatibleReaderExperienceContract(input: {
+  contextPackage: GenerationContextPackage;
+  chapterMission: ChapterMissionContext;
+  chapterBoundary: ChapterWriteContext["chapterBoundary"];
+  scenePlan: ChapterWriteContext["scenePlan"];
+  participants: ChapterWriteContext["participants"];
+  openConflictSummaries: string[];
+}): ReaderExperienceContract {
+  const stored = normalizeReaderExperienceContract(input.scenePlan?.readerExperience);
+  if (hasReaderExperienceContractValue(stored)) {
+    return stored;
+  }
+  const protagonist = input.participants.find((item) => item.role === "主角") ?? input.participants[0] ?? null;
+  const sceneTurns = input.scenePlan?.scenes.map((scene) => scene.turn).filter(Boolean) ?? [];
+  const sceneEmotionShifts = input.scenePlan?.scenes.map((scene) => scene.emotionalShift).filter(Boolean) ?? [];
+  const sceneReaderValues = input.scenePlan?.scenes.map((scene) => scene.readerValue).filter(Boolean) ?? [];
+  const endingState = input.chapterBoundary?.endingState
+    || input.scenePlan?.scenes.at(-1)?.exitState
+    || input.chapterMission.expectation;
+  return {
+    readerQuestion: input.chapterMission.expectation,
+    promisedReward: sceneReaderValues[0]
+      || input.contextPackage.chapterStateGoal?.targetPayoffs[0]
+      || input.chapterMission.expectation,
+    rewardLevel: input.chapterMission.planRole === "payoff" ? "major" : "partial",
+    protagonistWant: protagonist?.currentGoal || input.chapterMission.objective,
+    primaryResistance: input.openConflictSummaries[0]
+      || input.chapterMission.mustAdvance[0]
+      || "完成本章任务时必须面对具体阻力与代价。",
+    keyTurn: sceneTurns[0]
+      || input.chapterBoundary?.exclusiveEvent
+      || input.chapterMission.objective,
+    emotionalShift: sceneEmotionShifts[0] || input.chapterMission.expectation,
+    informationReveal: input.contextPackage.plan?.reveals[0] || "本章只交付任务允许的必要信息。",
+    netChange: endingState,
+    inheritedHookResponsibilities: [],
+    endingHook: input.chapterMission.hookTarget,
+  };
+}
+
+export type ChapterContractSource = Pick<GenerationContextPackage,
+  "chapter" | "plan" | "confirmedChapterContract" | "chapterStateGoal" | "protectedSecrets">;
+
+export function buildChapterMissionContext(
+  contextPackage: ChapterContractSource,
+  scenePlan = parseChapterScenePlan(contextPackage.chapter.sceneCards, {
+    targetWordCount: resolveLengthBudgetContract(contextPackage.chapter.targetWordCount)?.targetWordCount,
+  }),
+): ChapterMissionContext {
   const stateGoal = contextPackage.chapterStateGoal;
   return {
     chapterId: contextPackage.chapter.id,
     chapterOrder: contextPackage.chapter.order,
     title: compactText(contextPackage.chapter.title),
+    ...(contextPackage.confirmedChapterContract
+      ? { summary: compactText(contextPackage.confirmedChapterContract.summary) } : {}),
     objective:
-      compactText(stateGoal?.summary)
+      compactText(contextPackage.confirmedChapterContract?.purpose)
+      || compactText(stateGoal?.summary)
       || compactText(contextPackage.plan?.objective)
       || compactText(contextPackage.chapter.expectation, "Push the current chapter mission forward."),
     expectation:
@@ -174,11 +243,12 @@ export function buildChapterMissionContext(contextPackage: GenerationContextPack
       || compactText(stateGoal?.summary)
       || compactText(contextPackage.plan?.title, "Deliver the current chapter mission."),
     taskSheet: compactText(contextPackage.chapter.taskSheet) || null,
-    targetWordCount: contextPackage.chapter.targetWordCount ?? null,
+    targetWordCount: resolveLengthBudgetContract(contextPackage.chapter.targetWordCount)?.targetWordCount
+      ?? scenePlan?.targetWordCount ?? null,
     planRole: contextPackage.plan?.planRole ?? null,
     hookTarget: compactText(contextPackage.plan?.hookTarget, "Leave a fresh tension point at the ending."),
+    // Unresolved state conflicts stay planner reference only; only structured plan.mustAdvance may harden.
     mustAdvance: sanitizeCreativeMustAdvanceItems(takeUnique([
-      ...(stateGoal?.targetConflicts ?? []),
       ...(contextPackage.plan?.mustAdvance ?? []),
     ], 5)),
     mustPreserve: takeUnique([
@@ -192,13 +262,37 @@ export function buildChapterMissionContext(contextPackage: GenerationContextPack
   };
 }
 
-function buildChapterBoundaryContract(
-  contextPackage: GenerationContextPackage,
+export function buildNarrativeProgressHint(
+  currentOrder: number,
+  estimatedTotal: number | null | undefined,
+): string | null {
+  if (!estimatedTotal || estimatedTotal <= 0) return null;
+  const progress = currentOrder / estimatedTotal;
+  const remaining = estimatedTotal - currentOrder;
+  if (progress < 0.25) {
+    return `【叙事进度】第 ${currentOrder} 章 / 预计共 ${estimatedTotal} 章（${Math.round(progress * 100)}%）\n开局阶段：可自由展开世界与人物，建立读者期待。`;
+  }
+  if (progress < 0.75) {
+    return `【叙事进度】第 ${currentOrder} 章 / 预计共 ${estimatedTotal} 章（${Math.round(progress * 100)}%）\n发展阶段：推进既有线索，谨慎开新支线，保持伏笔密度。`;
+  }
+  if (progress < 0.90) {
+    return `【叙事进度】第 ${currentOrder} 章 / 预计共 ${estimatedTotal} 章（${Math.round(progress * 100)}%）\n收敛阶段：优先兑现已埋伏笔，避免新开主线，距结束还有约 ${remaining} 章。`;
+  }
+  return `【叙事进度】第 ${currentOrder} 章 / 预计共 ${estimatedTotal} 章（${Math.round(progress * 100)}%）\n尾声阶段：收束所有主线，为全书收尾，禁止开新支线。`;
+}
+
+export function buildChapterBoundaryContract(
+  contextPackage: ChapterContractSource,
   scenePlan: ReturnType<typeof parseChapterScenePlan>,
 ): ChapterWriteContext["chapterBoundary"] {
   const scenes = scenePlan?.scenes ?? [];
   const firstScene = scenes[0] ?? null;
   const lastScene = scenes[scenes.length - 1] ?? null;
+  const endingState = compactText(contextPackage.confirmedChapterContract?.endingState)
+    || compactText(lastScene?.exitState)
+    || compactText(contextPackage.plan?.hookTarget)
+    || compactText(contextPackage.chapter.hook)
+    || null;
   const protectedReveals = takeUnique([
     ...(contextPackage.protectedSecrets ?? []),
     ...(contextPackage.chapterStateGoal?.protectedSecrets ?? []),
@@ -207,21 +301,21 @@ function buildChapterBoundaryContract(
     compactText(contextPackage.chapter.mustAvoid),
     ...protectedReveals.map((item) => `不得提前揭露：${item}`),
     ...scenes.flatMap((scene) => scene.forbiddenExpansion ?? []),
-    lastScene?.exitState ? `不得越过本章结束态：${lastScene.exitState}` : "",
+    (contextPackage.confirmedChapterContract ? endingState : lastScene?.exitState)
+      ? `不得越过本章结束态：${contextPackage.confirmedChapterContract ? endingState : lastScene?.exitState}` : "",
     contextPackage.chapter.hook ? `不得直接展开钩子之后的后续事件：${contextPackage.chapter.hook}` : "",
   ], 12).filter(Boolean);
 
   return {
-    exclusiveEvent: compactText(contextPackage.plan?.objective)
+    exclusiveEvent: compactText(contextPackage.confirmedChapterContract?.exclusiveEvent)
+      || compactText(contextPackage.plan?.objective)
       || compactText(contextPackage.chapter.expectation)
       || compactText(contextPackage.plan?.title)
       || null,
     entryState: compactText(firstScene?.entryState) || null,
-    endingState: compactText(lastScene?.exitState)
-      || compactText(contextPackage.plan?.hookTarget)
+    endingState,
+    nextChapterEntryState: compactText(contextPackage.confirmedChapterContract?.nextChapterEntryState)
       || compactText(contextPackage.chapter.hook)
-      || null,
-    nextChapterEntryState: compactText(contextPackage.chapter.hook)
       || compactText(contextPackage.plan?.hookTarget)
       || null,
     doNotCross,
@@ -230,52 +324,79 @@ function buildChapterBoundaryContract(
   };
 }
 
+/** Writer and read-only previews must use this exact contract projection. */
+export function buildChapterPromptContract(contextPackage: ChapterContractSource) {
+  const scenePlan = parseChapterScenePlan(contextPackage.chapter.sceneCards, {
+    targetWordCount: resolveLengthBudgetContract(contextPackage.chapter.targetWordCount)?.targetWordCount,
+  });
+  return {scenePlan, chapterMission: buildChapterMissionContext(contextPackage, scenePlan),
+    chapterBoundary: buildChapterBoundaryContract(contextPackage, scenePlan)};
+}
+
 export function buildChapterWriteContext(input: {
   bookContract: BookContractContext;
+  productionFoundationPrompt?: string | null;
+  adaptationCarryoverGuidance?: string | null;
   macroConstraints: MacroConstraintContext | null;
   volumeWindow: VolumeWindowContext | null;
   contextPackage: GenerationContextPackage;
 }): ChapterWriteContext {
   const dynamicCharacterGuidance = buildDynamicCharacterGuidance(input.contextPackage);
   const participants = buildParticipants(input.contextPackage, dynamicCharacterGuidance.characterBehaviorGuides);
+  const participantIds = new Set(participants.map((character) => character.id));
+  const characterBehaviorGuides = dynamicCharacterGuidance.characterBehaviorGuides.map((guide) => (
+    participantIds.has(guide.characterId)
+      ? guide
+      : { ...guide, mindGuidance: null, authorInfluenceGuidance: null }
+  ));
   const characterHardFacts = selectCharacterHardFactsForWriter({
     hardFacts: input.contextPackage.characterHardFacts ?? [],
     participants,
-    characterBehaviorGuides: dynamicCharacterGuidance.characterBehaviorGuides,
+    characterBehaviorGuides,
     currentChapterOrder: input.contextPackage.chapter.order,
   });
-  const scenePlan = parseChapterScenePlan(input.contextPackage.chapter.sceneCards, {
-    targetWordCount: input.contextPackage.chapter.targetWordCount ?? undefined,
+  const {scenePlan, chapterMission, chapterBoundary} = buildChapterPromptContract(input.contextPackage);
+  const openConflictSummaries = summarizeOpenConflicts(input.contextPackage);
+  const readerExperience = buildCompatibleReaderExperienceContract({
+    contextPackage: input.contextPackage,
+    chapterMission,
+    chapterBoundary,
+    scenePlan,
+    participants,
+    openConflictSummaries,
   });
   return {
     bookContract: input.bookContract,
+    productionFoundationPrompt: compactText(input.productionFoundationPrompt),
     macroConstraints: input.macroConstraints,
     volumeWindow: input.volumeWindow,
-    chapterMission: buildChapterMissionContext(input.contextPackage),
+    narrativeProgressHint: input.contextPackage.narrativeProgressHint ?? null,
+    chapterMission,
     nextAction: input.contextPackage.nextAction,
     chapterStateGoal: input.contextPackage.chapterStateGoal ?? null,
     protectedSecrets: input.contextPackage.protectedSecrets ?? [],
     payoffDirectives: input.contextPackage.chapterStateGoal?.targetPayoffDirectives ?? [],
     obligationContract: buildChapterExecutionObligationContract({
       chapterOrder: input.contextPackage.chapter.order,
-      chapterMission: buildChapterMissionContext(input.contextPackage),
+      chapterMission,
       chapterStateGoal: input.contextPackage.chapterStateGoal ?? null,
       protectedSecrets: input.contextPackage.protectedSecrets ?? [],
       payoffDirectives: input.contextPackage.chapterStateGoal?.targetPayoffDirectives ?? [],
-      chapterBoundary: buildChapterBoundaryContract(input.contextPackage, scenePlan),
-      characterBehaviorGuides: dynamicCharacterGuidance.characterBehaviorGuides,
+      chapterBoundary,
+      characterBehaviorGuides,
       ledgerPendingItems: input.contextPackage.ledgerPendingItems,
     }),
-    chapterBoundary: buildChapterBoundaryContract(input.contextPackage, scenePlan),
-    lengthBudget: resolveLengthBudgetContract(input.contextPackage.chapter.targetWordCount),
+    chapterBoundary,
+    lengthBudget: resolveLengthBudgetContract(chapterMission.targetWordCount),
     scenePlan,
+    readerExperience,
     participants,
     characterHardFacts,
-    characterBehaviorGuides: dynamicCharacterGuidance.characterBehaviorGuides,
+    characterBehaviorGuides,
     activeRelationStages: dynamicCharacterGuidance.activeRelationStages,
     pendingCandidateGuards: dynamicCharacterGuidance.pendingCandidateGuards,
     localStateSummary: summarizeStateSnapshot(input.contextPackage),
-    openConflictSummaries: summarizeOpenConflicts(input.contextPackage),
+    openConflictSummaries,
     ledgerPendingItems: input.contextPackage.ledgerPendingItems,
     ledgerUrgentItems: input.contextPackage.ledgerUrgentItems,
     ledgerOverdueItems: input.contextPackage.ledgerOverdueItems,
@@ -283,14 +404,16 @@ export function buildChapterWriteContext(input: {
     timelineContext: input.contextPackage.timelineContext ?? null,
     characterResourceContext: input.contextPackage.characterResourceContext ?? null,
     recentChapterSummaries: takeUnique(input.contextPackage.previousChaptersSummary.slice(0, 3), 3),
+    previousChapterContent: input.contextPackage.previousChapterContent ?? null,
     previousChapterTail: compactText(input.contextPackage.previousChapterTail) || null,
     openingAntiRepeatHint: compactText(input.contextPackage.openingHint, "No recent opening guidance."),
     styleContract: input.contextPackage.styleContext?.compiledBlocks?.contract ?? null,
     styleConstraints: summarizeStyleConstraints(input.contextPackage),
     continuationConstraints: summarizeContinuationConstraints(input.contextPackage),
+    adaptationCarryoverGuidance: input.adaptationCarryoverGuidance ?? null,
     ragFacts: [],
-  completedMilestones: [],
-  recentScenePatterns: [],
+    completedMilestones: [],
+    recentScenePatterns: [],
   };
 }
 
@@ -319,7 +442,12 @@ function buildChapterExecutionObligationContract(input: {
         guide.shouldPreferAppearance
         || guide.plannedChapterOrders.includes(input.chapterOrder)
       ))
-      .map((guide) => guide.name)),
+      .map((guide) => {
+        if (guide.absenceRisk === "high" && guide.absenceSpan > 0) {
+          return `${guide.name}（已缺席 ${guide.absenceSpan} 章，宜自然带出）`;
+        }
+        return guide.name;
+      })),
     requiredGoalChanges: uniqueStrings([
       ...(input.chapterStateGoal?.targetRelationships ?? []),
       ...(input.chapterStateGoal?.targetConflicts ?? []),
@@ -333,26 +461,6 @@ function buildChapterExecutionObligationContract(input: {
   };
 }
 
-function normalizeChapterWriteContext(writeContext: ChapterWriteContext): ChapterWriteContext {
-  const legacyContext = writeContext as ChapterWriteContext & {
-    obligationContract?: Partial<ChapterExecutionObligationContract> | null;
-  };
-  const obligationContract = legacyContext.obligationContract ?? {};
-  return {
-    ...writeContext,
-    obligationContract: {
-      mustHitNow: obligationContract.mustHitNow ?? EMPTY_OBLIGATION_CONTRACT.mustHitNow,
-      mustPreserve: obligationContract.mustPreserve ?? EMPTY_OBLIGATION_CONTRACT.mustPreserve,
-      requiredPayoffTouches: obligationContract.requiredPayoffTouches ?? EMPTY_OBLIGATION_CONTRACT.requiredPayoffTouches,
-      requiredCharacterAppearances: obligationContract.requiredCharacterAppearances ?? EMPTY_OBLIGATION_CONTRACT.requiredCharacterAppearances,
-      requiredGoalChanges: obligationContract.requiredGoalChanges ?? EMPTY_OBLIGATION_CONTRACT.requiredGoalChanges,
-      canDefer: obligationContract.canDefer ?? EMPTY_OBLIGATION_CONTRACT.canDefer,
-      forbiddenCrossings: obligationContract.forbiddenCrossings ?? EMPTY_OBLIGATION_CONTRACT.forbiddenCrossings,
-    },
-    characterHardFacts: writeContext.characterHardFacts ?? [],
-    previousChapterTail: writeContext.previousChapterTail ?? null,
-  };
-}
 
 export function buildChapterReviewContext(
   writeContext: ChapterWriteContext,
@@ -374,10 +482,8 @@ export function buildChapterReviewContext(
       writeContext.volumeWindow?.missionSummary ? `volume mission: ${writeContext.volumeWindow.missionSummary}` : "",
       ...(writeContext.characterResourceContext?.setupNeededItems ?? []).map((item) => `resource setup needed: ${item.name} / ${item.summary}`),
       ...(writeContext.characterResourceContext?.blockedItems ?? []).map((item) => `resource unavailable: ${item.name} is ${item.status}; do not use it without repair setup`),
-      ...(writeContext.characterResourceContext?.pendingReviewItems ?? []).map((item) => `resource needs confirmation: ${item.name} / ${item.summary}`),
-      ...writeContext.ledgerPendingItems.map((item) => buildLedgerItemLine(item, "pending payoff")),
-      ...writeContext.ledgerUrgentItems.map((item) => buildLedgerItemLine(item, "urgent payoff")),
-      ...writeContext.ledgerOverdueItems.map((item) => buildLedgerItemLine(item, "overdue payoff")),
+      ...(writeContext.characterResourceContext?.highRiskCommittedItems ?? []).map((item) => `committed high-risk resource: ${item.name} / ${item.summary}; use cautiously`),
+      ...(writeContext.characterResourceContext?.pendingProposalItems ?? []).map((item) => `unconfirmed resource proposal: ${item.summary}; do not treat as committed fact`),
     ], 32),
     worldRules: summarizeWorldRules(contextPackage),
     historicalIssues: summarizeHistoricalIssues(contextPackage),
@@ -412,23 +518,27 @@ export function buildChapterRepairContext(input: {
         : "",
       ...(writeContext.characterResourceContext?.setupNeededItems ?? []).map((item) => `resource setup needed: ${item.name} / ${item.summary}`),
       ...(writeContext.characterResourceContext?.blockedItems ?? []).map((item) => `resource unavailable: ${item.name} is ${item.status}; patch locally before use`),
-      ...writeContext.ledgerPendingItems.map((item) => buildLedgerItemLine(item, "pending payoff")),
-      ...writeContext.ledgerUrgentItems.map((item) => buildLedgerItemLine(item, "urgent payoff")),
-      ...writeContext.ledgerOverdueItems.map((item) => buildLedgerItemLine(item, "overdue payoff")),
     ], 32),
     worldRules: summarizeWorldRules(input.contextPackage),
-    historicalIssues: summarizeHistoricalIssues(input.contextPackage),
+    historicalIssues: summarizeHistoricalIssues({
+      ...input.contextPackage,
+      // The producer-owned report namespace identifies reminders, not AI audit codes or prose.
+      openAuditIssues: input.contextPackage.openAuditIssues.filter(issue => !issue.reportId.startsWith("payoff-ledger:")),
+    }),
     allowedEditBoundaries: takeUnique([
       "Keep the chapter's established objective, participants, and major outcome direction intact.",
       "Do not introduce new core characters, new world rules, or off-outline twists.",
       writeContext.volumeWindow?.missionSummary
         ? `Keep the repair aligned with the current volume mission: ${writeContext.volumeWindow.missionSummary}`
         : "",
-      ...writeContext.ledgerPendingItems.map((item) => `Do not erase pending payoff setup: ${item.title}`),
-      ...writeContext.ledgerUrgentItems.map((item) => `This chapter must visibly touch the urgent payoff thread: ${item.title}`),
-      ...writeContext.ledgerOverdueItems.map((item) => `You must either兑现 or explicitly explain the overdue payoff pressure: ${item.title}`),
+      ...(writeContext.protectedSecrets ?? []).map((item) => `do not disclose: ${item}`),
+      writeContext.pendingCandidateGuards.length > 0
+        ? "Pending character candidates remain read-only unless they are confirmed outside the repair flow."
+        : "",
+      "Preserve established payoff setups; only add payoff actions required by the chapter contract and supported by its audit evidence.",
       ...(writeContext.characterResourceContext?.blockedItems ?? []).map((item) => `Patch resource continuity before using ${item.name}; current status is ${item.status}.`),
-      ...(writeContext.characterResourceContext?.pendingReviewItems ?? []).map((item) => `Do not make an uncertain resource fact irreversible: ${item.name}.`),
+      ...(writeContext.characterResourceContext?.highRiskCommittedItems ?? []).map((item) => `Do not create a new irreversible resource fact from high-risk committed item: ${item.name}.`),
+      ...(writeContext.characterResourceContext?.pendingProposalItems ?? []).map((item) => `Pending proposal is not committed yet; do not write it as fact: ${item.summary}.`),
       writeContext.chapterMission.hookTarget
         ? `Preserve or strengthen the ending tension: ${writeContext.chapterMission.hookTarget}`
         : "",
@@ -436,525 +546,50 @@ export function buildChapterRepairContext(input: {
         .filter((guide) => guide.shouldPreferAppearance || guide.isCoreInVolume)
         .slice(0, 4)
         .map((guide) => `Keep ${guide.name} aligned with current role duty: ${guide.volumeResponsibility ?? guide.volumeRoleLabel ?? guide.role}`),
-      writeContext.pendingCandidateGuards.length > 0
-        ? "Pending character candidates remain read-only unless they are confirmed outside the repair flow."
-        : "",
-      ...(writeContext.protectedSecrets ?? []).map((item) => `do not disclose: ${item}`),
       ...(writeContext.chapterBoundary?.doNotCross ?? []).map((item) => `do not cross boundary: ${item}`),
       ...writeContext.chapterMission.mustPreserve.map((item) => `must preserve: ${item}`),
     ], 12),
   };
 }
 
-export function sanitizeWriterContextBlocks(blocks: PromptContextBlock[]): {
-  allowedBlocks: PromptContextBlock[];
-  removedBlockIds: string[];
-} {
-  const forbidden = new Set<string>(WRITER_FORBIDDEN_GROUPS);
-  const removedBlockIds = blocks
-    .filter((block) => forbidden.has(block.group))
-    .map((block) => block.id);
-  return {
-    allowedBlocks: blocks.filter((block) => !forbidden.has(block.group)),
-    removedBlockIds,
-  };
-}
-
-function hasLedgerPressure(writeContext: ChapterWriteContext): boolean {
-  return writeContext.ledgerUrgentItems.length > 0
-    || writeContext.ledgerOverdueItems.length > 0
-    || writeContext.ledgerPendingItems.length > 0;
-}
-
-function hasCharacterResourcePressure(writeContext: ChapterWriteContext): boolean {
-  const context = writeContext.characterResourceContext;
-  if (!context) {
-    return false;
-  }
-  return context.availableItems.length > 0
-    || context.setupNeededItems.length > 0
-    || context.blockedItems.length > 0
-    || context.pendingReviewItems.length > 0
-    || context.riskSignals.length > 0;
-}
-
-function selectCharacterHardFactsForWriter(input: {
-  hardFacts: ChapterWriteContext["characterHardFacts"];
-  participants: ChapterWriteContext["participants"];
-  characterBehaviorGuides: ChapterWriteContext["characterBehaviorGuides"];
-  currentChapterOrder: number;
-}): ChapterWriteContext["characterHardFacts"] {
-  const selectedIds = new Set(input.participants.map((character) => character.id));
-  for (const guide of input.characterBehaviorGuides) {
-    if (
-      guide.shouldPreferAppearance
-      || guide.plannedChapterOrders.includes(input.currentChapterOrder)
-      || guide.absenceRisk === "high"
-      || guide.absenceRisk === "warn"
-      || guide.relationStageLabels.length > 0
-    ) {
-      selectedIds.add(guide.characterId);
-    }
-  }
-  const selected = input.hardFacts.filter((fact) => selectedIds.has(fact.characterId));
-  return selected.length > 0 ? selected.slice(0, 8) : input.hardFacts.slice(0, 4);
-}
-
-function buildCharacterHardFactsText(writeContext: ChapterWriteContext): string {
-  const hardFacts = writeContext.characterHardFacts ?? [];
-  if (hardFacts.length === 0) {
-    return [
-      "【角色硬事实】",
-      "当前没有已登记的角色硬事实；不得凭空改写角色阵营、身份、境界、所在地或行动可用性。",
-      "如章节任务没有明确要求，不要新增不可逆角色状态。",
-    ].join("\n");
-  }
-
-  return [
-    "【角色硬事实】",
-    "以下内容是正文生成前的不可违背写作约束，优先级高于软性人物简介。",
-    ...hardFacts.slice(0, 8).map((fact) => {
-      const parts = takeUnique([
-        fact.role ? `角色定位=${fact.role}` : "",
-        fact.identityLabel ? `身份=${fact.identityLabel}` : "",
-        fact.factionLabel ? `阵营=${fact.factionLabel}` : "",
-        fact.stanceLabel ? `立场=${fact.stanceLabel}` : "",
-        fact.powerLevel ? `战力=${fact.powerLevel}` : "",
-        fact.realm ? `境界=${fact.realm}` : "",
-        fact.currentLocation ? `当前位置=${fact.currentLocation}` : "",
-        fact.availability ? `可出场状态=${fact.availability}` : "",
-        fact.currentState ? `当前状态=${fact.currentState}` : "",
-        fact.currentGoal ? `当前目标=${fact.currentGoal}` : "",
-        fact.prohibitions.length > 0 ? `禁止误写=${fact.prohibitions.join(" / ")}` : "",
-      ], 12);
-      return `- ${fact.name}: ${parts.join(" | ")}`;
-    }),
-  ].join("\n");
-}
-
-function buildResourceItemLine(item: NonNullable<ChapterWriteContext["characterResourceContext"]>["availableItems"][number]): string {
-  const holder = item.holderCharacterName ? `holder=${item.holderCharacterName}` : "holder=unknown";
-  const window = item.expectedUseStartChapterOrder || item.expectedUseEndChapterOrder
-    ? `window=${item.expectedUseStartChapterOrder ?? "?"}-${item.expectedUseEndChapterOrder ?? "?"}`
-    : "";
-  const constraints = item.constraints.length > 0 ? `constraints=${item.constraints.slice(0, 2).join(" / ")}` : "";
-  return `${item.name} [${item.status}; ${holder}; ${item.narrativeFunction}] ${item.summary}${window ? ` | ${window}` : ""}${constraints ? ` | ${constraints}` : ""}`;
-}
-
-function buildCharacterResourceContextBlock(writeContext: ChapterWriteContext): string {
-  const context = writeContext.characterResourceContext;
-  if (!context) {
-    return "";
-  }
-  return [
-    `Resource ledger summary: ${context.summary}`,
-    toListBlock("Available resources", context.availableItems.slice(0, 6).map(buildResourceItemLine)),
-    toListBlock("Needs setup before use", context.setupNeededItems.slice(0, 5).map(buildResourceItemLine)),
-    toListBlock("Unavailable or risky to reuse", context.blockedItems.slice(0, 5).map(buildResourceItemLine)),
-    toListBlock("Pending confirmation", context.pendingReviewItems.slice(0, 4).map(buildResourceItemLine)),
-    toListBlock("Resource risk signals", context.riskSignals.slice(0, 5).map((item) => `${item.severity}: ${item.summary}`)),
-  ].filter(Boolean).join("\n");
-}
-
-function shouldIncludeCharacterDynamics(
-  writeContext: ChapterWriteContext,
-  mode: ChapterWriterBlockMode,
-): boolean {
-  if (mode === "incremental") {
-    return writeContext.activeRelationStages.length > 0
-      || writeContext.pendingCandidateGuards.length > 0;
-  }
-  if (mode === "repair") {
-    return writeContext.characterBehaviorGuides.length > 0 || writeContext.activeRelationStages.length > 0;
-  }
-  return writeContext.characterBehaviorGuides.length > 0
-    || writeContext.activeRelationStages.length > 0
-    || writeContext.pendingCandidateGuards.length > 0;
-}
-
-function buildIncrementalRoundContextBlock(
-  incrementalContext: ChapterWriterBlockOptions["incrementalContext"],
-): PromptContextBlock | null {
-  if (!incrementalContext) {
-    return null;
-  }
-  const content = [
-    incrementalContext.previousRoundSummary?.trim()
-      ? `Previous round summary: ${incrementalContext.previousRoundSummary.trim()}`
-      : "",
-    incrementalContext.currentSceneProgress?.trim()
-      ? `Current scene progress: ${incrementalContext.currentSceneProgress.trim()}`
-      : "",
-    incrementalContext.roundInstruction?.trim()
-      ? `Current round instruction: ${incrementalContext.roundInstruction.trim()}`
-      : "",
-  ].filter(Boolean).join("\n");
-  if (!content) {
-    return null;
-  }
-  return createContextBlock({
-    id: "incremental_round_context",
-    group: "incremental_round_context",
-    priority: 99,
-    required: true,
-    content,
-  });
-}
-
-export function buildChapterWriterContextBlocks(
-  writeContext: ChapterWriteContext,
-  options: ChapterWriterBlockOptions = {},
-): PromptContextBlock[] {
-  writeContext = normalizeChapterWriteContext(writeContext);
-  const mode = options.mode ?? "full";
-  const isIncremental = mode === "incremental";
-  const includeVolumeWindow = mode === "full" || mode === "review";
-  const includePayoffLedger = mode === "full" && hasLedgerPressure(writeContext);
-  const includePayoffDirectives = writeContext.payoffDirectives.length > 0;
-  const includeTimelineContext = Boolean(writeContext.timelineContext);
-  const hasObligationContract = Object.values(writeContext.obligationContract).some((items) => items.length > 0);
-  const includeCharacterResources = !isIncremental && hasCharacterResourcePressure(writeContext);
-  const includeCharacterDynamics = shouldIncludeCharacterDynamics(writeContext, mode);
-  const includeOpenConflicts = !isIncremental && writeContext.openConflictSummaries.length > 0;
-  const includeRecentChapters = mode === "full" && writeContext.recentChapterSummaries.length > 0;
-  const includeStyleContract = mode !== "incremental" && Boolean(writeContext.styleContract);
-  const includeContinuationConstraints = mode === "full" && writeContext.continuationConstraints.length > 0;
-  const wordRange = resolveTargetWordRange(writeContext.chapterMission.targetWordCount);
-  const blocks: Array<PromptContextBlock | null> = [
-    createContextBlock({
-      id: "chapter_mission",
-      group: "chapter_mission",
-      priority: 100,
-      required: true,
-      content: [
-        `Chapter mission: ${writeContext.chapterMission.title}`,
-        `Objective: ${writeContext.chapterMission.objective}`,
-        `Expectation: ${writeContext.chapterMission.expectation}`,
-        `State-driven next action: ${writeContext.nextAction}`,
-        writeContext.chapterMission.planRole ? `Plan role: ${writeContext.chapterMission.planRole}` : "",
-        wordRange.targetWordCount != null
-          ? `Target length: around ${wordRange.targetWordCount} Chinese characters (acceptable range ${wordRange.minWordCount}-${wordRange.maxWordCount}; do not end clearly below the minimum).`
-          : "",
-        writeContext.completedMilestones.length > 0
-          ? toListBlock("Already completed — do NOT re-pursue or re-trigger", writeContext.completedMilestones)
-          : "",
-        toListBlock("Must advance", writeContext.chapterMission.mustAdvance),
-        toListBlock("Must preserve", writeContext.chapterMission.mustPreserve),
-        toListBlock("Risk notes", writeContext.chapterMission.riskNotes),
-        writeContext.chapterMission.taskSheet
-          ? `Original task sheet:\n${writeContext.chapterMission.taskSheet}`
-          : "",
-        writeContext.chapterMission.hookTarget ? `Ending hook: ${writeContext.chapterMission.hookTarget}` : "",
-      ].filter(Boolean).join("\n"),
-    }),
-    writeContext.previousChapterTail
-      ? createContextBlock({
-        id: "previous_chapter_tail",
-        group: "previous_chapter_tail",
-        priority: 100,
-        required: true,
-        allowSummary: false,
-        content: [
-          "上一章实际尾段（本章开头必须直接承接这里的时间、地点、人物状态和未兑现动作）：",
-          writeContext.previousChapterTail,
-        ].join("\n"),
-      })
-      : null,
-    hasObligationContract
-      ? createContextBlock({
-        id: "obligation_contract",
-        group: "obligation_contract",
-        priority: 99,
-        required: true,
-        allowSummary: false,
-        content: [
-          "Chapter execution obligations:",
-          toListBlock("Must hit now", writeContext.obligationContract.mustHitNow),
-          toListBlock("Must preserve", writeContext.obligationContract.mustPreserve),
-          toListBlock("Required payoff touches", writeContext.obligationContract.requiredPayoffTouches),
-          toListBlock("Required character appearances", writeContext.obligationContract.requiredCharacterAppearances),
-          toListBlock("Required goal changes", writeContext.obligationContract.requiredGoalChanges),
-          toListBlock("Can defer", writeContext.obligationContract.canDefer),
-          toListBlock("Forbidden crossings", writeContext.obligationContract.forbiddenCrossings),
-        ].filter(Boolean).join("\n"),
-      })
-      : null,
-    includeTimelineContext
-      ? createContextBlock({
-        id: "timeline_context",
-        group: "timeline_context",
-        priority: 100,
-        required: true,
-        allowSummary: false,
-        content: timelinePromptAdapter.toPromptBlock(writeContext.timelineContext!),
-      })
-      : createContextBlock({
-        id: "timeline_context",
-        group: "timeline_context",
-        priority: 100,
-        required: true,
-        allowSummary: false,
-        content: "【时间线约束】\n当前没有已登记的时间线资产；不得提前发生后续章节事件，必须严格服从本章任务和上一章实际状态。",
-      }),
-    includeTimelineContext
-      ? createContextBlock({
-        id: "previous_chapter_hook",
-        group: "previous_chapter_hook",
-        priority: 100,
-        required: true,
-        allowSummary: false,
-        content: timelinePromptAdapter.toPreviousHookBlock(writeContext.timelineContext!),
-      })
-      : createContextBlock({
-        id: "previous_chapter_hook",
-        group: "previous_chapter_hook",
-        priority: 100,
-        required: true,
-        allowSummary: false,
-        content: "【上一章必须承接的钩子】\n- 无已登记钩子；如章节任务或最近状态包含上一章悬念，必须优先承接。",
-      }),
-    includePayoffDirectives
-      ? createContextBlock({
-        id: "payoff_directives",
-        group: "payoff_directives",
-        priority: 98,
-        required: true,
-        allowSummary: false,
-        content: [
-          "Payoff directives:",
-          ...writeContext.payoffDirectives.map((item) => [
-            `- ${item.title} [${item.operation}]`,
-            item.ledgerKey ? `ledger=${item.ledgerKey}` : "",
-            item.reason ? `reason=${item.reason}` : "",
-            item.forbiddenReveal ? `forbiddenReveal=${item.forbiddenReveal}` : "",
-          ].filter(Boolean).join(" | ")),
-        ].join("\n"),
-      })
-      : null,
-    createContextBlock({
-      id: "state_goal",
-      group: "state_goal",
-      priority: 97,
-      required: Boolean(writeContext.chapterStateGoal),
-      content: writeContext.chapterStateGoal
-        ? [
-             `State goal: ${writeContext.chapterStateGoal.summary}`,
-             toListBlock("Target conflicts", writeContext.chapterStateGoal.targetConflicts),
-             toListBlock("Target relationships", writeContext.chapterStateGoal.targetRelationships),
-             toListBlock("Protected secrets", writeContext.protectedSecrets),
-           ].filter(Boolean).join("\n")
-        : "",
-    }),
-    buildIncrementalRoundContextBlock(options.incrementalContext),
-    includeVolumeWindow
-      ? createContextBlock({
-        id: "volume_window",
-        group: "volume_window",
-        priority: 96,
-        content: writeContext.volumeWindow
-          ? [
-              `Current volume: ${writeContext.volumeWindow.title}`,
-              `Volume mission: ${writeContext.volumeWindow.missionSummary}`,
-              toListBlock("Current volume pending payoffs", writeContext.volumeWindow.pendingPayoffs.slice(0, 3)),
-              writeContext.volumeWindow.keyMilestoneGuards.length > 0
-                ? toListBlock(
-                  "Volume key milestone guards — pacing constraints",
-                  writeContext.volumeWindow.keyMilestoneGuards
-                    .filter((guard) => guard.status !== "done")
-                    .map((guard) => `[${guard.targetChapterRange}] ${guard.event}: ${guard.note}`),
-                )
-                : "",
-            ].filter(Boolean).join("\n")
-          : "Current volume: none",
-      })
-      : null,
-    includePayoffLedger
-      ? createContextBlock({
-        id: "payoff_ledger",
-        group: "payoff_ledger",
-        priority: 95,
-        content: [
-          writeContext.ledgerSummary
-            ? `Payoff ledger summary: pending=${writeContext.ledgerSummary.pendingCount}, urgent=${writeContext.ledgerSummary.urgentCount}, overdue=${writeContext.ledgerSummary.overdueCount}`
-            : "Payoff ledger summary: none",
-          toListBlock("Urgent payoffs", writeContext.ledgerUrgentItems.map((item) => buildLedgerItemLine(item, "urgent"))),
-          toListBlock("Overdue payoffs", writeContext.ledgerOverdueItems.map((item) => buildLedgerItemLine(item, "overdue"))),
-          toListBlock(
-            "Active pending payoffs",
-            writeContext.ledgerPendingItems.slice(0, 3).map((item) => buildLedgerItemLine(item, "pending")),
-          ),
-        ].join("\n"),
-      })
-      : null,
-    createContextBlock({
-      id: "character_hard_facts",
-      group: "character_hard_facts",
-      priority: 99,
-      required: true,
-      allowSummary: false,
-      content: buildCharacterHardFactsText(writeContext),
-    }),
-    createContextBlock({
-      id: "participant_subset",
-      group: "participant_subset",
-      priority: 92,
-      required: true,
-      content: buildParticipantText(writeContext),
-    }),
-    includeCharacterDynamics
-      ? createContextBlock({
-        id: "character_dynamics",
-        group: "character_dynamics",
-        priority: 91,
-        content: [
-          buildCharacterGuidanceText(writeContext),
-          buildRelationStageText(writeContext),
-          buildPendingCandidateGuardText(writeContext),
-        ].join("\n\n"),
-      })
-      : null,
-    includeCharacterResources
-      ? createContextBlock({
-        id: "character_resource_context",
-        group: "character_resource_context",
-        priority: 90,
-        required: mode === "review" || mode === "repair",
-        content: buildCharacterResourceContextBlock(writeContext),
-      })
-      : null,
-    createContextBlock({
-      id: "local_state",
-      group: "local_state",
-      priority: 89,
-      required: true,
-      content: `Local state before writing:\n${writeContext.localStateSummary}`,
-    }),
-    includeOpenConflicts
-      ? createContextBlock({
-        id: "open_conflicts",
-        group: "open_conflicts",
-        priority: 88,
-        content: toListBlock("Open conflicts", writeContext.openConflictSummaries.slice(0, 6)),
-      })
-      : null,
-    includeRecentChapters
-      ? createContextBlock({
-        id: "recent_chapters",
-        group: "recent_chapters",
-        priority: 86,
-        content: toListBlock("Recent chapter summaries", writeContext.recentChapterSummaries),
-      })
-      : null,
-    mode === "full"
-      ? createContextBlock({
-        id: "opening_constraints",
-        group: "opening_constraints",
-        priority: 80,
-        content: [
-          `Opening anti-repeat hint:\n${writeContext.openingAntiRepeatHint}`,
-          writeContext.recentScenePatterns.length > 0
-            ? toListBlock(
-              "Scene pattern blacklist — do NOT repeat these exact time+location+action combinations",
-              writeContext.recentScenePatterns.slice(0, 6),
-            )
-            : "",
-        ].filter(Boolean).join("\n\n"),
-      })
-      : null,
-    includeStyleContract
-      ? createContextBlock({
-        id: "style_contract",
-        group: "style_contract",
-        priority: 74,
-        required: mode === "full",
-        content: buildWriterStyleContractText(writeContext.styleContract),
-      })
-      : null,
-    includeContinuationConstraints
-      ? createContextBlock({
-        id: "continuation_constraints",
-        group: "continuation_constraints",
-        priority: 72,
-        content: toListBlock("Continuation constraints", writeContext.continuationConstraints),
-      })
-      : null,
-  ];
-  return blocks.filter((block): block is PromptContextBlock => block !== null && block.content.trim().length > 0);
-}
-
-export function buildChapterReviewContextBlocks(reviewContext: ChapterReviewContext): PromptContextBlock[] {
-  return [
-    ...buildChapterWriterContextBlocks(reviewContext, { mode: "review" }),
-    createContextBlock({
-      id: "structure_obligations",
-      group: "structure_obligations",
-      priority: 94,
-      required: true,
-      content: toListBlock("Structure obligations", reviewContext.structureObligations),
-    }),
-    createContextBlock({
-      id: "world_rules",
-      group: "world_rules",
-      priority: 84,
-      content: toListBlock("Relevant world rules", reviewContext.worldRules),
-    }),
-    createContextBlock({
-      id: "historical_issues",
-      group: "historical_issues",
-      priority: 82,
-      content: toListBlock("Historical unresolved issues", reviewContext.historicalIssues),
-    }),
-  ].filter((block) => block.content.trim().length > 0);
-}
-
-export function buildChapterRepairContextBlocks(repairContext: ChapterRepairContext): PromptContextBlock[] {
-  return [
-    ...buildChapterWriterContextBlocks(repairContext.writeContext, { mode: "repair" }),
-    createContextBlock({
-      id: "repair_issues",
-      group: "repair_issues",
-      priority: 100,
-      required: true,
-      content: repairContext.issues.length > 0
-        ? [
-            "Repair issues:",
-            ...repairContext.issues.map((issue) => (
-              `- ${issue.severity}/${issue.category}: ${issue.evidence} | fix: ${issue.fixSuggestion}`
-            )),
-          ].join("\n")
-        : "Repair issues: none",
-    }),
-    createContextBlock({
-      id: "structure_obligations",
-      group: "structure_obligations",
-      priority: 95,
-      required: true,
-      content: toListBlock("Structure obligations", repairContext.structureObligations),
-    }),
-    createContextBlock({
-      id: "repair_boundaries",
-      group: "repair_boundaries",
-      priority: 96,
-      required: true,
-      content: toListBlock("Allowed edit boundaries", repairContext.allowedEditBoundaries),
-    }),
-    createContextBlock({
-      id: "world_rules",
-      group: "world_rules",
-      priority: 84,
-      content: toListBlock("Relevant world rules", repairContext.worldRules),
-    }),
-    createContextBlock({
-      id: "historical_issues",
-      group: "historical_issues",
-      priority: 82,
-      content: toListBlock("Historical unresolved issues", repairContext.historicalIssues),
-    }),
-  ].filter((block) => block.content.trim().length > 0);
-}
 
 export function getRuntimePromptBudgetProfiles(): PromptBudgetProfile[] {
   return RUNTIME_PROMPT_BUDGET_PROFILES;
+}
+
+export function getAllContextBlocks(contextPackage: GenerationContextPackage): PromptContextBlock[] {
+  const writeContext = contextPackage.chapterWriteContext;
+  if (!writeContext) {
+    return [];
+  }
+
+  const blocks: PromptContextBlock[] = [
+    createContextBlock({
+      id: "book_contract",
+      group: "book_contract",
+      priority: 100,
+      required: true,
+      content: renderBookContractText(writeContext.bookContract),
+    }),
+    ...buildChapterWriterContextBlocks(writeContext),
+  ];
+  if (writeContext.macroConstraints) {
+    blocks.push(createContextBlock({
+      id: "story_macro",
+      group: "story_macro",
+      priority: 98,
+      content: renderStoryMacroText(writeContext.macroConstraints),
+    }));
+  }
+  if (contextPackage.ragContext.trim()) {
+    blocks.push(createContextBlock({
+      id: "rag_context",
+      group: "rag_context",
+      priority: 60,
+      content: contextPackage.ragContext,
+    }));
+  }
+  return blocks;
 }
 
 export function buildChapterRepairContextFromPackage(

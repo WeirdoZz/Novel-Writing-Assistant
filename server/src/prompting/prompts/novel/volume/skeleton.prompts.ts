@@ -48,7 +48,7 @@ export function createVolumeSkeletonPrompt(
 > {
   return {
     id: "novel.volume.skeleton",
-    version: "v2",
+    version: "v3",
     taskType: "planner",
     mode: "structured",
     language: "zh",
@@ -66,6 +66,8 @@ export function createVolumeSkeletonPrompt(
         `必须严格输出 ${targetVolumeCount} 卷，数量不得多也不得少。`,
         "当前阶段只做“卷级骨架规划”，不得展开为章节大纲、场景细纲、人物小传或具体对话。",
         "每卷 summary 必须是卷级概括，不得写成详细剧情复述。",
+        "每个文本字段只写 1-2 句，单字段不超过 120 个字符；openPayoffs 最多 8 条，每条不超过 80 个字符。",
+        "完成最后一卷后立即结束 JSON，禁止续写章节、正文、自我检查过程或同义复述。",
         "",
         "【字段要求】",
         "每卷必须完整包含以下字段，不得缺漏、合并或改名：",
@@ -83,6 +85,9 @@ export function createVolumeSkeletonPrompt(
         "3. 相邻两卷的 primaryPressureSource 或 escalationMode 应尽量变化，避免同质化升级。",
         "4. 每卷都必须回答：这卷为什么值得单独存在。",
         "5. 分卷整体必须形成清晰递进：开局立钩子，中段抬代价，后段放大不可逆风险，临近结尾增强兑现密度。",
+        "6. 如果目标卷数为 3-4 卷，必须体现清晰三幕式或四段式结构，不能压成开局卷加结局卷。",
+        "7. 如果目标卷数为 12 卷以上，必须体现卖点轮换、压力源轮换和阶段兑现密度，避免多卷只重复同一种升级。",
+        "8. 当书级合约标注为紧凑全书时，最后一卷就是全书终局卷：必须解决主冲突、兑现核心回报并完成主题落点；nextVolumeHook 只能保留余味，不能开启必须续写的新主线。",
         "",
         "【节奏要求】",
         "1. 第一卷必须承担强开书职能，快速建立主卖点、核心困境和追更理由。",

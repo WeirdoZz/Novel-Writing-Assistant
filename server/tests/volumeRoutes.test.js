@@ -16,6 +16,94 @@ function listen(server) {
   });
 }
 
+test("only full-volume chapter-list requests enable intermediate persistence on the server", async () => {
+  const original = DefaultNovelApplicationServices.prototype.generateVolumes;
+  const seen = [];
+  DefaultNovelApplicationServices.prototype.generateVolumes = async (_id, options) => {
+    seen.push(options); return createWorkspace("policy-novel");
+  };
+  const server = http.createServer(createApp());
+  const port = await listen(server);
+  try {
+    for (const input of [
+      {scope:"chapter_list"}, {scope:"volume",generationMode:"full_volume"},
+      {scope:"chapter_list",generationMode:"single_beat",targetBeatKey:"opening"}, {scope:"beat_sheet"},
+    ]) {
+      const response = await fetch(`http://127.0.0.1:${port}/api/novels/policy-novel/volumes/generate`, {
+        method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({...input,targetVolumeId:"volume-1"}),
+      });
+      assert.equal(response.status,200);
+    }
+    assert.deepEqual(seen.map(options=>options.persistIntermediateDocuments),[true,true,undefined,undefined]);
+  } finally {
+    DefaultNovelApplicationServices.prototype.generateVolumes = original;
+    await new Promise(resolve=>server.close(resolve));
+  }
+});
+
+test("chapter-list SSE reports real progress before saving and returns the normal slim payload", async () => {
+  const originalGenerate = DefaultNovelApplicationServices.prototype.generateVolumes;
+  const originalUpdate = DefaultNovelApplicationServices.prototype.updateVolumes;
+  let releaseGeneration;
+  const generated = createWorkspace("stream-novel");
+  let saved = false;
+  DefaultNovelApplicationServices.prototype.generateVolumes = async (_id, options) => {
+    await options.onPhaseStart({ scope: "chapter_list", phase: "prompt", label: "拆章中", chapterProgress: {
+      volumeId: "volume-1", completedChapters: 2, totalChapters: 4, label: "已生成 2/4 章",
+    } });
+    await new Promise(resolve => { releaseGeneration = resolve; });
+    return generated;
+  };
+  DefaultNovelApplicationServices.prototype.updateVolumes = async () => { saved = true; return generated; };
+  const server = http.createServer(createApp());
+  const port = await listen(server);
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/api/novels/stream-novel/volumes/generate`, {
+      method: "POST", headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+      body: JSON.stringify({ scope: "chapter_list", targetVolumeId: "volume-1", slimResponse: true }),
+    });
+    assert.match(response.headers.get("content-type"), /text\/event-stream/);
+    const reader = response.body.getReader();
+    const firstChunk = new TextDecoder().decode((await reader.read()).value);
+    assert.match(firstChunk, /"completedChapters":2/);
+    assert.equal(saved, false, "progress must be available while generation is still running");
+    releaseGeneration();
+    let tail = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      tail += new TextDecoder().decode(value);
+    }
+    const frame = JSON.parse(tail.trim().slice(5));
+    assert.equal(frame.type, "done");
+    assert.equal(frame.response.data.slimmed, true);
+    assert.equal(saved, true);
+  } finally {
+    releaseGeneration?.();
+    DefaultNovelApplicationServices.prototype.generateVolumes = originalGenerate;
+    DefaultNovelApplicationServices.prototype.updateVolumes = originalUpdate;
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test("chapter-list SSE exposes generation failure without emitting a completion frame", async () => {
+  const original = DefaultNovelApplicationServices.prototype.generateVolumes;
+  DefaultNovelApplicationServices.prototype.generateVolumes = async () => { throw new AppError("拆章生成失败", 500); };
+  const server = http.createServer(createApp());
+  const port = await listen(server);
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/api/novels/stream-novel/volumes/generate`, {
+      method: "POST", headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+      body: JSON.stringify({ scope: "chapter_list", targetVolumeId: "volume-1" }),
+    });
+    const frame = JSON.parse((await response.text()).trim().slice(5));
+    assert.deepEqual(frame, { type: "error", error: "拆章生成失败" });
+  } finally {
+    DefaultNovelApplicationServices.prototype.generateVolumes = original;
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
 function createVolume() {
   return {
     id: "volume-1",
@@ -268,7 +356,8 @@ test("volume routes cover workspace, versions, impact analysis, sync and legacy 
     assert.equal(slimChapterListPayload.data.critiqueReport, null);
     assert.deepEqual(slimChapterListPayload.data.volumes, []);
     assert.deepEqual(slimChapterListPayload.data.beatSheets, []);
-    assert.equal(updateCalls.length, 0);
+    assert.equal(updateCalls.length, 1);
+    assert.equal(updateCalls.at(-1).syncToChapterExecution, true);
 
     const slimBeatSheetResponse = await fetch(`http://127.0.0.1:${port}/api/novels/${novelId}/volumes/generate`, {
       method: "POST",
@@ -286,7 +375,7 @@ test("volume routes cover workspace, versions, impact analysis, sync and legacy 
     assert.equal(slimBeatSheetPayload.data.slimmed, true);
     assert.equal(slimBeatSheetPayload.data.derivedStructuredOutline, "");
     assert.deepEqual(slimBeatSheetPayload.data.rebalanceDecisions, []);
-    assert.equal(updateCalls.length, 1);
+    assert.equal(updateCalls.length, 2);
     assert.equal(updateCalls.at(-1).syncToChapterExecution, false);
 
     const draftResponse = await fetch(`http://127.0.0.1:${port}/api/novels/${novelId}/volumes/versions/draft`, {
@@ -387,6 +476,57 @@ test("volume routes cover workspace, versions, impact analysis, sync and legacy 
       body: JSON.stringify({ scope: "chapter_list" }),
     });
     assert.equal(missingTargetResponse.status, 400);
+  } finally {
+    Object.assign(DefaultNovelApplicationServices.prototype, originalMethods);
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test("slim chapter generation syncs titles before the client reloads the workspace", async () => {
+  const originalMethods = {
+    getVolumes: DefaultNovelApplicationServices.prototype.getVolumes,
+    generateVolumes: DefaultNovelApplicationServices.prototype.generateVolumes,
+    updateVolumes: DefaultNovelApplicationServices.prototype.updateVolumes,
+  };
+  const novelId = "novel-slim-title-sync-test";
+  const generated = createWorkspace(novelId);
+  generated.volumes[0].chapters[0].title = "新生成的标题";
+  let canonicalTitle = "旧章节标题";
+  const updateCalls = [];
+
+  DefaultNovelApplicationServices.prototype.generateVolumes = async () => generated;
+  DefaultNovelApplicationServices.prototype.updateVolumes = async (_id, input) => {
+    updateCalls.push(input);
+    if (input.syncToChapterExecution) {
+      canonicalTitle = input.volumes[0].chapters[0].title;
+    }
+    return generated;
+  };
+  DefaultNovelApplicationServices.prototype.getVolumes = async () => ({
+    ...generated,
+    volumes: generated.volumes.map((volume) => ({
+      ...volume,
+      chapters: volume.chapters.map((chapter) => ({ ...chapter, title: canonicalTitle })),
+    })),
+  });
+
+  const server = http.createServer(createApp());
+  const port = await listen(server);
+  try {
+    for (const scope of ["chapter_list", "volume"]) {
+      canonicalTitle = "旧章节标题";
+      const response = await fetch(`http://127.0.0.1:${port}/api/novels/${novelId}/volumes/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope, targetVolumeId: "volume-1", slimResponse: true }),
+      });
+      assert.equal(response.status, 200);
+      const reloaded = await fetch(`http://127.0.0.1:${port}/api/novels/${novelId}/volumes`);
+      assert.equal(reloaded.status, 200);
+      assert.equal((await reloaded.json()).data.volumes[0].chapters[0].title, "新生成的标题");
+      assert.equal(updateCalls.at(-1).syncToChapterExecution, true);
+    }
+    assert.equal(updateCalls.length, 2);
   } finally {
     Object.assign(DefaultNovelApplicationServices.prototype, originalMethods);
     await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));

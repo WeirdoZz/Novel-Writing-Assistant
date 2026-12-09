@@ -1,16 +1,29 @@
-import type { BookAnalysisSectionKey } from "@ai-novel/shared/types/bookAnalysis";
+import type { BookAnalysisSectionKey, BookAnalysisTimelineNode } from "@ai-novel/shared/types/bookAnalysis";
+import {
+  BOOK_ANALYSIS_STRUCTURED_FIELD_LABELS,
+  BOOK_ANALYSIS_STRUCTURED_FIELD_SPECS,
+} from "@ai-novel/shared/types/bookAnalysis";
+import { groupBookAnalysisTimelineNodesByPhase } from "@ai-novel/shared/utils/bookAnalysisTimeline";
+import { getManualBookAnalysisContent } from "@ai-novel/shared/utils/bookAnalysisContent";
+import {
+  formatCreativeCarryoverPromptBlock,
+  parseCreativeCarryoverContract,
+  resolveCreativeCarryoverCloseness,
+  type CreativeCarryoverClosenessMode,
+  type CreativeCarryoverContract,
+} from "@ai-novel/shared/types/creativeCarryoverContract";
 import { prisma } from "../../db/prisma";
 import {
   listActiveKnowledgeDocumentContents,
   resolveKnowledgeDocumentIds,
 } from "../knowledge/common";
+import { normalizeBookAnalysisStructuredData } from "../bookAnalysis/shared/bookAnalysis.utils";
 
 export type NovelReferenceStage =
   | "outline"
   | "structured_outline"
   | "bible"
   | "beats"
-  | "chapter"
   | "character";
 
 const MAX_REFERENCE_CHARS_PER_STAGE = 5_000;
@@ -48,6 +61,8 @@ interface ContinuationAnalysisConfig {
   sectionKeys: Set<BookAnalysisSectionKey> | null;
 }
 
+type PrimaryReferenceAnalysisConfig = ContinuationAnalysisConfig;
+
 function clipText(source: string, maxChars: number): string {
   const normalized = source.replace(/\r\n?/g, "\n").trim();
   if (normalized.length <= maxChars) {
@@ -80,6 +95,49 @@ function formatStructuredData(data: Record<string, unknown>): string {
   return lines.join("\n");
 }
 
+function formatTimelineNode(node: BookAnalysisTimelineNode): string {
+  const meta = [
+    node.timeHint ? `时间=${node.timeHint}` : "",
+    node.sourceRefs?.length ? `来源=${node.sourceRefs.join(", ")}` : "",
+  ].filter(Boolean).join("; ");
+  return meta ? `- ${node.label} (${meta})` : `- ${node.label}`;
+}
+
+function formatTimelineNodes(nodes: BookAnalysisTimelineNode[]): string {
+  if (nodes.length === 0) {
+    return "";
+  }
+  return groupBookAnalysisTimelineNodesByPhase(nodes)
+    .map((group) => `### ${group.phase}\n${group.nodes.map((node) => formatTimelineNode(node)).join("\n")}`)
+    .join("\n");
+}
+
+function formatTimelineStructuredData(data: Record<string, unknown>): string {
+  const normalized = normalizeBookAnalysisStructuredData("timeline", data);
+  const lines: string[] = [];
+
+  for (const field of BOOK_ANALYSIS_STRUCTURED_FIELD_SPECS.timeline) {
+    const label = BOOK_ANALYSIS_STRUCTURED_FIELD_LABELS[field.key] ?? field.key;
+    const value = normalized[field.key];
+    if (field.type === "timelineNodeArray") {
+      const nodes = Array.isArray(value) ? value as BookAnalysisTimelineNode[] : [];
+      const formatted = formatTimelineNodes(nodes);
+      if (formatted) {
+        lines.push(`## ${label}`, formatted);
+      }
+      continue;
+    }
+
+    const values = Array.isArray(value)
+      ? value.map((item) => String(item).trim()).filter(Boolean)
+      : [];
+    if (values.length > 0) {
+      lines.push(`## ${label}`, values.map((item) => `- ${item}`).join("\n"));
+    }
+  }
+  return lines.join("\n");
+}
+
 function parseStructuredData(json: string | null): Record<string, unknown> | null {
   if (!json?.trim()) {
     return null;
@@ -97,17 +155,27 @@ function parseStructuredData(json: string | null): Record<string, unknown> | nul
 
 function extractSectionText(
   section: {
+    sectionKey: string;
     title: string;
     structuredDataJson: string | null;
     aiContent: string | null;
     editedContent: string | null;
   },
 ): string {
+  const manualContent = getManualBookAnalysisContent(section);
+  if (manualContent) {
+    return `## ${section.title}\n${clipText(manualContent, MAX_FALLBACK_SECTION_CHARS)}`;
+  }
   const data = parseStructuredData(section.structuredDataJson);
   if (data && Object.keys(data).length > 0) {
-    return `## ${section.title}\n${formatStructuredData(data)}`;
+    const structuredText = section.sectionKey === "timeline"
+      ? formatTimelineStructuredData(data)
+      : formatStructuredData(data);
+    if (structuredText.trim()) {
+      return `## ${section.title}\n${structuredText}`;
+    }
   }
-  const fallback = section.editedContent?.trim() || section.aiContent?.trim() || "";
+  const fallback = section.aiContent?.trim() || "";
   if (!fallback) {
     return "";
   }
@@ -162,11 +230,66 @@ const STAGE_SECTION_MAP: Record<NovelReferenceStage, BookAnalysisSectionKey[]> =
   structured_outline: ["plot_structure", "timeline", "character_system"],
   bible: ["character_system", "worldbuilding", "themes"],
   beats: ["plot_structure", "timeline", "market_highlights"],
-  chapter: ["timeline", "style_technique"],
   character: ["character_system"],
 };
 
+const FRAMING_SECTION_KEYS: Record<"continuation" | "adaptation", BookAnalysisSectionKey[]> = {
+  continuation: ["overview", "character_system", "plot_structure", "timeline", "market_highlights"],
+  adaptation: ["overview", "plot_structure", "themes", "style_technique", "market_highlights"],
+};
+
+const MAX_FRAMING_REFERENCE_CHARS = 4_500;
+
 export class NovelReferenceService {
+  async buildReferenceFromAnalysisId(
+    analysisId: string | null | undefined,
+    stage: NovelReferenceStage,
+    sectionKeys?: BookAnalysisSectionKey[] | null,
+  ): Promise<string> {
+    if (!analysisId) {
+      return "";
+    }
+    const analysis = await this.resolveAnalysisById(analysisId);
+    if (!analysis) {
+      return "";
+    }
+    const stageKeys = new Set(STAGE_SECTION_MAP[stage]);
+    const selected = sectionKeys?.length
+      ? new Set(sectionKeys.filter((key) => stageKeys.has(key)))
+      : stageKeys;
+    return clipText(
+      this.buildAnalysisBlock(analysis, selected.size > 0 ? selected : stageKeys, "analysis.reference.input"),
+      MAX_REFERENCE_CHARS_PER_STAGE,
+    );
+  }
+
+  async buildFramingReferenceFromAnalysisId(
+    analysisId: string | null | undefined,
+    intent: "continuation" | "adaptation",
+    sectionKeys?: BookAnalysisSectionKey[] | null,
+  ): Promise<string> {
+    if (!analysisId) {
+      return "";
+    }
+    const analysis = await this.resolveAnalysisById(analysisId);
+    if (!analysis) {
+      return "";
+    }
+    const defaults = FRAMING_SECTION_KEYS[intent];
+    const preferred = sectionKeys?.length
+      ? sectionKeys.filter((key) => defaults.includes(key) || ALL_SECTION_KEY_SET.has(key))
+      : defaults;
+    const selected = new Set(preferred.length > 0 ? preferred : defaults);
+    return clipText(
+      this.buildAnalysisBlock(
+        analysis,
+        selected,
+        intent === "continuation" ? "continuation.framing.analysis" : "structure.framing.analysis",
+      ),
+      MAX_FRAMING_REFERENCE_CHARS,
+    );
+  }
+
   private async resolveContinuationAnalysisConfig(novelId: string): Promise<ContinuationAnalysisConfig> {
     const novel = await prisma.novel.findUnique({
       where: { id: novelId },
@@ -187,6 +310,25 @@ export class NovelReferenceService {
       enabled: true,
       analysisId: novel.continuationBookAnalysisId,
       sectionKeys: parseContinuationSectionKeys(novel.continuationBookAnalysisSections),
+    };
+  }
+
+  private async resolvePrimaryReferenceAnalysisConfig(novelId: string): Promise<PrimaryReferenceAnalysisConfig> {
+    const novel = await prisma.novel.findUnique({
+      where: { id: novelId },
+      select: {
+        writingMode: true,
+        referenceBookAnalysisId: true,
+        referenceBookAnalysisSections: true,
+      },
+    });
+    if (!novel || novel.writingMode !== "original" || !novel.referenceBookAnalysisId) {
+      return { enabled: false, analysisId: null, sectionKeys: null };
+    }
+    return {
+      enabled: true,
+      analysisId: novel.referenceBookAnalysisId,
+      sectionKeys: parseContinuationSectionKeys(novel.referenceBookAnalysisSections),
     };
   }
 
@@ -290,64 +432,187 @@ export class NovelReferenceService {
     return `[${tag}] ${analysis.title} (source: ${analysis.documentTitle} v${analysis.documentVersionNumber})\n${texts.join("\n\n")}`;
   }
 
-  async buildReferenceForStage(novelId: string, stage: NovelReferenceStage): Promise<string> {
-    const [continuationConfig, analyses, knowledgeContents] = await Promise.all([
-      this.resolveContinuationAnalysisConfig(novelId),
-      this.resolveAnalysesForNovel(novelId),
-      this.resolveKnowledgeContentsForNovel(novelId),
-    ]);
-
-    const parts: string[] = [];
-    const stageSectionKeySet = new Set(STAGE_SECTION_MAP[stage]);
-
-    let preferredAnalysisId: string | null = null;
-    if (continuationConfig.enabled && continuationConfig.analysisId) {
-      const preferred = await this.resolveAnalysisById(continuationConfig.analysisId);
-      if (preferred) {
-        preferredAnalysisId = preferred.id;
-        const preferredKeySet = continuationConfig.sectionKeys
-          ? new Set(continuationConfig.sectionKeys)
-          : new Set(stageSectionKeySet);
-        preferredKeySet.add("timeline");
-
-        const timelineOnly = this.buildAnalysisBlock(
-          preferred,
-          new Set<BookAnalysisSectionKey>(["timeline"]),
-          "continuation.timeline.priority",
-        );
-        if (timelineOnly) {
-          parts.push(timelineOnly);
-        }
-
-        const preferredBlock = this.buildAnalysisBlock(preferred, preferredKeySet, "continuation.analysis.primary");
-        if (preferredBlock) {
-          parts.push(preferredBlock);
-        }
-      }
+  async getAnalysisSummaryMeta(analysisId: string | null | undefined): Promise<{
+    id: string;
+    title: string;
+    documentId: string;
+    documentTitle: string;
+    documentVersionNumber: number;
+  } | null> {
+    if (!analysisId?.trim()) {
+      return null;
     }
-
-    for (const analysis of analyses) {
-      if (preferredAnalysisId && analysis.id === preferredAnalysisId) {
-        continue;
-      }
-      const block = this.buildAnalysisBlock(analysis, stageSectionKeySet, "analysis.reference");
-      if (block) {
-        parts.push(block);
-      }
+    const analysis = await prisma.bookAnalysis.findFirst({
+      where: { id: analysisId.trim(), status: "succeeded" },
+      select: {
+        id: true,
+        title: true,
+        documentId: true,
+        document: { select: { title: true } },
+        documentVersion: { select: { versionNumber: true } },
+      },
+    });
+    if (!analysis) {
+      return null;
     }
+    return {
+      id: analysis.id,
+      title: analysis.title,
+      documentId: analysis.documentId,
+      documentTitle: analysis.document.title,
+      documentVersionNumber: analysis.documentVersion?.versionNumber ?? 1,
+    };
+  }
 
-    if (knowledgeContents.length > 0 && stage !== "chapter") {
-      const knowledgeExcerpts = knowledgeContents
-        .map((item) => `[knowledge] ${item.title}\n${clipText(item.content, MAX_KNOWLEDGE_EXCERPT_CHARS)}`)
-        .join("\n\n");
-      parts.push(knowledgeExcerpts);
-    }
-
-    const combined = parts.join("\n\n");
-    if (!combined.trim()) {
+  async buildV2OpeningReferenceBlock(input: {
+    writingMode?: "original" | "continuation";
+    referenceBookAnalysisId?: string | null;
+    referenceBookAnalysisSections?: BookAnalysisSectionKey[] | null;
+    continuationBookAnalysisId?: string | null;
+    continuationBookAnalysisSections?: BookAnalysisSectionKey[] | null;
+    adoptedCarryover?: CreativeCarryoverContract | null;
+    closenessMode?: CreativeCarryoverClosenessMode | null;
+  }): Promise<string> {
+    const isContinuation = input.writingMode === "continuation";
+    const analysisId = isContinuation ? input.continuationBookAnalysisId : input.referenceBookAnalysisId;
+    const sectionKeys = isContinuation ? input.continuationBookAnalysisSections : input.referenceBookAnalysisSections;
+    if (!input.adoptedCarryover && !analysisId) {
       return "";
     }
-    return clipText(combined, MAX_REFERENCE_CHARS_PER_STAGE);
+
+    const parts: string[] = [];
+    if (input.adoptedCarryover) {
+      parts.push(formatCreativeCarryoverPromptBlock(input.adoptedCarryover));
+    }
+
+    if (analysisId) {
+      const refText = await this.buildFramingReferenceFromAnalysisId(
+        analysisId,
+        isContinuation ? "continuation" : "adaptation",
+        sectionKeys ?? null,
+      );
+      if (refText) {
+        const closeness = input.closenessMode
+          ?? resolveCreativeCarryoverCloseness(input.adoptedCarryover);
+        const heading = isContinuation
+          ? "【原作拆书依据 · 续写约束】请保留原作既有角色状态、世界规则、时间线事实与未完线索："
+          : closeness === "structure_only"
+            ? "【参考作品拆书依据 · 结构借鉴】借鉴原作钩子、节奏与叙事写法，题材与剧情可自由创新，禁止沿用原作专名与人物："
+            : "【参考作品拆书依据 · 同题仿写】保持与原作一致的题材赛道、核心卖点与主线阶段骨架，替换为全新人物姓名、世界设定与专名：";
+        parts.push(`${heading}\n${clipText(refText, 2_800)}`);
+      }
+    }
+
+    const combined = parts.join("\n\n").trim();
+    return combined ? clipText(combined, 4_200) : "";
+  }
+
+  private async resolveAdoptedCarryoverPromptBlock(novelId: string): Promise<string> {
+    const novel = await prisma.novel.findUnique({
+      where: { id: novelId },
+      select: { creativeCarryoverContractJson: true },
+    });
+    if (!novel?.creativeCarryoverContractJson?.trim()) {
+      return "";
+    }
+    try {
+      const parsed = parseCreativeCarryoverContract(JSON.parse(novel.creativeCarryoverContractJson));
+      if (!parsed?.adopted) {
+        return "";
+      }
+      return `[creative.carryover.contract]\n${formatCreativeCarryoverPromptBlock(parsed)}`;
+    } catch {
+      return "";
+    }
+  }
+
+  async buildReferenceForStage(novelId: string, stage: NovelReferenceStage): Promise<string> {
+    try {
+      const [carryoverBlock, continuationConfig, primaryReferenceConfig, analyses, knowledgeContents] = await Promise.all([
+        this.resolveAdoptedCarryoverPromptBlock(novelId),
+        this.resolveContinuationAnalysisConfig(novelId),
+        this.resolvePrimaryReferenceAnalysisConfig(novelId),
+        this.resolveAnalysesForNovel(novelId),
+        this.resolveKnowledgeContentsForNovel(novelId),
+      ]);
+
+      const parts: string[] = [];
+      if (carryoverBlock) {
+        parts.push(carryoverBlock);
+      }
+      const stageSectionKeySet = new Set(STAGE_SECTION_MAP[stage]);
+
+      let preferredAnalysisId: string | null = null;
+      if (continuationConfig.enabled && continuationConfig.analysisId) {
+        const preferred = await this.resolveAnalysisById(continuationConfig.analysisId);
+        if (preferred) {
+          preferredAnalysisId = preferred.id;
+          const preferredKeySet = continuationConfig.sectionKeys
+            ? new Set(continuationConfig.sectionKeys)
+            : new Set(stageSectionKeySet);
+          preferredKeySet.add("timeline");
+
+          const timelineOnly = this.buildAnalysisBlock(
+            preferred,
+            new Set<BookAnalysisSectionKey>(["timeline"]),
+            "continuation.timeline.priority",
+          );
+          if (timelineOnly) {
+            parts.push(timelineOnly);
+          }
+
+          const preferredBlock = this.buildAnalysisBlock(preferred, preferredKeySet, "continuation.analysis.primary");
+          if (preferredBlock) {
+            parts.push(preferredBlock);
+          }
+        }
+      }
+
+      if (primaryReferenceConfig.enabled && primaryReferenceConfig.analysisId) {
+        const primaryReference = await this.resolveAnalysisById(primaryReferenceConfig.analysisId);
+        if (primaryReference) {
+          preferredAnalysisId = primaryReference.id;
+          const selectedKeys = primaryReferenceConfig.sectionKeys
+            ? new Set([...primaryReferenceConfig.sectionKeys].filter((key) => stageSectionKeySet.has(key)))
+            : new Set(stageSectionKeySet);
+          const effectiveKeys = selectedKeys.size > 0 ? selectedKeys : new Set(stageSectionKeySet);
+          const block = this.buildAnalysisBlock(primaryReference, effectiveKeys, "structure.reference.primary");
+          if (block) {
+            parts.push(block);
+          }
+        }
+      }
+
+      for (const analysis of analyses) {
+        if (preferredAnalysisId && analysis.id === preferredAnalysisId) {
+          continue;
+        }
+        const block = this.buildAnalysisBlock(analysis, stageSectionKeySet, "analysis.reference");
+        if (block) {
+          parts.push(block);
+        }
+      }
+
+      if (knowledgeContents.length > 0) {
+        const knowledgeExcerpts = knowledgeContents
+          .map((item) => `[knowledge] ${item.title}\n${clipText(item.content, MAX_KNOWLEDGE_EXCERPT_CHARS)}`)
+          .join("\n\n");
+        parts.push(knowledgeExcerpts);
+      }
+
+      const combined = parts.join("\n\n");
+      if (!combined.trim()) {
+        return "";
+      }
+      return clipText(combined, MAX_REFERENCE_CHARS_PER_STAGE);
+    } catch (error) {
+      console.warn("[novel-reference] reference context skipped.", {
+        novelId,
+        stage,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return "";
+    }
   }
 }
 

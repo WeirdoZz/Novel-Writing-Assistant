@@ -1,7 +1,7 @@
+import { DirectorTaskStateWriter } from "../state";
 import type { VolumePlanDocument } from "@ai-novel/shared/types/novel";
 import type {
   DirectorConfirmRequest,
-  DirectorTaskNotice,
 } from "@ai-novel/shared/types/novelDirector";
 import {
   isDirectorAutoExecutionRunMode,
@@ -9,6 +9,7 @@ import {
 } from "@ai-novel/shared/types/novelDirector";
 import type { VolumeGenerationPhaseEvent } from "../../volume/volumeModels";
 import { getChapterTitleDiversityIssue } from "../../volume/chapterTitleDiversity";
+import { resolveNovelWritingLanguage } from "../../../../prompting/execution/writingLanguage";
 import { buildNovelEditResumeTarget } from "../../workflow/novelWorkflow.shared";
 import { logMemoryUsage } from "../../../../runtime/memoryTelemetry";
 import {
@@ -40,6 +41,18 @@ import { resetDirectorDownstreamChapterState } from "../recovery/novelDirectorDo
 
 function buildChapterOrderRangeLabel(startOrder: number, endOrder: number): string {
   return startOrder === endOrder ? `第 ${startOrder} 章` : `第 ${startOrder}-${endOrder} 章`;
+}
+
+function buildFastStartPlanningGuidance(request: DirectorConfirmRequest): string | undefined {
+  const preparation = request.startupPreparation;
+  if (!preparation || preparation.strategy !== "fast_start") {
+    return undefined;
+  }
+  return [
+    "本次采用快速开篇：首个可执行节奏段只规划开篇路线，不提前锁死远期章节。",
+    `首批路线必须覆盖 ${preparation.routeWindow.min}-${preparation.routeWindow.target} 章，优先形成可立即进入正文的因果链。`,
+    `正文前只需要完整细化未来 ${preparation.routeWindow.detailAhead} 章，其余章节保留为简略路线。`,
+  ].join("\n");
 }
 
 function findMissingSelectedChapterOrders(
@@ -102,7 +115,9 @@ function buildStructuredOutlinePhaseUpdate(event: VolumeGenerationPhaseEvent): {
     return {
       itemKey: "chapter_list",
       itemLabel: event.label.trim() || (event.phase === "load_context" ? "正在整理拆章上下文" : "正在生成章节列表"),
-      progress: DIRECTOR_PROGRESS.chapterList,
+      progress: DIRECTOR_PROGRESS.chapterList + (event.chapterProgress && event.chapterProgress.totalChapters > 0
+        ? (event.chapterProgress.completedChapters / event.chapterProgress.totalChapters) * (0.8 - DIRECTOR_PROGRESS.chapterList)
+        : 0),
     };
   }
   if (event.scope === "rebalance") {
@@ -154,21 +169,6 @@ async function persistStructuredOutlineVolumeSnapshot(input: {
   });
 }
 
-function buildChapterTitleNotice(input: {
-  volume: VolumePlanDocument["volumes"][number];
-  issue: string;
-}): DirectorTaskNotice {
-  return {
-    code: "CHAPTER_TITLE_DIVERSITY",
-    summary: input.issue,
-    action: {
-      type: "open_structured_outline",
-      label: "快速修复章节标题",
-      volumeId: input.volume.id,
-    },
-  };
-}
-
 export async function runDirectorStructuredOutlinePhase(input: {
   taskId: string;
   novelId: string;
@@ -199,6 +199,7 @@ export async function runDirectorStructuredOutlinePhase(input: {
       ? request.autoExecutionPlan
       : undefined,
   );
+  const fastStartGuidance = buildFastStartPlanningGuidance(request);
   const sortedVolumes = baseWorkspace.volumes
     .slice()
     .sort((left, right) => left.sortOrder - right.sortOrder);
@@ -214,6 +215,7 @@ export async function runDirectorStructuredOutlinePhase(input: {
   const initialRecoveryCursor = resolveStructuredOutlineRecoveryCursor({
     workspace: baseWorkspace,
     plan: detailPlan,
+    allowPartialChapterListReady: isDirectorAutoExecutionRunMode(normalizeDirectorRunMode(request.runMode)),
   });
   const runningResumeTarget = buildNovelEditResumeTarget({
     novelId,
@@ -222,12 +224,12 @@ export async function runDirectorStructuredOutlinePhase(input: {
     volumeId: initialRecoveryCursor.volumeId ?? firstVolume.id,
     chapterId: initialRecoveryCursor.chapterId,
   });
-  await dependencies.workflowService.bootstrapTask({
+  await new DirectorTaskStateWriter(dependencies.workflowService).initializeTask({
     workflowTaskId: taskId,
     novelId,
     lane: "auto_director",
     title: request.candidate.workingTitle,
-    seedPayload: callbacks.buildDirectorSeedPayload(request, novelId, {
+    directorState: callbacks.buildDirectorSeedPayload(request, novelId, {
       directorSession,
       resumeTarget: runningResumeTarget,
     }),
@@ -239,6 +241,7 @@ export async function runDirectorStructuredOutlinePhase(input: {
     const recoveryCursor = resolveStructuredOutlineRecoveryCursor({
       workspace,
       plan: detailPlan,
+      allowPartialChapterListReady: isDirectorAutoExecutionRunMode(normalizeDirectorRunMode(request.runMode)),
     });
     const cursorKey = buildStructuredOutlineCursorKey(recoveryCursor);
     if (cursorKey === previousCursorKey) {
@@ -264,6 +267,7 @@ export async function runDirectorStructuredOutlinePhase(input: {
           model: request.model,
           temperature: request.temperature,
           scope: "beat_sheet",
+          guidance: fastStartGuidance,
           targetVolumeId: targetVolume.id,
           draftWorkspace: workspace,
           taskId,
@@ -295,6 +299,10 @@ export async function runDirectorStructuredOutlinePhase(input: {
       if (!targetVolume) {
         throw new Error("自动导演恢复时缺少待拆章的目标卷。");
       }
+      if (!recoveryCursor.beatKey) {
+        throw new Error("自动导演恢复时缺少待生成章节的目标节奏段。");
+      }
+      const targetBeatKey = recoveryCursor.beatKey;
       workspace = await runDirectorTrackedStep({
         taskId,
         stage: "structured_outline",
@@ -307,8 +315,12 @@ export async function runDirectorStructuredOutlinePhase(input: {
           provider: request.provider,
           model: request.model,
           temperature: request.temperature,
+          writingLanguage: request.writingLanguage,
           scope: "chapter_list",
+          guidance: fastStartGuidance,
           targetVolumeId: targetVolume.id,
+          generationMode: "single_beat",
+          targetBeatKey,
           draftWorkspace: workspace,
           taskId,
           entrypoint: "auto_director",
@@ -326,6 +338,21 @@ export async function runDirectorStructuredOutlinePhase(input: {
           },
         }),
       });
+      const preparedVolume = workspace.volumes.find((item) => item.id === targetVolume.id);
+      const writingLanguage = await resolveNovelWritingLanguage({
+        novelId,
+        taskId,
+        writingLanguage: request.writingLanguage,
+      });
+      const titleDiversityIssue = preparedVolume
+        ? getChapterTitleDiversityIssue(
+          preparedVolume.chapters.map((chapter) => chapter.title),
+          writingLanguage,
+        )
+        : null;
+      if (titleDiversityIssue) {
+        throw new Error(titleDiversityIssue);
+      }
       workspace = await persistStructuredOutlineVolumeSnapshot({
         taskId,
         novelId,
@@ -335,26 +362,12 @@ export async function runDirectorStructuredOutlinePhase(input: {
         volumeId: targetVolume.id,
         dependencies,
       });
-      const preparedVolume = workspace.volumes.find((item) => item.id === targetVolume.id);
-      const titleDiversityIssue = preparedVolume
-        ? getChapterTitleDiversityIssue(preparedVolume.chapters.map((chapter) => chapter.title))
-        : null;
-      await dependencies.workflowService.markTaskRunning(taskId, {
+      await new DirectorTaskStateWriter(dependencies.workflowService).markRunning(taskId, {
         stage: "structured_outline",
         itemKey: "chapter_list",
-        itemLabel: titleDiversityIssue
-          ? `第 ${targetVolume.sortOrder} 卷章节列表已生成，但标题结构仍需分散`
-          : `第 ${targetVolume.sortOrder} 卷章节列表已生成`,
+        itemLabel: `第 ${targetVolume.sortOrder} 卷章节列表已生成`,
         progress: DIRECTOR_PROGRESS.chapterList,
         volumeId: targetVolume.id,
-        seedPayload: {
-          taskNotice: titleDiversityIssue
-            ? buildChapterTitleNotice({
-              volume: preparedVolume ?? targetVolume,
-              issue: titleDiversityIssue,
-            })
-            : null,
-        },
       });
       continue;
     }
@@ -442,13 +455,15 @@ export async function runDirectorStructuredOutlinePhase(input: {
   const preparedVolumeIds = resolveStructuredOutlineRecoveryCursor({
     workspace,
     plan: detailPlan,
+    allowPartialChapterListReady: isDirectorAutoExecutionRunMode(normalizeDirectorRunMode(request.runMode)),
   }).preparedVolumeIds;
   const maxPreparedChapterOrder = Math.max(
     0,
     ...flattenPreparedOutlineChapters(workspace).map((chapter) => chapter.chapterOrder),
   );
   const targetChapterRange = resolveDirectorAutoExecutionPlanChapterRange(detailPlan);
-  if (targetChapterRange && maxPreparedChapterOrder < targetChapterRange.endOrder) {
+  const allowIncrementalExecutionWindow = isDirectorAutoExecutionRunMode(normalizeDirectorRunMode(request.runMode));
+  if (targetChapterRange && maxPreparedChapterOrder < targetChapterRange.endOrder && !allowIncrementalExecutionWindow) {
     throw new Error(
       `当前已生成的章节规划最多只覆盖到第 ${maxPreparedChapterOrder} 章，不能直接自动执行${buildChapterOrderRangeLabel(targetChapterRange.startOrder, targetChapterRange.endOrder)}。`,
     );
@@ -495,24 +510,17 @@ export async function runDirectorStructuredOutlinePhase(input: {
     emitEvent: false,
     syncPayoffLedger: false,
   });
-  await dependencies.characterDynamicsService.rebuildDynamics(novelId, {
-    sourceType: "rebuild_projection",
-  }).catch((error) => {
-    console.warn(
-      `[director.structured_outline] event=character_dynamics_rebuild_failed taskId=${taskId} novelId=${novelId} error=${JSON.stringify(error instanceof Error ? error.message : String(error))}`,
-    );
-  });
-
   const syncCursor = resolveStructuredOutlineRecoveryCursor({
     workspace: persistedOutlineWorkspace,
     plan: detailPlan,
+    allowPartialChapterListReady: allowIncrementalExecutionWindow,
   });
   const selectedChapters = syncCursor.selectedChapters;
   if (selectedChapters.length === 0) {
     throw new Error("自动导演未能准备出可执行的章节范围。");
   }
   const selectedChapterOrders = selectedChapters.map((chapter) => chapter.chapterOrder).sort((left, right) => left - right);
-  if (targetChapterRange) {
+  if (targetChapterRange && !allowIncrementalExecutionWindow) {
     const missingOrders = findMissingSelectedChapterOrders(selectedChapterOrders, targetChapterRange);
     if (missingOrders.length > 0) {
       throw new Error(
@@ -589,6 +597,8 @@ export async function runDirectorStructuredOutlinePhase(input: {
     scopeLabel: autoExecutionScopeLabel,
     volumeTitle: detailPlan.mode === "volume" ? selectedChapters[0]?.volumeTitle ?? null : null,
     preparedVolumeIds,
+    beatChapterListReady: syncCursor.beatChapterListReady,
+    volumeChapterListComplete: syncCursor.volumeChapterListComplete,
   });
 
   const pausedSession = buildDirectorSessionState({
@@ -603,19 +613,22 @@ export async function runDirectorStructuredOutlinePhase(input: {
     volumeId: selectedChapters[0]?.volumeId ?? firstVolume.id,
     chapterId: selectedChapters[0]?.id ?? null,
   });
-  await dependencies.workflowService.recordCheckpoint(taskId, {
+  const directorTaskData = callbacks.buildDirectorSeedPayload(request, novelId, {
+    directorSession: pausedSession,
+    resumeTarget: chapterResumeTarget,
+    autoExecution: autoExecutionState,
+    startupPreparation: request.startupPreparation,
+  });
+  const stateWriter = new DirectorTaskStateWriter(dependencies.workflowService);
+  await stateWriter.updateDirectorRunStateFromTaskData(taskId, directorTaskData);
+  await stateWriter.persistCheckpoint(taskId, {
     stage: "chapter_execution",
-    checkpointType: "chapter_batch_ready",
-    checkpointSummary: `《${request.candidate.workingTitle.trim() || request.title?.trim() || "当前项目"}》已准备好${autoExecutionScopeLabel}的章节执行资源。`,
-    itemLabel: `${autoExecutionScopeLabel}已可进入章节执行`,
+    checkpointType: "production_experience_required",
+    checkpointSummary: `《${request.candidate.workingTitle.trim() || request.title?.trim() || "当前项目"}》已完成前期准备，请选择创作界面。`,
+    itemLabel: `${autoExecutionScopeLabel}已可开写，等待选择创作界面`,
     volumeId: selectedChapters[0]?.volumeId ?? firstVolume.id,
     chapterId: selectedChapters[0]?.id ?? null,
     progress: DIRECTOR_PROGRESS.chapterBatchReady,
-    seedPayload: callbacks.buildDirectorSeedPayload(request, novelId, {
-      directorSession: pausedSession,
-      resumeTarget: chapterResumeTarget,
-      autoExecution: autoExecutionState,
-    }),
   });
   logMemoryUsage({
     event: "done",
@@ -623,7 +636,7 @@ export async function runDirectorStructuredOutlinePhase(input: {
     taskId,
     novelId,
     stage: "structured_outline",
-    itemKey: "chapter_batch_ready",
+    itemKey: "production_experience_required",
     scope: autoExecutionScopeLabel,
     entrypoint: "auto_director",
     volumeCount: persistedOutlineWorkspace.volumes.length,

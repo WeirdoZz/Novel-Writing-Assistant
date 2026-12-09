@@ -1,3 +1,4 @@
+import { i18n as uiI18n, useTranslation } from "@/i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   getExternalStoreMessages,
@@ -138,7 +139,7 @@ async function requireCheckpointIdForBranch(
   if (checkpointId || parentMessages.length === 0) {
     return checkpointId;
   }
-  const message = "未能匹配到对应的历史检查点，当前消息无法生成新分支。";
+  const message = uiI18n.t("display.missingCheckpoint", {ns: "creativeHub"});
   toast.error(message);
   throw new Error(message);
 }
@@ -155,6 +156,7 @@ export function useCreativeHubRuntime({
   diagnostics,
   defaultRuntimeDetailsCollapsed,
 }: UseCreativeHubRuntimeOptions) {
+  useTranslation("creativeHub");
   const checkpointRef = useRef<string | null>(null);
   const streamSessionRef = useRef(0);
   const latestThreadIdRef = useRef(threadId);
@@ -163,8 +165,17 @@ export function useCreativeHubRuntime({
   const sendInFlightRef = useRef(false);
   const [isRunning, setIsRunning] = useState(false);
   const [runArtifacts, setRunArtifacts] = useState<CreativeHubRunArtifacts[]>([]);
-  const [threadStateLoaded, setThreadStateLoaded] = useState(false);
+  const [loadedThreadId, setLoadedThreadId] = useState("");
+  const [threadLoadFailure, setThreadLoadFailure] = useState<{
+    threadId: string;
+    message: string | null;
+  } | null>(null);
+  const [threadLoadRevision, setThreadLoadRevision] = useState(0);
   const isThreadReady = threadId.trim().length > 0;
+  const isCurrentThreadLoaded = isThreadReady && loadedThreadId === threadId;
+  const threadLoadError = threadLoadFailure?.threadId === threadId
+    ? threadLoadFailure.message ?? uiI18n.t("display.contentFailed", {ns: "creativeHub"})
+    : null;
 
   useEffect(() => {
     latestThreadIdRef.current = threadId;
@@ -189,7 +200,7 @@ export function useCreativeHubRuntime({
     () =>
       async function* streamCallback(messages, config) {
         if (!isThreadReady) {
-          throw new Error("创作中枢线程尚未初始化。");
+          throw new Error(uiI18n.t("display.threadNotReady", {ns: "creativeHub"}));
         }
         const streamSessionId = streamSessionRef.current;
         const streamThreadId = threadId;
@@ -208,6 +219,9 @@ export function useCreativeHubRuntime({
         );
 
         for await (const frame of streamGenerator) {
+          if (streamSessionId !== streamSessionRef.current || streamThreadId !== latestThreadIdRef.current) {
+            break;
+          }
           if (frame.event === "creative_hub/run_status" && frame.data.runId) {
             currentRunIdRef.current = frame.data.runId;
           }
@@ -227,9 +241,6 @@ export function useCreativeHubRuntime({
               turnSummary: existing?.turnSummary,
               debugEntries: [...(existing?.debugEntries ?? []), runArtifactEvent.entry].slice(-16),
             }));
-          }
-          if (streamSessionId !== streamSessionRef.current || streamThreadId !== latestThreadIdRef.current) {
-            break;
           }
           onEvent?.(frame);
           if (frame.event === "metadata" && typeof frame.data === "object" && frame.data && "checkpointId" in frame.data) {
@@ -275,24 +286,38 @@ export function useCreativeHubRuntime({
           onCheckpointChange?.(nextCheckpointId);
         }
       },
-      onError: async () => {
-        setInterrupt((prev) => prev);
+      onError: async (error) => {
+        const message = error && typeof error === "object" && "message" in error
+          && typeof error.message === "string" && error.message.trim()
+          ? error.message.trim()
+          : uiI18n.t("display.streamFailure", {ns: "creativeHub"});
+        toast.error(message);
       },
     },
   });
 
+  const currentInterrupt = isCurrentThreadLoaded ? interrupt : undefined;
+  const currentMessages = useMemo(
+    () => (isCurrentThreadLoaded ? messages : []),
+    [isCurrentThreadLoaded, messages],
+  );
+  const currentRunArtifacts = useMemo(
+    () => (isCurrentThreadLoaded ? runArtifacts : []),
+    [isCurrentThreadLoaded, runArtifacts],
+  );
+
   const inlineStateMessages = useMemo(
-    () => buildInlineStateMessages(interrupt?.value as CreativeHubInterrupt | undefined, diagnostics),
-    [diagnostics, interrupt?.value],
+    () => buildInlineStateMessages(currentInterrupt?.value as CreativeHubInterrupt | undefined, diagnostics),
+    [currentInterrupt?.value, diagnostics],
   );
   const runArtifactMessages = useMemo(
-    () => buildRunArtifactMessages(runArtifacts, defaultRuntimeDetailsCollapsed),
-    [defaultRuntimeDetailsCollapsed, runArtifacts],
+    () => buildRunArtifactMessages(currentRunArtifacts, defaultRuntimeDetailsCollapsed),
+    [currentRunArtifacts, defaultRuntimeDetailsCollapsed, uiI18n.resolvedLanguage],
   );
 
   const displayMessages = useMemo(
-    () => mergeDisplayMessages(messages, inlineStateMessages, runArtifactMessages),
-    [inlineStateMessages, messages, runArtifactMessages],
+    () => mergeDisplayMessages(currentMessages, inlineStateMessages, runArtifactMessages),
+    [currentMessages, inlineStateMessages, runArtifactMessages],
   );
 
   const threadMessages = useExternalMessageConverter({
@@ -302,14 +327,19 @@ export function useCreativeHubRuntime({
   });
   const baseThreadMessages = useExternalMessageConverter({
     callback: convertLangChainMessages,
-    messages,
+    messages: currentMessages,
     isRunning,
   });
   const threadMessagesRef = useRef(baseThreadMessages);
   threadMessagesRef.current = baseThreadMessages;
 
   const handleSend = async (nextMessages: LangChainMessage[], config: { checkpointId?: string | null; runConfig?: unknown }) => {
-    if (sendInFlightRef.current) {
+    if (sendInFlightRef.current || !isCurrentThreadLoaded) {
+      return;
+    }
+    const sendSessionId = streamSessionRef.current;
+    const sendThreadId = threadId;
+    if (sendThreadId !== latestThreadIdRef.current) {
       return;
     }
     try {
@@ -323,9 +353,11 @@ export function useCreativeHubRuntime({
         ...(config.runConfig ? { runConfig: config.runConfig } : {}),
       });
     } finally {
-      sendInFlightRef.current = false;
-      setIsRunning(false);
-      onRefreshState?.();
+      if (sendSessionId === streamSessionRef.current && sendThreadId === latestThreadIdRef.current) {
+        sendInFlightRef.current = false;
+        setIsRunning(false);
+        onRefreshState?.();
+      }
     }
   };
 
@@ -349,7 +381,7 @@ export function useCreativeHubRuntime({
       return handleSend([
         {
           type: "human",
-              content: getMessageContent(msg) as any,
+          content: getMessageContent(msg) as any,
         },
       ], {
         runConfig: msg.runConfig,
@@ -357,8 +389,12 @@ export function useCreativeHubRuntime({
     },
     onEdit: getCheckpointId
       ? async (msg) => {
+        const branchSessionId = streamSessionRef.current;
         const truncated = truncateLangChainMessages(threadMessagesRef.current, msg.parentId);
         const checkpointId = await requireCheckpointIdForBranch(threadId, truncated, getCheckpointId);
+        if (branchSessionId !== streamSessionRef.current || threadId !== latestThreadIdRef.current) {
+          return;
+        }
         setMessages(truncated);
         setInterrupt(undefined);
         setRunArtifacts([]);
@@ -376,8 +412,12 @@ export function useCreativeHubRuntime({
       : undefined,
     onReload: getCheckpointId
       ? async (parentId, config) => {
+        const branchSessionId = streamSessionRef.current;
         const truncated = truncateLangChainMessages(threadMessagesRef.current, parentId);
         const checkpointId = await requireCheckpointIdForBranch(threadId, truncated, getCheckpointId);
+        if (branchSessionId !== streamSessionRef.current || threadId !== latestThreadIdRef.current) {
+          return;
+        }
         setMessages(truncated);
         setInterrupt(undefined);
         setRunArtifacts([]);
@@ -395,7 +435,7 @@ export function useCreativeHubRuntime({
     },
     extras: {
       creativeHub: true,
-      interrupt,
+      interrupt: currentInterrupt,
       messageMetadata,
     },
   });
@@ -417,48 +457,73 @@ export function useCreativeHubRuntime({
       setInterrupt(undefined);
       setIsRunning(false);
       setRunArtifacts([]);
-      setThreadStateLoaded(false);
+      setLoadedThreadId("");
+      setThreadLoadFailure(null);
       currentRunIdRef.current = null;
       debugEntrySeqRef.current = 0;
       return () => {
         disposed = true;
       };
     }
+    checkpointRef.current = null;
+    setMessages([]);
     setInterrupt(undefined);
     setRunArtifacts([]);
-    setThreadStateLoaded(false);
+    setLoadedThreadId("");
+    setThreadLoadFailure(null);
     currentRunIdRef.current = null;
     debugEntrySeqRef.current = 0;
-    void loadThread(threadId).then((state) => {
-      if (disposed) return;
-      checkpointRef.current = state.checkpointId ?? null;
-      onCheckpointChange?.(state.checkpointId ?? null);
-      setMessages(state.messages);
-      setInterrupt(toLangGraphInterrupt(state.interrupts?.[0] ?? null));
-      setRunArtifacts(state.latestTurnSummary ? [{
-        runId: state.latestTurnSummary.runId,
-        turnSummary: state.latestTurnSummary,
-        debugEntries: [],
-      }] : []);
-      setThreadStateLoaded(true);
-      currentRunIdRef.current = state.latestTurnSummary?.runId ?? null;
-    });
+    void loadThread(threadId)
+      .then((state) => {
+        if (disposed) return;
+        checkpointRef.current = state.checkpointId ?? null;
+        onCheckpointChange?.(state.checkpointId ?? null);
+        setMessages(state.messages);
+        setInterrupt(toLangGraphInterrupt(state.interrupts?.[0] ?? null));
+        setRunArtifacts(state.latestTurnSummary ? [{
+          runId: state.latestTurnSummary.runId,
+          turnSummary: state.latestTurnSummary,
+          debugEntries: [],
+        }] : []);
+        setLoadedThreadId(threadId);
+        setThreadLoadFailure(null);
+        currentRunIdRef.current = state.latestTurnSummary?.runId ?? null;
+      })
+      .catch((error: unknown) => {
+        if (disposed) return;
+        setMessages([]);
+        setInterrupt(undefined);
+        setRunArtifacts([]);
+        setLoadedThreadId("");
+        setThreadLoadFailure({
+          threadId,
+          message: error instanceof Error && error.message.trim()
+            ? error.message.trim()
+            : null,
+        });
+      });
     return () => {
       disposed = true;
     };
-  }, [isThreadReady, loadThread, onCheckpointChange, setInterrupt, setMessages, threadId]);
+  }, [isThreadReady, loadThread, onCheckpointChange, setInterrupt, setMessages, threadId, threadLoadRevision]);
 
   return {
     runtime,
-    interrupt: interrupt?.value as CreativeHubInterrupt | undefined,
-    checkpointId: checkpointRef.current,
+    interrupt: currentInterrupt?.value as CreativeHubInterrupt | undefined,
+    checkpointId: isCurrentThreadLoaded ? checkpointRef.current : null,
     messageMetadata,
     isRunning,
+    isThreadLoading: isThreadReady && !isCurrentThreadLoaded && !threadLoadError,
+    threadLoadError,
+    retryThreadLoad: () => {
+      setThreadLoadFailure(null);
+      setThreadLoadRevision((value) => value + 1);
+    },
     setInterrupt,
-    messages,
+    messages: currentMessages,
     sendPrompt,
-    latestTurnSummary: threadStateLoaded
-      ? (runArtifacts[runArtifacts.length - 1]?.turnSummary ?? null) as CreativeHubTurnSummary | null
+    latestTurnSummary: isCurrentThreadLoaded
+      ? (currentRunArtifacts[currentRunArtifacts.length - 1]?.turnSummary ?? null) as CreativeHubTurnSummary | null
       : undefined,
   };
 }

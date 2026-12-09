@@ -1,3 +1,4 @@
+import { DirectorTaskStateWriter } from "./state";
 import { buildStyleIntentSummary } from "@ai-novel/shared/types/styleEngine";
 import { AppError } from "../../../middleware/errorHandler";
 import {
@@ -28,6 +29,7 @@ import type {
   DirectorTakeoverReadinessResponse,
   DirectorTakeoverRequest,
   DirectorTakeoverResponse,
+  DirectorStepCalibrationRequest,
 } from "@ai-novel/shared/types/novelDirector";
 import { isFullBookAutopilotRunMode } from "@ai-novel/shared/types/novelDirector";
 import { BookContractService } from "../BookContractService";
@@ -51,6 +53,7 @@ import {
   isTakeoverStructuredOutlineReadyForValidation,
 } from "./runtime/novelDirectorTakeover";
 import { NovelDirectorAutoExecutionRuntime } from "./automation/novelDirectorAutoExecutionRuntime";
+import { directorResourceConfirmationService } from "./automation/resources";
 import {
   loadDirectorTakeoverState,
 } from "./runtime/novelDirectorTakeoverRuntime";
@@ -89,6 +92,20 @@ import { NovelDirectorChapterTitleRepairRuntime } from "./phases/novelDirectorCh
 import { NovelDirectorContinueRuntime } from "./runtime/novelDirectorContinueRuntime";
 import { prisma } from "../../../db/prisma";
 import { loadPersistentDirectorRuntimeProjection } from "./projections/novelDirectorRuntimeProjection";
+import { qualityDebtSettingsService } from "../../settings/QualityDebtSettingsService";
+import { pendingReviewAutoPromotionService } from "../state/PendingReviewAutoPromotionService";
+import { DirectorStateReader, toDirectorTaskDataView } from "./state/DirectorStateReader";
+import { getDirectorInputFromSeedPayload } from "./runtime/novelDirectorHelpers";
+import {
+  directorWorkflowStepModuleRegistry,
+} from "./workflowStepRuntime/directorWorkflowStepModules";
+import {
+  inspectWorkflowStepFacts,
+  isExecutableWorkflowStepModule,
+} from "./workflowStepRuntime/WorkflowStepModule";
+import type { DirectorWorkflowSeedPayload } from "./runtime/novelDirectorHelpers";
+import { DIRECTOR_ISSUE_GOVERNANCE_VERSION } from "@ai-novel/shared/types/directorIssue";
+import { directorIssuePolicyService } from "./issues";
 
 function isWorkflowTaskCancelledError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
@@ -138,6 +155,10 @@ export class NovelDirectorService {
     },
     replanNovel: (novelId, input) => this.novelService.replanNovel(novelId, input),
     resolveStateProposals: (input) => directorStateProposalResolutionService.resolvePendingProposals(input),
+    autoConfirmPendingCandidates: (novelId) => this.characterDynamicsService.autoConfirmPendingCandidates(novelId),
+    confirmChapterResources: (input) => directorResourceConfirmationService.confirmCompletedChapterResources(input),
+    isPendingReviewAutoPromotionEnabled: () => qualityDebtSettingsService.isAutoPromotionEnabled(),
+    autoPromotePendingReviewProposals: (input) => this.autoPromotePendingReviewProposals(input),
   });
   private readonly directorRuntimeOrchestrator = new NovelDirectorRuntimeOrchestrator({
     directorRuntime: this.directorRuntime,
@@ -180,7 +201,6 @@ export class NovelDirectorService {
     workflowService: this.workflowService,
     volumeService: this.volumeService,
     buildDirectorSeedPayload: (directorInput, novelId, extra) => buildDirectorWorkflowSeedPayload(directorInput, novelId, extra),
-    assertHighMemoryStartAllowed: (payload) => this.assertHighMemoryDirectorStartAllowed(payload),
     scheduleBackgroundRun: (taskId, runner) => this.scheduleBackgroundRun(taskId, runner),
   });
   private readonly continueRuntime = new NovelDirectorContinueRuntime({
@@ -193,6 +213,7 @@ export class NovelDirectorService {
     candidateRuntime: this.candidateRuntime,
     autoExecutionRuntime: this.autoExecutionRuntime,
     pipelineRuntime: this.directorPipelineRuntime,
+    replanNovel: (novelId, input) => this.novelService.replanNovel(novelId, input),
     continueCandidateStageTask: (taskId, payload) => this.continueCandidateStageTask(taskId, payload),
     resolveAssetFirstRecovery: (payload) => this.resolveAssetFirstRecovery(payload),
     runDirectorPipeline: (payload) => this.runDirectorPipeline(payload),
@@ -203,6 +224,21 @@ export class NovelDirectorService {
   });
 
   constructor(_options?: Record<string, never>) {}
+
+  private async autoPromotePendingReviewProposals(input: {
+    novelId: string;
+    taskId: string;
+  }): Promise<void> {
+    const settings = await qualityDebtSettingsService.getAutoPromotionSettings();
+    if (!settings.enabled || !settings.baselineAt) {
+      return;
+    }
+    await pendingReviewAutoPromotionService.apply(input.novelId, {
+      since: settings.baselineAt,
+      dryRun: false,
+      taskId: input.taskId,
+    });
+  }
 
   private async assertHighMemoryDirectorStartAllowed(input: {
     taskId: string;
@@ -234,7 +270,7 @@ export class NovelDirectorService {
         return;
       }
       const message = error instanceof Error ? error.message : "自动导演后台任务执行失败。";
-      await this.workflowService.markTaskFailed(taskId, message);
+      await new DirectorTaskStateWriter(this.workflowService).markFailed(taskId, message);
       console.error(`[director.background] task failed taskId=${taskId}`, error);
     } finally {
       await releaseHighMemoryDirectorReservations(taskId);
@@ -378,6 +414,7 @@ export class NovelDirectorService {
     continuationMode?: DirectorContinuationMode;
     batchAlreadyStartedCount?: number;
     forceResume?: boolean;
+    acceptManualChanges?: boolean;
   }): Promise<void> {
     return this.continueRuntime.continueTask(taskId, input);
   }
@@ -386,6 +423,7 @@ export class NovelDirectorService {
     continuationMode?: DirectorContinuationMode;
     batchAlreadyStartedCount?: number;
     forceResume?: boolean;
+    acceptManualChanges?: boolean;
   }): Promise<void> {
     return this.continueRuntime.continueTask(taskId, input);
   }
@@ -427,8 +465,8 @@ export class NovelDirectorService {
       getStoryMacroPlan: (targetNovelId) => this.storyMacroService.getPlan(targetNovelId),
       getDirectorAssetSnapshot: (targetNovelId) => this.getDirectorAssetSnapshot(targetNovelId),
       getVolumeWorkspace: (targetNovelId) => this.volumeService.getVolumes(targetNovelId),
-      findActiveAutoDirectorTask: (targetNovelId) => this.workflowService.findActiveTaskByNovelAndLane(targetNovelId, "auto_director"),
-      findLatestAutoDirectorTask: (targetNovelId) => this.workflowService.findLatestVisibleTaskByNovelId(targetNovelId, "auto_director"),
+      findActiveAutoDirectorTask: (targetNovelId) => this.workflowService.findActiveDirectorTask(targetNovelId),
+      findLatestAutoDirectorTask: (targetNovelId) => this.workflowService.resolveCurrentDirectorTask(targetNovelId),
     });
     return buildDirectorTakeoverReadiness({
       novel: takeoverState.novel,
@@ -467,6 +505,86 @@ export class NovelDirectorService {
       includeAiInterpretation: input?.includeAiInterpretation,
       llm: input?.llm,
     });
+  }
+
+  async calibrateStep(taskId: string, input: DirectorStepCalibrationRequest): Promise<unknown> {
+    const task = await this.workflowService.getTaskById(taskId);
+    if (!task?.novelId) {
+      throw new AppError("步骤校准需要关联到小说导演任务。", 404);
+    }
+    const module = directorWorkflowStepModuleRegistry.maybeGet(input.stepId.trim());
+    if (!module || !isExecutableWorkflowStepModule(module)) {
+      throw new AppError(`不支持校准导演步骤：${input.stepId}`, 400);
+    }
+    const context = {
+      taskId,
+      novelId: task.novelId,
+      targetType: module.targetType,
+      targetId: input.targetId?.trim() || task.novelId,
+    };
+    if (input.action === "validate") {
+      return {
+        action: input.action,
+        stepId: module.id,
+        inspection: await inspectWorkflowStepFacts(module, context),
+      };
+    }
+
+    const storedState = await new DirectorStateReader().readTaskStateById(task.id);
+    const directorTaskData = (storedState ? toDirectorTaskDataView(storedState) : {}) as DirectorWorkflowSeedPayload;
+    const directorInput = getDirectorInputFromSeedPayload(directorTaskData);
+    if (!directorInput) {
+      throw new AppError("当前导演任务缺少可复用的生成输入，请从项目接管入口继续。", 409);
+    }
+    const instruction = input.instruction?.trim() || null;
+    if (input.action === "regenerate") {
+      await this.novelService.createNovelSnapshot(
+        task.novelId,
+        "before_pipeline",
+        `before-step-calibration-${module.id}-${Date.now()}`,
+      );
+    }
+    const stateWriter = new DirectorTaskStateWriter(this.workflowService);
+    await stateWriter.updateDirectorRunState(taskId, {
+      stepCalibration: {
+        action: input.action,
+        stepId: module.id,
+        instruction,
+        updatedAt: new Date().toISOString(),
+      },
+    });
+    await this.directorRuntimeOrchestrator.runStepModule({
+      module,
+      taskId,
+      novelId: task.novelId,
+      targetId: input.targetId?.trim() || task.novelId,
+      approveCurrentGate: false,
+      approveAutoExecutionScope: false,
+      reuseCompletedStep: false,
+    });
+    await stateWriter.updateDirectorRunState(taskId, {
+      stepReview: {
+        stepId: module.id,
+        nodeKey: module.nodeKey,
+        label: module.label,
+        targetType: module.targetType,
+        targetId: input.targetId?.trim() || task.novelId,
+        completedAt: new Date().toISOString(),
+      },
+    });
+    await stateWriter.markWaitingCheckpoint(taskId, {
+      stage: "auto_director",
+      itemKey: module.id,
+      itemLabel: `${module.label}已校准，请检查后继续`,
+      checkpointType: "step_review_required",
+      checkpointSummary: `${module.label}已完成${input.action === "improve" ? "完善" : "重新生成"}。请确认当前内容后再继续导演。`,
+    });
+    return {
+      action: input.action,
+      stepId: module.id,
+      instruction,
+      status: "waiting_review",
+    };
   }
 
   async getRuntimeSnapshot(taskId: string): Promise<DirectorRuntimeSnapshot | null> {
@@ -510,18 +628,14 @@ export class NovelDirectorService {
       getDirectorAssetSnapshot: (targetNovelId) => this.getDirectorAssetSnapshot(targetNovelId),
       getVolumeWorkspace: (targetNovelId) => this.volumeService.getVolumes(targetNovelId),
       findActiveAutoDirectorTask: async (targetNovelId) => {
-        if (!commandTaskId) {
-          return this.workflowService.findActiveTaskByNovelAndLane(targetNovelId, "auto_director");
-        }
-        const rows = await this.workflowService.listVisibleTasksByNovelAndLane(targetNovelId, "auto_director");
-        return rows.find((row) => row.id !== commandTaskId && ["queued", "running", "waiting_approval"].includes(row.status)) ?? null;
+        const currentTask = await this.workflowService.findActiveDirectorTask(targetNovelId);
+        return currentTask?.id !== commandTaskId ? currentTask : null;
       },
       findLatestAutoDirectorTask: async (targetNovelId) => {
-        if (!commandTaskId) {
-          return this.workflowService.findLatestVisibleTaskByNovelId(targetNovelId, "auto_director");
-        }
-        const rows = await this.workflowService.listVisibleTasksByNovelAndLane(targetNovelId, "auto_director");
-        return rows.find((row) => row.id !== commandTaskId) ?? null;
+        const latestTask = commandTaskId
+          ? await this.workflowService.resolvePreviousDirectorTask(targetNovelId, commandTaskId)
+          : await this.workflowService.resolveCurrentDirectorTask(targetNovelId);
+        return latestTask?.id !== commandTaskId ? latestTask : null;
       },
     });
     const takeoverStrategy = input.strategy ?? (input.startPhase ? "restart_current_step" : "continue_existing");
@@ -555,6 +669,7 @@ export class NovelDirectorService {
       bookContract: takeoverState.bookContract,
       runMode: input.runMode,
     });
+    const { effectivePolicy: issuePolicy, source: issuePolicySource } = await directorIssuePolicyService.getNovelPolicy(input.novelId);
     const directorInput = applyDirectorRunModeContract(await this.enrichDirectorStyleContext({
       ...takeoverDirectorInput,
       styleProfileId: input.styleProfileId ?? takeoverDirectorInput.styleProfileId,
@@ -564,6 +679,9 @@ export class NovelDirectorService {
       provider: input.provider ?? takeoverDirectorInput.provider,
       model: input.model?.trim() || takeoverDirectorInput.model,
       temperature: typeof input.temperature === "number" ? input.temperature : takeoverDirectorInput.temperature,
+      issueGovernanceVersion: DIRECTOR_ISSUE_GOVERNANCE_VERSION,
+      issuePolicy,
+      issuePolicySource,
     }));
     const isFullBookAutopilot = isFullBookAutopilotRunMode(directorInput.runMode);
     if (typeof input.postGenerationStyleReviewEnabled === "boolean") {
@@ -701,7 +819,13 @@ export class NovelDirectorService {
   }
 
   async confirmCandidate(input: DirectorConfirmRequest): Promise<DirectorConfirmApiResponse> {
-    return this.confirmRuntime.confirmCandidate(input);
+    const issuePolicy = await directorIssuePolicyService.getGlobalPolicy();
+    return this.confirmRuntime.confirmCandidate({
+      ...input,
+      issueGovernanceVersion: DIRECTOR_ISSUE_GOVERNANCE_VERSION,
+      issuePolicy,
+      issuePolicySource: "global",
+    });
   }
 
 }

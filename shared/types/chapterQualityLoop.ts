@@ -1,5 +1,5 @@
 import type { ChapterRuntimePackage } from "./chapterRuntime.js";
-import type { QualityScore, ReviewIssue } from "./novel.js";
+import type { QualityScore, ReplanRecommendation, ReviewIssue } from "./novel.js";
 import type {
   ChapterExecutionMissingObligation,
   ChapterFailureClassification,
@@ -9,21 +9,30 @@ export const CHAPTER_QUALITY_LOOP_ARTIFACT_TYPES = [
   "chapter_retention_contract",
   "continuity_state",
   "rolling_window_review",
+  "prose_quality",
 ] as const;
 
 export type ChapterQualityLoopArtifactType = typeof CHAPTER_QUALITY_LOOP_ARTIFACT_TYPES[number];
 export type ChapterQualityLoopSignalStatus = "valid" | "risk" | "invalid" | "missing";
 export type ChapterQualityLoopAction = "continue" | "patch_repair" | "replan" | "manual_gate";
-export type ChapterQualityLoopBudgetAction = "patch_repair" | "rewrite_chapter" | "replan_window" | "hard_stop";
 export type ChapterQualityLoopRiskClassification = "none" | "blocking" | "non_blocking_quality_debt";
+export type ChapterQualityDebtSource = "manual_review" | "pipeline_review" | "repair_recheck";
 
-export interface ChapterQualityLoopBudget {
-  signature: string;
-  attempt: number;
-  maxAttempts: number;
-  nextAction: ChapterQualityLoopBudgetAction;
-  exhausted: boolean;
+/** Display metadata stays optional; raw reasons and quality decisions remain authoritative. */
+export const CHAPTER_QUALITY_DEBT_UI_MESSAGES = {
+  reviewUnavailable: {key:"chapterQuality:reviewUnavailable"},
+  styleReviewUnavailable: {key:"chapterQuality:styleReviewUnavailable"},
+  localQualityItems: {key:"chapterQuality:localQualityItems"},
+} as const;
+
+export interface ChapterQualityDebtDetails {
+  source: ChapterQualityDebtSource | null;
+  evaluatedAt: string | null;
+  repairAttemptsUsed: number | null;
+  repairAttemptsAllowed: 0 | 1;
   reason: string;
+  reasonUiMessage?: import("./api.js").UiMessage;
+  issueCodes: string[];
 }
 
 export interface ChapterQualityLoopSignal {
@@ -44,7 +53,6 @@ export interface ChapterQualityLoopAssessment {
   pauseReason?: string | null;
   rootCauseCode?: ChapterFailureClassification["code"] | null;
   blockingObligations?: ChapterExecutionMissingObligation[];
-  budget?: ChapterQualityLoopBudget | null;
   signals: ChapterQualityLoopSignal[];
 }
 
@@ -82,11 +90,14 @@ export function classifyChapterQualityLoopRisk(
   ) {
     return "blocking";
   }
-  if (recommendedAction === "manual_gate") {
-    return "blocking";
-  }
+  // A chapter can carry local quality debt while the autopilot is explicitly
+  // allowed to continue. The terminal action is the authoritative workflow
+  // decision; do not re-promote the stored recommendation to a global block.
   if (qualityLoop.terminalAction === "defer_and_continue") {
     return "non_blocking_quality_debt";
+  }
+  if (recommendedAction === "manual_gate") {
+    return "blocking";
   }
   if (hasBlockingObligations(qualityLoop.blockingObligations)) {
     return "blocking";
@@ -106,6 +117,83 @@ export function classifyChapterQualityLoopRiskFlags(
   return classifyChapterQualityLoopRisk(parseRiskFlagsObject(riskFlags)?.qualityLoop);
 }
 
+function readQualityDebtSource(value: unknown): ChapterQualityDebtSource | null {
+  return value === "manual_review" || value === "pipeline_review" || value === "repair_recheck"
+    ? value
+    : null;
+}
+
+function readStringList(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.flatMap((item) => typeof item === "string" && item.trim() ? [item.trim()] : []);
+}
+
+/**
+ * 从章节唯一持久化来源 riskFlags.qualityLoop 读取仍待回收的质量债。
+ * 历史记录没有归因字段时保留 null，避免用修复日志猜测次数。
+ */
+export function readChapterQualityDebtDetails(
+  riskFlags: string | null | undefined,
+): ChapterQualityDebtDetails | null {
+  const qualityLoop = parseRiskFlagsObject(riskFlags)?.qualityLoop;
+  if (!isRecord(qualityLoop) || classifyChapterQualityLoopRisk(qualityLoop) !== "non_blocking_quality_debt") {
+    return null;
+  }
+
+  const attribution = isRecord(qualityLoop.qualityDebtAttribution)
+    ? qualityLoop.qualityDebtAttribution
+    : null;
+  const repairAttemptsUsed = typeof attribution?.repairAttemptsUsed === "number"
+    && Number.isFinite(attribution.repairAttemptsUsed)
+    && attribution.repairAttemptsUsed >= 0
+    ? Math.trunc(attribution.repairAttemptsUsed)
+    : null;
+  const repairAttemptsAllowed = typeof attribution?.repairAttemptsAllowed === "number"
+    && Number.isFinite(attribution.repairAttemptsAllowed)
+    && attribution.repairAttemptsAllowed >= 0
+    ? Math.min(1, Math.trunc(attribution.repairAttemptsAllowed)) as 0 | 1
+    : 1;
+  const signals = Array.isArray(qualityLoop.signals)
+    ? qualityLoop.signals.filter(isRecord)
+    : [];
+  const failedSignals = signals.filter((signal) => signal.status !== "valid");
+  const secondFailureCodes = readStringList(attribution?.secondFailureIssueCodes);
+  const firstFailureCodes = readStringList(attribution?.firstFailureIssueCodes);
+  const signalIssueCodes = failedSignals.flatMap((signal) => readStringList(signal.issueCodes));
+  const issueCodes = Array.from(new Set([
+    ...(secondFailureCodes.length > 0 ? secondFailureCodes : firstFailureCodes),
+    ...signalIssueCodes,
+  ]));
+  const signalReason = failedSignals
+    .map((signal) => typeof signal.reason === "string" ? signal.reason.trim() : "")
+    .find(Boolean);
+  const pauseReason = typeof qualityLoop.pauseReason === "string" ? qualityLoop.pauseReason.trim() : "";
+
+  return {
+    source: readQualityDebtSource(qualityLoop.source),
+    evaluatedAt: typeof qualityLoop.evaluatedAt === "string" && qualityLoop.evaluatedAt.trim()
+      ? qualityLoop.evaluatedAt.trim()
+      : null,
+    repairAttemptsUsed,
+    repairAttemptsAllowed,
+    reason: issueCodes.includes("acceptance_gate_unavailable")
+      ? "本章审校未完成，不能据此判断质量通过；正文已保留，需重新检查。"
+      : issueCodes.includes("style_review_unavailable")
+        ? "剧情检查结果已保留，写法检查未完成，需重新检查写法。"
+        : signalReason || pauseReason || "本章保留了需要进一步优化的局部质量项。",
+    ...(issueCodes.includes("acceptance_gate_unavailable")
+      ? {reasonUiMessage:CHAPTER_QUALITY_DEBT_UI_MESSAGES.reviewUnavailable}
+      : issueCodes.includes("style_review_unavailable")
+        ? {reasonUiMessage:CHAPTER_QUALITY_DEBT_UI_MESSAGES.styleReviewUnavailable}
+        : !signalReason && !pauseReason
+          ? {reasonUiMessage:CHAPTER_QUALITY_DEBT_UI_MESSAGES.localQualityItems}
+          : {}),
+    issueCodes,
+  };
+}
+
 export function hasContinuableChapterQualityLoopRiskFlags(riskFlags: string | null | undefined): boolean {
   const parsed = parseRiskFlagsObject(riskFlags);
   const qualityLoop = parsed?.qualityLoop;
@@ -121,14 +209,24 @@ export function hasContinuableChapterQualityLoopRiskFlags(riskFlags: string | nu
     );
 }
 
+/**
+ * 标识必须先调整章节窗口的结构性问题。该判断只消费已落库的结构化质量闭环结果，
+ * 供任务投影与阅读入口区分“待优化”与“等待重规划”。
+ */
+export function hasChapterQualityLoopReplanRequiredRiskFlags(riskFlags: string | null | undefined): boolean {
+  const qualityLoop = parseRiskFlagsObject(riskFlags)?.qualityLoop;
+  return isRecord(qualityLoop)
+    && (qualityLoop.rootCauseCode === "replan_required" || qualityLoop.recommendedAction === "replan");
+}
+
 export interface ChapterQualityLoopAssessmentInput {
   chapterId: string;
   chapterOrder?: number | null;
   score: QualityScore;
   issues: ReviewIssue[];
   runtimePackage?: ChapterRuntimePackage | null;
+  replanRecommendation?: ReplanRecommendation | null;
   evaluatedAt?: string | Date;
-  previousRepairHistory?: string | null;
 }
 
 const SEVERITY_RANK: Record<ReviewIssue["severity"], number> = {
@@ -148,84 +246,6 @@ function normalizeEvaluatedAt(value: string | Date | undefined): string {
 function issueCode(issue: ReviewIssue, index: number): string {
   const evidence = issue.evidence.trim().slice(0, 24);
   return `${issue.category}:${issue.severity}:${evidence || index + 1}`;
-}
-
-function stableHash(input: string): string {
-  let hash = 5381;
-  for (let index = 0; index < input.length; index += 1) {
-    hash = ((hash << 5) + hash + input.charCodeAt(index)) >>> 0;
-  }
-  return hash.toString(36);
-}
-
-function normalizeSignaturePart(value: string): string {
-  return value
-    .trim()
-    .toLowerCase()
-    .replace(/\s+/g, " ")
-    .slice(0, 180);
-}
-
-function buildLoopSignature(action: ChapterQualityLoopAction, signals: ChapterQualityLoopSignal[]): string {
-  const failedSignals = signals.filter((signal) => signal.status !== "valid");
-  const signatureSignals = failedSignals.length > 0 ? failedSignals : signals;
-  const signatureSource = [
-    action,
-    ...signatureSignals.map((signal) => [
-      signal.artifactType,
-      signal.status,
-      normalizeSignaturePart(signal.reason),
-      signal.issueCodes.map(normalizeSignaturePart).sort().slice(0, 6).join("|"),
-    ].join(":")),
-  ].join("||");
-  return `ql:${stableHash(signatureSource)}`;
-}
-
-function countPreviousLoopAttempts(previousRepairHistory: string | null | undefined, signature: string): number {
-  if (!previousRepairHistory?.trim()) {
-    return 0;
-  }
-  return previousRepairHistory
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.includes(`signature=${signature}`))
-    .length;
-}
-
-function resolveBudgetAction(attempt: number): ChapterQualityLoopBudgetAction {
-  if (attempt <= 1) {
-    return "patch_repair";
-  }
-  if (attempt === 2) {
-    return "rewrite_chapter";
-  }
-  if (attempt === 3) {
-    return "replan_window";
-  }
-  return "hard_stop";
-}
-
-function buildLoopBudget(input: {
-  recommendedAction: ChapterQualityLoopAction;
-  signals: ChapterQualityLoopSignal[];
-  previousRepairHistory?: string | null;
-}): ChapterQualityLoopBudget | null {
-  if (input.recommendedAction === "continue") {
-    return null;
-  }
-  const signature = buildLoopSignature(input.recommendedAction, input.signals);
-  const attempt = countPreviousLoopAttempts(input.previousRepairHistory, signature) + 1;
-  const nextAction = resolveBudgetAction(attempt);
-  return {
-    signature,
-    attempt,
-    maxAttempts: 3,
-    nextAction,
-    exhausted: nextAction === "hard_stop",
-    reason: nextAction === "hard_stop"
-      ? "quality loop budget exhausted for the same failure signature"
-      : "quality loop budget selected the next escalation step",
-  };
 }
 
 function maxSeverity(issues: ReviewIssue[]): number {
@@ -320,9 +340,42 @@ function buildContinuitySignal(input: ChapterQualityLoopAssessmentInput): Chapte
   };
 }
 
+function buildProseQualitySignal(input: ChapterQualityLoopAssessmentInput): ChapterQualityLoopSignal {
+  const proseIssues = input.runtimePackage?.audit.openIssues.filter((issue) => (
+    typeof issue.code === "string" && issue.code.startsWith("prose_")
+  )) ?? [];
+  if (proseIssues.length === 0) {
+    return {
+      artifactType: "prose_quality",
+      status: "valid",
+      reason: "正文自然度/退化检测未发现需要处理的问题。",
+      issueCodes: [],
+    };
+  }
+
+  const worstSeverity = proseIssues.reduce((max, issue) => {
+    const rank = SEVERITY_RANK[issue.severity] ?? 0;
+    return Math.max(max, rank);
+  }, 0);
+  const status: ChapterQualityLoopSignalStatus = worstSeverity >= SEVERITY_RANK.high
+    ? "risk"
+    : "valid";
+
+  return {
+    artifactType: "prose_quality",
+    status,
+    reason: status === "valid"
+      ? "正文存在自然度或节奏提示，可作为后续局部优化参考。"
+      : "正文存在明显 AI 句式、退化或工程词泄漏，需要优先做本章局部修复。",
+    issueCodes: proseIssues.map((issue) => issue.code).slice(0, 8),
+  };
+}
+
 function buildRollingWindowSignal(input: ChapterQualityLoopAssessmentInput): ChapterQualityLoopSignal {
-  const replanRecommendation = input.runtimePackage?.replanRecommendation ?? null;
-  if (replanRecommendation?.recommended && replanRecommendation.action === "stop_for_replan") {
+  const replanRecommendation = input.runtimePackage?.replanRecommendation
+    ?? input.replanRecommendation
+    ?? null;
+  if (replanRecommendation?.recommended && replanRecommendation.scope === "global_book") {
     return {
       artifactType: "rolling_window_review",
       status: "invalid",
@@ -364,6 +417,7 @@ export function buildChapterQualityLoopAssessment(
   const signals = [
     buildRetentionSignal(input),
     buildContinuitySignal(input),
+    buildProseQualitySignal(input),
     buildRollingWindowSignal(input),
   ];
   const overallStatus = signals.reduce<ChapterQualityLoopSignalStatus>(
@@ -371,26 +425,17 @@ export function buildChapterQualityLoopAssessment(
     "valid",
   );
   const recommendedAction = resolveAction(overallStatus, signals);
-  const budget = buildLoopBudget({
-    recommendedAction,
-    signals,
-    previousRepairHistory: input.previousRepairHistory,
-  });
-  const effectiveAction = budget?.nextAction === "hard_stop" ? "manual_gate" : recommendedAction;
   return {
     chapterId: input.chapterId,
     chapterOrder: input.chapterOrder ?? input.runtimePackage?.context.chapter.order ?? null,
     evaluatedAt: normalizeEvaluatedAt(input.evaluatedAt),
     overallStatus,
-    recommendedAction: effectiveAction,
-    patchFirstRequired: budget?.nextAction === "patch_repair" || effectiveAction === "patch_repair",
-    recheckRequired: effectiveAction !== "continue",
-    pauseReason: effectiveAction === "manual_gate"
-      ? "章节质量存在不可自动放行的问题，需要确认修复边界。"
-      : null,
+    recommendedAction,
+    patchFirstRequired: recommendedAction === "patch_repair",
+    recheckRequired: recommendedAction !== "continue",
+    pauseReason: null,
     rootCauseCode: input.runtimePackage?.failureClassification.code ?? null,
     blockingObligations: input.runtimePackage?.failureClassification.blockingObligations ?? [],
-    budget,
     signals,
   };
 }

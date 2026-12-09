@@ -1,6 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
+const { runWindowsProcessAndWait } = require("./installerProcess.cjs");
 
 const repoRoot = path.resolve(__dirname, "..", "..");
 const distDir = path.join(repoRoot, "desktop", "build", "dist");
@@ -8,7 +9,7 @@ const smokeRoot = path.join(repoRoot, "desktop", "build", "installer-smoke");
 const installDir = path.join(smokeRoot, "install");
 const dataDir = path.join(smokeRoot, "data");
 const markerFile = path.join(dataDir, "retained-marker.txt");
-const expectedExeName = "AI Novel Writing Assistant v2.exe";
+const expectedExeName = "Biz Novel Studio.exe";
 const desktopShortcutDir = path.join(process.env.USERPROFILE || "", "Desktop");
 const startMenuProgramsDir = path.join(
   process.env.APPDATA || "",
@@ -152,7 +153,7 @@ async function launchInstalledApp(installedExePath) {
 async function installSilently(installerPath) {
   ensureCleanDir(installDir);
   ensureDir(dataDir);
-  await spawnAndWait(installerPath, ["/S", `/D=${installDir}`], {
+  await runWindowsProcessAndWait(installerPath, ["/S", `/D=${installDir}`], {
     cwd: distDir,
   });
   await waitForPath(path.join(installDir, expectedExeName), 60_000);
@@ -160,7 +161,7 @@ async function installSilently(installerPath) {
 
 async function uninstallSilently() {
   const uninstallExecutable = findNewestMatchingFile(installDir, (name) => /^Uninstall .*\.exe$/i.test(name));
-  await spawnAndWait(uninstallExecutable, ["/S"], {
+  await runWindowsProcessAndWait(uninstallExecutable, ["/S"], {
     cwd: installDir,
   });
   const deadline = Date.now() + 60_000;
@@ -183,8 +184,8 @@ async function main() {
   console.log(`[verify:desktop:installer] using installer ${installerPath}`);
 
   await installSilently(installerPath);
-  const desktopShortcut = findShortcut(desktopShortcutDir, "AI Novel Writing Assistant");
-  const startMenuShortcut = findShortcut(startMenuProgramsDir, "AI Novel Writing Assistant");
+  const desktopShortcut = findShortcut(desktopShortcutDir, "Biz Novel Studio");
+  const startMenuShortcut = findShortcut(startMenuProgramsDir, "Biz Novel Studio");
 
   if (!desktopShortcut) {
     throw new Error("Desktop shortcut was not created by the NSIS installer.");

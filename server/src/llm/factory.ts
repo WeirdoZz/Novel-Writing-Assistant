@@ -1,6 +1,13 @@
-import type { LLMProvider } from "@ai-novel/shared/types/llm";
+import { AppError } from "../middleware/errorHandler";
+import {demoModelConnection, isDemoSandbox} from "../platform/deployment/demo/config";
+import { loadCapability } from "./compatibility";
+import {attachLLMCacheRequestPolicy,resolveCacheCapability} from "../platform/llm/cache";
+import {attachExecutionSignal,assertLlmExecutionConfiguration,attachLlmExecutionPolicy,resolveScopedTaskOutputTokens,shouldUseProviderDefaultOutputLimit,useLegacyStructuredThinking} from "../platform/llm/execution";
+import { DEFAULT_MODEL_OUTPUT_TOKENS, type LLMProvider, type ProviderAuthMode, type ReasoningEffort } from "@ai-novel/shared/types/llm";
+import type { LlmOutputBudgetTrace } from "@ai-novel/shared/types/llmUsage";
 import type { ModelRouteRequestProtocol } from "@ai-novel/shared/types/novel";
 import { ChatOpenAI } from "@langchain/openai";
+import { modelFetch } from "../services/settings/modelProxy";
 import type { PromptInvocationMeta } from "../prompting/core/promptTypes";
 import { secretStore } from "../services/settings/secretStore";
 import { resolveModelTemperature } from "./capabilities";
@@ -15,7 +22,7 @@ import {
   type StructuredOutputProfile,
   type StructuredOutputStrategy,
 } from "./structuredOutput";
-import { attachLLMUsageTracking } from "./usageTracking";
+import { attachLLMUsageTracking } from "./compatibility";
 import { resolveModel, toStructuredOutputStrategy, type TaskType } from "./modelRouter";
 import {
   getProviderEnvApiKey,
@@ -31,9 +38,13 @@ interface LLMOptions {
   temperature?: number;
   apiKey?: string;
   baseURL?: string;
+  authMode?: ProviderAuthMode;
   maxTokens?: number;
+  automaticMaxTokens?: number;
+  budgetOrigin?: Pick<LlmOutputBudgetTrace, "requestedMaxTokens" | "routeMaxTokens" | "automaticMaxTokens">;
   timeoutMs?: number;
   reasoningEnabled?: boolean;
+  reasoningEffort?: ReasoningEffort;
   executionMode?: StructuredExecutionMode;
   structuredStrategy?: StructuredOutputStrategy;
   requestProtocol?: ModelRouteRequestProtocol;
@@ -49,8 +60,10 @@ export interface ProviderSecret {
   key?: string;
   model?: string;
   baseURL?: string;
+  authMode?: ProviderAuthMode;
   displayName?: string;
   reasoningEnabled?: boolean;
+  reasoningEffort?: ReasoningEffort;
   concurrencyLimit?: number | null;
   requestIntervalMs?: number | null;
 }
@@ -62,11 +75,14 @@ export interface ResolvedLLMClientOptions {
   temperature: number;
   apiKey?: string;
   baseURL: string;
+  authMode: ProviderAuthMode;
   maxTokens?: number;
+  budgetTrace?: LlmOutputBudgetTrace;
   timeoutMs?: number;
   concurrencyLimit: number;
   requestIntervalMs: number;
   reasoningEnabled: boolean;
+  reasoningEffort: ReasoningEffort | null;
   modelKwargs?: Record<string, unknown>;
   includeRawResponse: boolean;
   requestProtocol: ModelRouteRequestProtocol;
@@ -111,13 +127,19 @@ function normalizeOptionalTimeoutMs(value: number | undefined): number | undefin
   return Math.floor(value);
 }
 
+function normalizeProviderAuthMode(value: unknown): ProviderAuthMode {
+  return value === "x-api-key" || value === "none" ? value : "bearer";
+}
+
 function normalizeProviderSecret(secret: ProviderSecret): ProviderSecret {
   return {
     key: normalizeOptionalText(secret.key),
     model: normalizeOptionalText(secret.model),
     baseURL: normalizeOptionalText(secret.baseURL),
+    authMode: normalizeProviderAuthMode(secret.authMode),
     displayName: normalizeOptionalText(secret.displayName),
     reasoningEnabled: secret.reasoningEnabled ?? true,
+    reasoningEffort: secret.reasoningEffort,
     concurrencyLimit: normalizeLimitValue(secret.concurrencyLimit),
     requestIntervalMs: normalizeLimitValue(secret.requestIntervalMs),
   };
@@ -134,8 +156,10 @@ function toProviderSecret(item: {
   key?: string | null;
   model?: string | null;
   baseURL?: string | null;
+  authMode?: string | null;
   displayName?: string | null;
   reasoningEnabled?: boolean | null;
+  reasoningEffort?: string | null;
   concurrencyLimit?: number | null;
   requestIntervalMs?: number | null;
 }): ProviderSecret {
@@ -143,8 +167,12 @@ function toProviderSecret(item: {
     key: item.key ?? undefined,
     model: item.model ?? undefined,
     baseURL: item.baseURL ?? undefined,
+    authMode: normalizeProviderAuthMode(item.authMode),
     displayName: item.displayName ?? undefined,
     reasoningEnabled: item.reasoningEnabled ?? undefined,
+    reasoningEffort: item.reasoningEffort === "low" || item.reasoningEffort === "high" || item.reasoningEffort === "max"
+      ? item.reasoningEffort
+      : undefined,
     concurrencyLimit: normalizeLimitValue(item.concurrencyLimit),
     requestIntervalMs: normalizeLimitValue(item.requestIntervalMs),
   });
@@ -198,11 +226,16 @@ export async function resolveLLMClientOptions(
   provider?: LLMProvider,
   rawOptions: LLMOptions = {},
 ): Promise<ResolvedLLMClientOptions> {
-  const options: LLMOptions = { ...rawOptions };
+  const demo = isDemoSandbox() ? demoModelConnection() : null;
+  const options: LLMOptions = { ...rawOptions, ...demo };
+  if (demo) provider = demo.provider;
   let resolvedProvider = provider ?? options.fallbackProvider ?? "deepseek";
   let resolvedModel = normalizeOptionalText(options.model);
   let resolvedTemperature: number | undefined = options.temperature;
   let resolvedMaxTokens: number | undefined = options.maxTokens;
+  let routeMaxTokens: number | undefined;
+  const automaticMaxTokens = options.automaticMaxTokens != null && Number.isSafeInteger(options.automaticMaxTokens)
+    ? Math.max(DEFAULT_MODEL_OUTPUT_TOKENS, options.automaticMaxTokens) : DEFAULT_MODEL_OUTPUT_TOKENS;
   let resolvedModelRoute: string | undefined;
   let resolvedRouteDegraded = false;
 
@@ -225,9 +258,8 @@ export async function resolveLLMClientOptions(
     if (options.temperature == null) {
       resolvedTemperature = route.temperature;
     }
-    if (options.maxTokens == null) {
-      resolvedMaxTokens = route.maxTokens;
-    }
+    routeMaxTokens = route.routeMaxTokens;
+    resolvedMaxTokens ??= routeMaxTokens ?? (options.automaticMaxTokens == null ? route.maxTokens : automaticMaxTokens);
     if (options.requestProtocol == null) {
       options.requestProtocol = route.requestProtocol;
     }
@@ -241,7 +273,7 @@ export async function resolveLLMClientOptions(
     resolvedRouteDegraded = route.routeDegraded;
   }
 
-  const dbSecret = await resolveProviderSecret(resolvedProvider);
+  const dbSecret = demo ? undefined : await resolveProviderSecret(resolvedProvider);
   const providerName = isBuiltInProvider(resolvedProvider)
     ? PROVIDERS[resolvedProvider].name
     : dbSecret?.displayName ?? resolvedProvider;
@@ -250,7 +282,7 @@ export async function resolveLLMClientOptions(
     ?? getProviderEnvApiKey(resolvedProvider);
 
   if (!apiKey && providerRequiresApiKey(resolvedProvider)) {
-    throw new Error(`未配置 ${providerName} 的 API Key。`);
+    throw new AppError(`未配置 ${providerName} 的 API Key，请到「模型与厂商」补充配置。`, 400, { uiMessage: { key: "errors:providerApiKeyMissing", params: { provider: providerName } } });
   }
 
   const model = resolvedModel
@@ -258,7 +290,7 @@ export async function resolveLLMClientOptions(
     ?? getProviderEnvModel(resolvedProvider)
     ?? (isBuiltInProvider(resolvedProvider) ? PROVIDERS[resolvedProvider].defaultModel : undefined);
   if (!model) {
-    throw new Error(`未配置 ${providerName} 的默认模型。`);
+    throw new AppError(`未配置 ${providerName} 的默认模型，请到「模型与厂商」补充配置。`, 400, { uiMessage: { key: "errors:providerModelMissing", params: { provider: providerName } } });
   }
 
   const baseURL = resolveProviderBaseUrl(
@@ -267,9 +299,11 @@ export async function resolveLLMClientOptions(
     dbSecret?.baseURL,
   );
   if (!baseURL) {
-    throw new Error(`未配置 ${providerName} 的 API URL。`);
+    throw new AppError(`未配置 ${providerName} 的 API URL，请到「模型与厂商」补充配置。`, 400, { uiMessage: { key: "errors:providerUrlMissing", params: { provider: providerName } } });
   }
+  const authMode = normalizeProviderAuthMode(options.authMode ?? dbSecret?.authMode);
 
+  const capability = await loadCapability({ provider: resolvedProvider, model, baseURL });
   const temperature = resolveModelTemperature(resolvedProvider, model, resolvedTemperature);
   const timeoutMs = normalizeOptionalTimeoutMs(options.timeoutMs);
   const concurrencyLimit = normalizeLimitValue(dbSecret?.concurrencyLimit);
@@ -286,38 +320,55 @@ export async function resolveLLMClientOptions(
       requestProtocol,
     })
     : null;
-  const usesNativeStructured = structuredStrategy != null && structuredStrategy !== "prompt_json";
   const requestedReasoningEnabled = options.reasoningEnabled ?? dbSecret?.reasoningEnabled ?? true;
+  const requestedReasoningEffort = options.reasoningEffort ?? dbSecret?.reasoningEffort ?? "high";
   const shouldForceDisableReasoning = Boolean(
     structuredProfile
-      && structuredProfile.requiresNonThinkingForStructured
-      && structuredProfile.supportsReasoningToggle,
+      && structuredProfile.requiresNonThinkingForStructured,
   );
-  const reasoningEnabled = shouldForceDisableReasoning ? false : requestedReasoningEnabled;
-  let effectiveMaxTokens = resolvedMaxTokens;
-  if (structuredProfile && usesNativeStructured && structuredProfile.omitMaxTokensForNativeStructured) {
-    effectiveMaxTokens = undefined;
-  } else if (
-    structuredProfile
-    && typeof structuredProfile.safeStructuredMaxTokens === "number"
-    && typeof effectiveMaxTokens === "number"
-  ) {
-    effectiveMaxTokens = Math.min(effectiveMaxTokens, structuredProfile.safeStructuredMaxTokens);
-  }
-  const baseModelKwargs: Record<string, unknown> = {
-    ...(options.modelKwargs ?? {}),
-    ...(shouldForceDisableReasoning ? { enable_thinking: false } : {}),
+  const modernStructuredThinking = executionMode === "structured" && !useLegacyStructuredThinking();
+  const defaultStructuredThinkingOff = modernStructuredThinking && options.reasoningEnabled == null;
+  const reasoningEnabled = !shouldForceDisableReasoning && !defaultStructuredThinkingOff && requestedReasoningEnabled;
+  resolvedMaxTokens ??= automaticMaxTokens;
+  const origin = options.budgetOrigin ?? {
+    requestedMaxTokens: options.maxTokens ?? null,
+    routeMaxTokens: routeMaxTokens ?? null,
+    automaticMaxTokens: options.maxTokens == null && routeMaxTokens == null ? resolvedMaxTokens ?? null : null,
   };
+  const frozenMaxTokens = resolveScopedTaskOutputTokens(resolvedProvider, model, resolvedModelRoute ?? options.taskType, undefined);
+  const providerSetsLimit = await shouldUseProviderDefaultOutputLimit({ demo: Boolean(demo), requestProtocol, frozenMaxTokens });
+  const automaticTextBudget = origin.automaticMaxTokens
+    ?? (origin.requestedMaxTokens == null && resolvedModelRoute === "writer" ? origin.routeMaxTokens : null);
+  const reasoningReserveTokens = capability.reasoningRequired && automaticTextBudget != null && frozenMaxTokens == null
+    ? DEFAULT_MODEL_OUTPUT_TOKENS / 2 : 0;
+  let effectiveMaxTokens = frozenMaxTokens ?? Math.max(resolvedMaxTokens, (automaticTextBudget ?? 0) + reasoningReserveTokens);
+  let source: LlmOutputBudgetTrace["source"] = frozenMaxTokens != null ? "frozen"
+    : origin.requestedMaxTokens != null ? "task" : origin.routeMaxTokens != null ? "route" : "automatic";
+  if (capability.maxOutputTokens != null) {
+    const beforeEndpoint = frozenMaxTokens ?? origin.requestedMaxTokens ?? origin.routeMaxTokens
+      ?? (automaticTextBudget == null ? effectiveMaxTokens : automaticTextBudget + reasoningReserveTokens);
+    effectiveMaxTokens = Math.min(effectiveMaxTokens, capability.maxOutputTokens);
+    if (beforeEndpoint > capability.maxOutputTokens) source = "endpoint";
+  }
+  const baseModelKwargs = options.modelKwargs ?? {};
   const reasoningBehavior = resolveProviderReasoningBehavior({
     provider: resolvedProvider,
     baseURL,
     model,
     reasoningEnabled,
+    reasoningEffort: requestedReasoningEffort,
+    minimizeRequiredThinking: modernStructuredThinking && !reasoningEnabled,
   });
+  const effectiveReasoningEnabled = reasoningBehavior.reasoningEnabled || (modernStructuredThinking && capability.reasoningRequired === true);
   const modelKwargs = {
     ...(reasoningBehavior.modelKwargs ?? {}),
     ...baseModelKwargs,
   };
+  if (providerSetsLimit) {
+    delete modelKwargs.max_tokens;
+    delete modelKwargs.max_completion_tokens;
+    delete modelKwargs.max_output_tokens;
+  }
 
   return {
     provider: resolvedProvider,
@@ -326,18 +377,30 @@ export async function resolveLLMClientOptions(
     temperature,
     apiKey,
     baseURL,
-    maxTokens: effectiveMaxTokens,
+    authMode,
+    maxTokens: providerSetsLimit ? undefined : effectiveMaxTokens,
+    budgetTrace: {
+      ...origin,
+      source: providerSetsLimit ? "provider" : source,
+      endpointMaxTokens: capability.maxOutputTokens ?? null,
+      frozenMaxTokens: frozenMaxTokens ?? null,
+      structuredMaxTokens: null,
+      ...(!providerSetsLimit && reasoningReserveTokens > 0 ? {reasoningReserveTokens: Math.min(reasoningReserveTokens,
+        Math.max(0, effectiveMaxTokens - (automaticTextBudget ?? 0)))} : {}),
+      finalMaxTokens: providerSetsLimit ? null : effectiveMaxTokens,
+    },
     timeoutMs,
     concurrencyLimit,
     requestIntervalMs,
-    reasoningEnabled: reasoningBehavior.reasoningEnabled,
+    reasoningEnabled: effectiveReasoningEnabled,
+    reasoningEffort: reasoningBehavior.reasoningEffort,
     modelKwargs: Object.keys(modelKwargs).length > 0 ? modelKwargs : undefined,
     includeRawResponse: reasoningBehavior.includeRawResponse,
     requestProtocol,
     executionMode,
     structuredProfile,
     structuredStrategy: structuredStrategy ?? null,
-    reasoningForcedOff: shouldForceDisableReasoning && requestedReasoningEnabled,
+    reasoningForcedOff: requestedReasoningEnabled && !effectiveReasoningEnabled,
     taskType: options.taskType,
     promptMeta: options.promptMeta,
     modelRoute: resolvedModelRoute,
@@ -345,7 +408,22 @@ export async function resolveLLMClientOptions(
   };
 }
 
+export function buildOpenAICompatibleDefaultHeaders(
+  authMode: ProviderAuthMode,
+  apiKey?: string,
+): Record<string, string | null> | undefined {
+  if (authMode === "bearer") {
+    return undefined;
+  }
+  return {
+    Authorization: null,
+    ...(authMode === "x-api-key" && apiKey ? { "x-api-key": apiKey } : {}),
+  };
+}
+
 export function createLLMFromResolvedOptions(resolved: ResolvedLLMClientOptions): ChatOpenAI {
+  if (isDemoSandbox()) resolved = {...resolved, ...demoModelConnection()};
+  assertLlmExecutionConfiguration(resolved);
   const llm = resolved.requestProtocol === "anthropic"
     ? createAnthropicLLM({
       apiKey: resolved.apiKey,
@@ -362,10 +440,13 @@ export function createLLMFromResolvedOptions(resolved: ResolvedLLMClientOptions)
       temperature: resolved.temperature,
       maxTokens: resolved.maxTokens,
       timeout: resolved.timeoutMs,
+      maxRetries: 0,
       modelKwargs: resolved.modelKwargs,
       __includeRawResponse: resolved.includeRawResponse,
       configuration: {
         baseURL: resolved.baseURL,
+        fetch: modelFetch,
+        defaultHeaders: buildOpenAICompatibleDefaultHeaders(resolved.authMode, resolved.apiKey),
       },
     });
   const meta = {
@@ -373,14 +454,18 @@ export function createLLMFromResolvedOptions(resolved: ResolvedLLMClientOptions)
     model: resolved.model,
     temperature: resolved.temperature,
     maxTokens: resolved.maxTokens,
+    budgetTrace: resolved.budgetTrace,
     timeoutMs: resolved.timeoutMs,
     taskType: resolved.taskType,
     modelRoute: resolved.modelRoute,
     routeDegraded: resolved.routeDegraded,
     baseURL: resolved.baseURL,
+    requestProtocol: resolved.requestProtocol,
+    structuredMode: resolved.structuredStrategy,
     promptMeta: resolved.promptMeta,
   };
-  const decorated = attachLLMDebugLogging(attachLLMUsageTracking(attachLLMRequestGuard(llm, meta), meta), meta);
+  const cacheAware=attachLLMCacheRequestPolicy(llm,resolveCacheCapability({model:resolved.model,baseURL:resolved.baseURL,protocol:resolved.requestProtocol==="anthropic"?"anthropic":"openai-compatible"}));
+  const decorated = attachLLMDebugLogging(attachLLMUsageTracking(attachLLMRequestGuard(cacheAware, meta), meta, [resolved.apiKey ?? ""]), meta);
   const limited = attachLLMRequestLimiter(decorated, {
     provider: resolved.provider,
     model: resolved.model,
@@ -388,7 +473,7 @@ export function createLLMFromResolvedOptions(resolved: ResolvedLLMClientOptions)
     requestIntervalMs: resolved.requestIntervalMs,
   });
   (limited as ChatOpenAIWithResolvedOptions)[RESOLVED_LLM_OPTIONS] = resolved;
-  return limited;
+  return attachLlmExecutionPolicy(attachExecutionSignal(limited),resolved);
 }
 
 export async function getLLM(provider?: LLMProvider, options: LLMOptions = {}): Promise<ChatOpenAI> {

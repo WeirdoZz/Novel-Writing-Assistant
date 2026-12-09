@@ -1,8 +1,11 @@
-import type { ApiResponse } from "@ai-novel/shared/types/api";
+import type { ApiResponse, UiMessage } from "@ai-novel/shared/types/api";
 import type {
   DirectorAutoApprovalPreferenceSettings,
 } from "@ai-novel/shared/types/autoDirectorApproval";
-import type { LLMProvider } from "@ai-novel/shared/types/llm";
+import type { DirectorIssuePolicy } from "@ai-novel/shared/types/directorIssue";
+import type {DirectorChapterBudgetSettings} from "@ai-novel/shared/types/director/chapterBudget";
+
+import type { LLMProvider, ProviderAuthMode, ReasoningEffort } from "@ai-novel/shared/types/llm";
 import type {
   ModelRouteConfig,
   ModelRouteRequestProtocol,
@@ -10,6 +13,22 @@ import type {
   ModelRouteTaskType,
 } from "@ai-novel/shared/types/novel";
 import { apiClient } from "./client";
+
+export async function getModelProxySettings() {
+  return (await apiClient.get<ApiResponse<{ proxyUrl: string }>>("/settings/model-proxy")).data;
+}
+
+export async function saveModelProxySettings(proxyUrl: string) {
+  return (await apiClient.put<ApiResponse<{ proxyUrl: string }>>("/settings/model-proxy", { proxyUrl })).data;
+}
+
+export async function getDirectorChapterBudgetSettings() {
+  return (await apiClient.get<ApiResponse<DirectorChapterBudgetSettings>>("/settings/auto-director/chapter-budget")).data;
+}
+
+export async function saveDirectorChapterBudgetSettings(payload: DirectorChapterBudgetSettings) {
+  return (await apiClient.put<ApiResponse<DirectorChapterBudgetSettings>>("/settings/auto-director/chapter-budget", payload)).data;
+}
 
 export type EmbeddingProvider = LLMProvider;
 
@@ -21,6 +40,7 @@ export interface APIKeyStatus {
   currentModel: string;
   currentImageModel: string | null;
   currentBaseURL: string;
+  currentAuthMode: ProviderAuthMode;
   models: string[];
   imageModels: string[];
   defaultModel: string;
@@ -30,6 +50,9 @@ export interface APIKeyStatus {
   isConfigured: boolean;
   isActive: boolean;
   reasoningEnabled: boolean;
+  reasoningEffort: ReasoningEffort | null;
+  supportsReasoningEffort: boolean;
+  hiddenModels: string[];
   concurrencyLimit: number;
   requestIntervalMs: number;
   supportsImageGeneration: boolean;
@@ -53,7 +76,9 @@ export interface ProviderBalanceStatus {
   grantedBalance: number | null;
   fetchedAt: string;
   message: string;
+  uiMessage?: UiMessage;
   error: string | null;
+  errorUiMessage?: UiMessage;
 }
 
 export interface RagProviderStatus {
@@ -85,11 +110,13 @@ export interface RagSettingsStatus {
   embeddingTimeoutMs: number;
   embeddingMaxRetries: number;
   embeddingRetryBaseMs: number;
+  embeddingConcurrency: number;
   enabled: boolean;
   qdrantUrl: string;
   qdrantApiKeyConfigured: boolean;
   qdrantTimeoutMs: number;
   qdrantUpsertMaxBytes: number;
+  qdrantUpsertConcurrency: number;
   chunkSize: number;
   chunkOverlap: number;
   vectorCandidates: number;
@@ -111,6 +138,13 @@ export interface StyleEngineRuntimeSettingsStatus {
   maxStyleExtractionTimeoutMs: number;
 }
 
+export interface WorldGenerationTimeoutSettings {
+  timeoutMs: number;
+  defaultTimeoutMs: number;
+  minTimeoutMs: number;
+  maxTimeoutMs: number;
+}
+
 export interface LLMSelectionSettings {
   provider: LLMProvider;
   model: string;
@@ -119,6 +153,7 @@ export interface LLMSelectionSettings {
 }
 
 export interface ModelRoutesResponse {
+  useProviderDefaultOutputLimit: boolean;
   taskTypes: ModelRouteTaskType[];
   routes: Array<{
     taskType: string;
@@ -132,6 +167,9 @@ export interface ModelRoutesResponse {
 }
 
 export interface ModelRouteConnectivityStatus {
+  testedProtocol: ModelRouteRequestProtocol;
+  testedFormat: ModelRouteStructuredResponseFormat;
+  recommendation: { requestProtocol: ModelRouteRequestProtocol; structuredResponseFormat: ModelRouteStructuredResponseFormat } | null;
   taskType: ModelRouteTaskType;
   provider: string;
   model: string;
@@ -172,11 +210,24 @@ export interface StructuredFallbackSettings {
   model: string;
   temperature: number;
   maxTokens: number | null;
+  retryCount: number;
 }
 
 export interface AutoDirectorChannelConfig {
+  secret?: string;
   webhookUrl: string;
   callbackToken: string;
+  operatorMapJson: string;
+  eventTypes: string[];
+}
+
+export interface FeishuChannelConfig {
+  enabled: boolean;
+  appId: string;
+  appSecret: string;
+  receiveId: string;
+  receiveIdType: "chat_id" | "open_id" | "user_id";
+  domain: "feishu" | "lark";
   operatorMapJson: string;
   eventTypes: string[];
 }
@@ -185,6 +236,13 @@ export interface AutoDirectorChannelSettings {
   baseUrl: string;
   dingtalk: AutoDirectorChannelConfig;
   wecom: AutoDirectorChannelConfig;
+  feishu: FeishuChannelConfig;
+}
+
+export interface PendingReviewAutoPromotionSettings {
+  enabled: boolean;
+  baselineAt: string | null;
+  acknowledgementText: string;
 }
 
 export async function getAPIKeySettings() {
@@ -210,6 +268,9 @@ export async function getRagSettings() {
 export async function saveRagSettings(payload: {
   embeddingProvider: EmbeddingProvider;
   embeddingModel: string;
+  /** Credentials here configure only the selected embedding connection. */
+  embeddingApiKey?: string;
+  embeddingBaseURL?: string;
   collectionMode: "auto" | "manual";
   collectionName: string;
   collectionTag: string;
@@ -218,12 +279,14 @@ export async function saveRagSettings(payload: {
   embeddingTimeoutMs: number;
   embeddingMaxRetries: number;
   embeddingRetryBaseMs: number;
+  embeddingConcurrency: number;
   enabled: boolean;
   qdrantUrl: string;
   qdrantApiKey?: string;
   clearQdrantApiKey?: boolean;
   qdrantTimeoutMs: number;
   qdrantUpsertMaxBytes: number;
+  qdrantUpsertConcurrency: number;
   chunkSize: number;
   chunkOverlap: number;
   vectorCandidates: number;
@@ -249,11 +312,13 @@ export async function saveRagSettings(payload: {
         | "embeddingTimeoutMs"
         | "embeddingMaxRetries"
         | "embeddingRetryBaseMs"
+        | "embeddingConcurrency"
         | "enabled"
         | "qdrantUrl"
         | "qdrantApiKeyConfigured"
         | "qdrantTimeoutMs"
         | "qdrantUpsertMaxBytes"
+        | "qdrantUpsertConcurrency"
         | "chunkSize"
         | "chunkOverlap"
         | "vectorCandidates"
@@ -303,6 +368,19 @@ export async function saveStyleEngineRuntimeSettings(payload: {
   return data;
 }
 
+export async function getWorldGenerationTimeoutSettings() {
+  const { data } = await apiClient.get<ApiResponse<WorldGenerationTimeoutSettings>>("/settings/world-generation-timeout");
+  return data;
+}
+
+export async function saveWorldGenerationTimeoutSettings(payload: { timeoutMs: number }) {
+  const { data } = await apiClient.put<ApiResponse<WorldGenerationTimeoutSettings>>(
+    "/settings/world-generation-timeout",
+    payload,
+  );
+  return data;
+}
+
 export async function saveAPIKeySetting(
   provider: LLMProvider,
   payload: {
@@ -311,8 +389,11 @@ export async function saveAPIKeySetting(
     model?: string;
     imageModel?: string;
     baseURL?: string;
+    authMode?: ProviderAuthMode;
     isActive?: boolean;
     reasoningEnabled?: boolean;
+    reasoningEffort?: ReasoningEffort;
+    hiddenModels?: string[];
     concurrencyLimit?: number;
     requestIntervalMs?: number;
   },
@@ -326,6 +407,9 @@ export async function saveAPIKeySetting(
       baseURL: string | null;
       isActive: boolean;
       reasoningEnabled: boolean;
+      reasoningEffort: ReasoningEffort | null;
+      supportsReasoningEffort: boolean;
+      hiddenModels: string[];
       concurrencyLimit: number;
       requestIntervalMs: number;
       models: string[];
@@ -342,8 +426,10 @@ export async function createCustomProvider(payload: {
   model?: string;
   imageModel?: string;
   baseURL: string;
+  authMode?: ProviderAuthMode;
   isActive?: boolean;
   reasoningEnabled?: boolean;
+  reasoningEffort?: ReasoningEffort;
   concurrencyLimit?: number;
   requestIntervalMs?: number;
 }) {
@@ -356,6 +442,9 @@ export async function createCustomProvider(payload: {
       baseURL: string | null;
       isActive: boolean;
       reasoningEnabled: boolean;
+      reasoningEffort: ReasoningEffort | null;
+      supportsReasoningEffort: boolean;
+      hiddenModels: string[];
       concurrencyLimit: number;
       requestIntervalMs: number;
       models: string[];
@@ -369,6 +458,7 @@ export async function createCustomProvider(payload: {
 export async function previewCustomProviderModels(payload: {
   key?: string;
   baseURL: string;
+  authMode?: ProviderAuthMode;
 }) {
   const { data } = await apiClient.post<
     ApiResponse<{
@@ -405,6 +495,18 @@ export async function getModelRoutes() {
   return data;
 }
 
+export async function saveProviderDefaultOutputLimit(useProviderDefaultOutputLimit: boolean) {
+  const { data } = await apiClient.put<ApiResponse<Pick<ModelRoutesResponse, "useProviderDefaultOutputLimit">>>(
+    "/llm/model-routes/output-limit", { useProviderDefaultOutputLimit },
+  );
+  return data;
+}
+
+export async function getModelRouteConnectivity() {
+  const { data } = await apiClient.get<ApiResponse<ModelRouteConnectivityResponse | null>>("/llm/model-routes/connectivity");
+  return data;
+}
+
 export async function testModelRouteConnectivity() {
   const { data } = await apiClient.post<ApiResponse<ModelRouteConnectivityResponse>>("/llm/model-routes/connectivity");
   return data;
@@ -435,6 +537,21 @@ export async function saveAutoDirectorChannelSettings(payload: Partial<AutoDirec
   return data;
 }
 
+export async function getAutoDirectorIssuePolicy() {
+  const { data } = await apiClient.get<ApiResponse<DirectorIssuePolicy>>(
+    "/settings/auto-director/issue-policy",
+  );
+  return data;
+}
+
+export async function saveAutoDirectorIssuePolicy(payload: DirectorIssuePolicy) {
+  const { data } = await apiClient.put<ApiResponse<DirectorIssuePolicy>>(
+    "/settings/auto-director/issue-policy",
+    payload,
+  );
+  return data;
+}
+
 export async function getAutoDirectorApprovalPreferenceSettings() {
   const { data } = await apiClient.get<ApiResponse<DirectorAutoApprovalPreferenceSettings>>(
     "/settings/auto-director/approval-preferences",
@@ -452,11 +569,31 @@ export async function saveAutoDirectorApprovalPreferenceSettings(payload: {
   return data;
 }
 
+export async function getPendingReviewAutoPromotionSettings() {
+  const { data } = await apiClient.get<ApiResponse<PendingReviewAutoPromotionSettings>>(
+    "/settings/auto-director/pending-review-auto-promotion",
+  );
+  return data;
+}
+
+export async function savePendingReviewAutoPromotionSettings(payload: {
+  enabled: boolean;
+  acknowledgedRisks?: boolean;
+  confirmationText?: string;
+}) {
+  const { data } = await apiClient.put<ApiResponse<PendingReviewAutoPromotionSettings>>(
+    "/settings/auto-director/pending-review-auto-promotion",
+    payload,
+  );
+  return data;
+}
+
 export async function testLLMConnection(payload: {
   provider: LLMProvider;
   apiKey?: string;
   model?: string;
   baseURL?: string;
+  authMode?: ProviderAuthMode;
   probeMode?: "plain" | "structured" | "both";
 }) {
   const { data } = await apiClient.post<

@@ -1,5 +1,8 @@
+import {isDemoSandbox} from "../../platform/deployment/demo/config";
 import { ragConfig } from "../../config/rag";
 import type { RagOwnerType } from "./types";
+import type { RagChunkFacets } from "./chunkFacets";
+import { runWithConcurrency } from "./utils";
 
 interface QdrantPayload {
   tenantId: string;
@@ -9,9 +12,21 @@ interface QdrantPayload {
   worldId?: string;
   title?: string;
   chunkText: string;
+  contextPrefix?: string;
+  contextVersion?: number;
+  contextSourceHash?: string;
+  searchText?: string;
   chunkHash: string;
   chunkOrder: number;
   metadataJson?: string;
+  facetKeys?: string | null;
+  chapterAnchor?: string | string[] | null;
+  genreTags?: string[];
+  sellingPointTags?: string[];
+  targetReaders?: string[];
+  strengths?: string[];
+  weaknesses?: string[];
+  characterRole?: string[];
 }
 
 interface QdrantPoint {
@@ -32,6 +47,7 @@ interface VectorSearchFilter {
   worldId?: string;
   ownerTypes?: RagOwnerType[];
   ownerIds?: string[];
+  facets?: RagChunkFacets;
 }
 
 function buildHeaders(): HeadersInit {
@@ -48,6 +64,8 @@ function toCollectionUrl(suffix: string): string {
 function estimateJsonBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), "utf8");
 }
+
+import {protectRagRead, ragReadOnlyExecution, RagIndexUnavailableError} from "./execution";
 
 export class VectorStoreService {
   private ensuredDimension = 0;
@@ -78,6 +96,7 @@ export class VectorStoreService {
   }
 
   private async fetchWithTimeout(url: string, init?: RequestInit): Promise<Response> {
+    if (isDemoSandbox()) throw new Error("体验空间未启用向量检索。");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), ragConfig.qdrantTimeoutMs);
     try {
@@ -199,7 +218,27 @@ export class VectorStoreService {
     return batches;
   }
 
+  private readonly PAYLOAD_INDEX_FIELDS = [
+    "tenantId", "ownerType", "ownerId", "novelId", "worldId",
+    "characterRole", "chapterAnchor", "genreTags", "sellingPointTags",
+  ] as const;
+
+  private async ensurePayloadIndexes(): Promise<void> {
+    for (const field of this.PAYLOAD_INDEX_FIELDS) {
+      try {
+        await this.request(toCollectionUrl("/index"), {
+          method: "PUT",
+          body: JSON.stringify({ field_name: field, field_schema: "keyword" }),
+        });
+      } catch {
+        // 已存在时 Qdrant 返回错误，忽略
+      }
+    }
+    this.logInfo("Payload indexes ensured.", { fields: this.PAYLOAD_INDEX_FIELDS });
+  }
+
   async ensureCollection(dimension: number): Promise<void> {
+    if (ragReadOnlyExecution()) return this.assertReadOnlyCollection(dimension);
     if (dimension <= 0) {
       throw new Error("向量维度无效。");
     }
@@ -222,6 +261,7 @@ export class VectorStoreService {
           },
         }),
       });
+      await this.ensurePayloadIndexes();
       this.ensuredDimension = dimension;
       return;
     }
@@ -247,7 +287,26 @@ export class VectorStoreService {
       expectedDimension: dimension,
       existingDimension: existingDimension ?? dimension,
     });
+    // 已有集合也确保 payload index 存在（幂等操作）
+    await this.ensurePayloadIndexes();
     this.ensuredDimension = dimension;
+  }
+
+  /** Generation validates an existing index; explicit indexing remains responsible for creating it. */
+  async assertReadOnlyCollection(dimension?: number): Promise<void> {
+    return protectRagRead(async () => {
+      try {
+      const response = await this.fetchWithTimeout(toCollectionUrl(""), {headers: buildHeaders()});
+      if (!response.ok) throw new RagIndexUnavailableError();
+      const value = await response.json() as {result?: {config?: {params?: {vectors?: {size?: number}}};
+        payload_schema?: Record<string, {data_type?: string}>}};
+      const actual = value.result?.config?.params?.vectors?.size;
+      if (!Number.isSafeInteger(actual) || actual! < 1 || dimension !== undefined && dimension !== actual
+        || this.PAYLOAD_INDEX_FIELDS.some(field => value.result?.payload_schema?.[field]?.data_type !== "keyword")) {
+        throw new RagIndexUnavailableError();
+      }
+      } catch (error) {throw error instanceof RagIndexUnavailableError ? error : new RagIndexUnavailableError(error);}
+    });
   }
 
   async upsertPoints(points: QdrantPoint[]): Promise<void> {
@@ -262,14 +321,13 @@ export class VectorStoreService {
       timeoutMs: ragConfig.qdrantTimeoutMs,
       upsertMaxBytes: ragConfig.qdrantUpsertMaxBytes,
     });
-    for (let index = 0; index < batches.length; index += 1) {
-      const batch = batches[index];
+    await runWithConcurrency(batches, ragConfig.qdrantUpsertConcurrency, async (batch, index) => {
       await this.upsertPointBatchAdaptive(batch, {
         batchIndex: index + 1,
         totalBatches: batches.length,
         depth: 0,
       });
-    }
+    });
     this.logInfo("Upsert points finished.", {
       totalPoints: points.length,
       batches: batches.length,
@@ -326,6 +384,16 @@ export class VectorStoreService {
       must.push({
         key: "ownerId",
         match: { any: filter.ownerIds },
+      });
+    }
+    for (const [key, values] of Object.entries(filter.facets ?? {})) {
+      const normalizedValues = Array.from(new Set((values ?? []).map((item) => item.trim()).filter(Boolean)));
+      if (normalizedValues.length === 0) {
+        continue;
+      }
+      must.push({
+        key,
+        match: { any: normalizedValues },
       });
     }
 

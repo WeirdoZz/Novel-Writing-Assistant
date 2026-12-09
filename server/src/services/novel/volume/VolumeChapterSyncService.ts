@@ -9,13 +9,14 @@ import {
   formatChapterTaskSheetQualityFailure,
 } from "@ai-novel/shared/types/chapterTaskSheetQuality";
 import { prisma } from "../../../db/prisma";
-import type { VolumeUpdateReason } from "../../../events";
+import type { VolumeUpdateReason } from "../../../events/publisher";
 import {
   buildVolumeSyncPlan,
   hasPayoffLedgerRelevantPlanChanges,
   type ExistingChapterRecord,
 } from "./volumePlanUtils";
 import type { VolumeSyncInput } from "./volumeModels";
+import { completePageContractSync, shouldSkipStalePageContractSync } from "./pageContract";
 import {
   mergeVolumeWorkspaceInput,
   serializeVolumeWorkspaceDocument,
@@ -41,6 +42,7 @@ export interface VolumeChapterSyncOptions {
   emitEvent?: boolean;
   syncPayoffLedger?: boolean;
   volumeUpdateReason?: VolumeUpdateReason;
+  reviewedPlanVersionId?: string;
 }
 
 export class VolumeChapterSyncService {
@@ -72,7 +74,6 @@ export class VolumeChapterSyncService {
   ): Promise<VolumeSyncPreview> {
     const workspace = await this.deps.ensureVolumeWorkspace(novelId);
     const mergedDocument = mergeVolumeWorkspaceInput(novelId, workspace, { volumes: input.volumes });
-    this.assertSyncableChapterExecutionContracts(mergedDocument, input.executionContractChapterRange);
     const shouldSyncPayoffLedger = hasPayoffLedgerRelevantPlanChanges(workspace.volumes, mergedDocument.volumes);
     const existingChapters = await prisma.chapter.findMany({
       where: { novelId },
@@ -103,8 +104,45 @@ export class VolumeChapterSyncService {
     );
 
     await runVolumeWorkspaceTransaction(async (tx) => {
+      if (options.reviewedPlanVersionId) {
+        const range = input.executionContractChapterRange;
+        if (!range) throw new Error("缺少已确认的章节范围。");
+        // Claim the exact source rows before an explicitly approved sync can write the execution copy.
+        const selected = mergedDocument.volumes.flatMap(volume => volume.chapters)
+          .filter(chapter => chapter.chapterOrder >= range.startOrder && chapter.chapterOrder <= range.endOrder);
+        for (const chapter of selected) {
+          const locked = await tx.volumeChapterPlan.updateMany({
+            where: {
+              id: chapter.id,
+              volumeId: chapter.volumeId,
+              volume: { novelId },
+              chapterOrder: chapter.chapterOrder,
+              taskSheet: chapter.taskSheet ?? null,
+              sceneCards: chapter.sceneCards ?? null,
+              targetWordCount: chapter.targetWordCount ?? null,
+              mustAvoid: chapter.mustAvoid ?? null,
+              conflictLevel: chapter.conflictLevel ?? null,
+              revealLevel: chapter.revealLevel ?? null,
+            },
+            data: { taskSheet: chapter.taskSheet ?? null },
+          });
+          if (locked.count !== 1) throw new Error("章节要求在同步时有变化，请按最新规划继续。");
+        }
+      }
       const { versionId } = await this.deps.ensureActiveVersionRecord(tx, novelId, mergedDocument);
+      if (options.reviewedPlanVersionId && versionId !== options.reviewedPlanVersionId) throw new Error("卷规划在同步时有变化，请按最新规划继续。");
       const linkUpdates: Array<{ volumeChapterId: string; chapterId: string }> = [...plan.links];
+      const skippedPageContracts = new Set<string>();
+      const chapterIdByPlanId = new Map(plan.links.map(link => [link.volumeChapterId, link.chapterId]));
+      for (const volume of mergedDocument.volumes) for (const chapter of volume.chapters) {
+        chapter.chapterId ??= chapterIdByPlanId.get(chapter.id);
+        if (chapter.chapterId && await shouldSkipStalePageContractSync(tx, novelId, chapter)) {
+          skippedPageContracts.add(chapter.id);
+        }
+      }
+      if (!input.allowIncompleteExecutionContracts) {
+        this.assertSyncableChapterExecutionContracts(mergedDocument, input.executionContractChapterRange, skippedPageContracts);
+      }
       for (const item of plan.creates) {
         const created = await tx.chapter.create({
           data: {
@@ -112,13 +150,15 @@ export class VolumeChapterSyncService {
             title: item.chapter.title,
             order: item.chapter.chapterOrder,
             content: "",
-            expectation: item.chapter.purpose?.trim() || item.chapter.summary,
+            expectation: item.chapter.summary,
             targetWordCount: item.chapter.targetWordCount ?? null,
             conflictLevel: item.chapter.conflictLevel ?? null,
             revealLevel: item.chapter.revealLevel ?? null,
             mustAvoid: item.chapter.mustAvoid ?? null,
-            taskSheet: item.chapter.taskSheet?.trim() || null,
-            sceneCards: item.chapter.sceneCards ?? null,
+            ...(!skippedPageContracts.has(item.chapter.id) ? {
+              taskSheet: item.chapter.taskSheet?.trim() || null,
+              sceneCards: item.chapter.sceneCards ?? null,
+            } : {}),
           },
         });
         item.chapter.chapterId = created.id;
@@ -131,13 +171,15 @@ export class VolumeChapterSyncService {
           data: {
             title: item.chapter.title,
             order: item.chapter.chapterOrder,
-            expectation: item.chapter.purpose?.trim() || item.chapter.summary,
+            expectation: item.chapter.summary,
             targetWordCount: item.chapter.targetWordCount ?? null,
             conflictLevel: item.chapter.conflictLevel ?? null,
             revealLevel: item.chapter.revealLevel ?? null,
             mustAvoid: item.chapter.mustAvoid ?? null,
-            taskSheet: item.chapter.taskSheet?.trim() || null,
-            sceneCards: item.chapter.sceneCards ?? null,
+            ...(!skippedPageContracts.has(item.chapter.id) ? {
+              taskSheet: item.chapter.taskSheet?.trim() || null,
+              sceneCards: item.chapter.sceneCards ?? null,
+            } : {}),
             ...(!item.preserveWorkflowState
               ? {
                 generationState: "planned",
@@ -172,6 +214,17 @@ export class VolumeChapterSyncService {
         },
       });
       await persistActiveVolumeWorkspace(tx, novelId, linkedDocument, versionId);
+      for (const volume of linkedDocument.volumes) for (const chapter of volume.chapters) {
+        const range = input.executionContractChapterRange;
+        if (!range || (chapter.chapterOrder >= range.startOrder && chapter.chapterOrder <= range.endOrder)) {
+          if (skippedPageContracts.has(chapter.id)) continue;
+          await completePageContractSync(tx, novelId, chapter);
+        }
+      }
+      const warnings = linkedDocument.volumes.flatMap(volume => volume.chapters)
+        .filter(chapter => skippedPageContracts.has(chapter.id)).map(chapter =>
+          `第${chapter.chapterOrder}章《${chapter.title}》需依据新合同重新准备任务单和场景卡，本次跳过其执行文本同步；请重新准备后再同步或写作。`);
+      if (warnings.length) plan.preview.warnings = warnings;
     });
 
     if (options.emitEvent !== false) {
@@ -186,9 +239,11 @@ export class VolumeChapterSyncService {
   private assertSyncableChapterExecutionContracts(
     document: VolumePlanDocument,
     chapterRange?: VolumeSyncInput["executionContractChapterRange"],
+    skippedPageContracts: ReadonlySet<string> = new Set(),
   ): void {
     for (const volume of document.volumes) {
       for (const chapter of volume.chapters) {
+        if (skippedPageContracts.has(chapter.id)) continue;
         if (
           chapterRange
           && (chapter.chapterOrder < chapterRange.startOrder || chapter.chapterOrder > chapterRange.endOrder)

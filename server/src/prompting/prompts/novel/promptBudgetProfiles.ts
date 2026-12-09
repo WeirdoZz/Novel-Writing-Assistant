@@ -1,9 +1,11 @@
 import type { PromptBudgetProfile } from "@ai-novel/shared/types/chapterRuntime";
+import { DEFAULT_MODEL_OUTPUT_TOKENS } from "@ai-novel/shared/types/llm";
 
 export const NOVEL_PROMPT_BUDGETS = {
   directorCandidates: 1200,
   directorCandidatePatch: 1200,
   directorBookContract: 1400,
+  creativeCarryoverContract: 1600,
   directorBlueprint: 2400,
   storyMacroDecomposition: 1800,
   storyMacroFieldRegeneration: 1600,
@@ -16,7 +18,7 @@ export const NOVEL_PROMPT_BUDGETS = {
   volumeRebalance: 1600,
   chapterWriter: 2600,
   chapterAcceptance: 1200,
-  chapterArtifactDelta: 1400,
+  chapterArtifactDelta: 2600,
   chapterEditorWorkspaceDiagnosis: 1400,
   chapterEditorUserIntent: 900,
   chapterEditorRewrite: 1400,
@@ -26,6 +28,43 @@ export const NOVEL_PROMPT_BUDGETS = {
   chapterSummary: 1000,
 } as const;
 
+const VOLUME_STRATEGY_OUTPUT_TOKEN_FLOOR = 1_800;
+const VOLUME_STRATEGY_OUTPUT_TOKENS_PER_VOLUME = 160;
+const VOLUME_STRATEGY_OUTPUT_TOKEN_CEILING = 5_200;
+
+export function resolveVolumeStrategyOutputTokenBudget(expectedVolumeCount: number): number {
+  const normalizedVolumeCount = Number.isFinite(expectedVolumeCount)
+    ? Math.max(1, Math.round(expectedVolumeCount))
+    : 1;
+  return Math.min(
+    VOLUME_STRATEGY_OUTPUT_TOKEN_CEILING,
+    Math.max(
+      VOLUME_STRATEGY_OUTPUT_TOKEN_FLOOR,
+      1_200 + normalizedVolumeCount * VOLUME_STRATEGY_OUTPUT_TOKENS_PER_VOLUME,
+    ),
+  );
+}
+
+const DIRECTOR_CANDIDATES_OUTPUT_TOKEN_FLOOR = DEFAULT_MODEL_OUTPUT_TOKENS;
+const DIRECTOR_CANDIDATES_OUTPUT_TOKENS_PER_CANDIDATE = 4_096;
+const DIRECTOR_CANDIDATES_OUTPUT_TOKEN_CEILING = 32_768;
+
+// Book-level candidate batches carry several full direction drafts. The floor
+// scales with the requested candidate count so a larger batch never runs on
+// the same budget as a single direction.
+export function resolveDirectorCandidatesOutputTokenBudget(candidateCount: number): number {
+  const normalizedCount = Number.isFinite(candidateCount)
+    ? Math.max(1, Math.round(candidateCount))
+    : 1;
+  return Math.min(
+    DIRECTOR_CANDIDATES_OUTPUT_TOKEN_CEILING,
+    Math.max(
+      DIRECTOR_CANDIDATES_OUTPUT_TOKEN_FLOOR,
+      normalizedCount * DIRECTOR_CANDIDATES_OUTPUT_TOKENS_PER_CANDIDATE,
+    ),
+  );
+}
+
 export const RUNTIME_PROMPT_BUDGET_PROFILES: PromptBudgetProfile[] = [
   {
     promptId: "novel.chapter.writer",
@@ -34,8 +73,7 @@ export const RUNTIME_PROMPT_BUDGET_PROFILES: PromptBudgetProfile[] = [
       "chapter_boundary",
       "chapter_mission",
       "previous_chapter_tail",
-      "timeline_context",
-      "previous_chapter_hook",
+      "reader_experience",
       "character_hard_facts",
       "payoff_directives",
       "style_contract",

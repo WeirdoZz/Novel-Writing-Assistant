@@ -1,5 +1,5 @@
 import { prisma } from "../../../db/prisma";
-import { novelEventBus } from "../../../events";
+import { novelEventBus } from "../../../events/publisher";
 import type { NovelEvent } from "../../../events/types";
 
 /**
@@ -82,6 +82,13 @@ export const batchContextCache = new BatchContextCache();
 
 // character 变更 → 失效该小说稳定层
 novelEventBus.on(
+  "novel:updated",
+  (event: Extract<NovelEvent, { type: "novel:updated" }>) => {
+    batchContextCache.invalidate(event.payload.novelId);
+  },
+);
+
+novelEventBus.on(
   "character:changed",
   (event: Extract<NovelEvent, { type: "character:changed" }>) => {
     batchContextCache.invalidate(event.payload.novelId);
@@ -100,6 +107,13 @@ novelEventBus.on(
 novelEventBus.on(
   "outline:revised",
   (event: Extract<NovelEvent, { type: "outline:revised" }>) => {
+    batchContextCache.invalidate(event.payload.novelId);
+  },
+);
+
+novelEventBus.on(
+  "book-contract:updated",
+  (event: Extract<NovelEvent, { type: "book-contract:updated" }>) => {
     batchContextCache.invalidate(event.payload.novelId);
   },
 );
@@ -123,13 +137,17 @@ async function fetchNovelRow(novelId: string) {
     include: {
       world: true,
       genre: {
-        select: { name: true },
+        select: { name: true, description: true, template: true },
       },
       characters: true,
+      bookContract: true,
       storyMacroPlan: true,
       volumePlans: {
         orderBy: { sortOrder: "asc" },
         include: {
+          sourceVersion: {
+            select: { contentJson: true },
+          },
           chapters: {
             orderBy: { chapterOrder: "asc" },
             select: { chapterOrder: true },

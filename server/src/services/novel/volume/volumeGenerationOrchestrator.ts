@@ -1,4 +1,6 @@
+import {loadGenerationContext,prepareChapterDetailPrompt} from "./generation";
 import type {
+  VolumeCountGuidance,
   VolumeGenerationScope,
   VolumePlanDocument,
 } from "@ai-novel/shared/types/novel";
@@ -21,7 +23,7 @@ import {
   createVolumeStrategyPrompt,
   volumeStrategyCritiquePrompt,
 } from "../../../prompting/prompts/novel/volume/strategy.prompts";
-import { buildStoryModePromptBlock, normalizeStoryModeOutput } from "../../storyMode/storyModeProfile";
+import { resolveVolumeStrategyOutputTokenBudget } from "../../../prompting/prompts/novel/promptBudgetProfiles";
 import type { StoryMacroPlanService } from "../storyMacro/StoryMacroPlanService";
 import {
   inferRequiredChapterCountFromBeatSheet,
@@ -47,10 +49,12 @@ import {
 import type {
   VolumeGenerateOptions,
   VolumeGenerationPhase,
+  VolumeGenerationPhaseEvent,
   VolumeGenerationNovel,
   VolumeWorkspace,
 } from "./volumeModels";
 import { buildVolumeWorkspaceDocument } from "./volumeWorkspaceDocument";
+import { readPageContractPreparation } from "./pageContract";
 import { formatChapterDetailModeLabel } from "./chapterDetailModeLabel";
 import {
   generateBeatSheet,
@@ -59,14 +63,24 @@ import {
 import {
   MAX_VOLUME_COUNT,
   buildVolumeCountGuidance,
+  isInitializationPlaceholderVolumeWorkspace,
 } from "@ai-novel/shared/types/volumePlanning";
 
 type StoryMacroPlanResult = Awaited<ReturnType<StoryMacroPlanService["getPlan"]>> | null;
+
+export function resolveFixedRecommendedVolumeCount(
+  guidance: Pick<VolumeCountGuidance, "userPreferredVolumeCount" | "respectedExistingVolumeCount">,
+): number | null {
+  return guidance.userPreferredVolumeCount
+    ?? guidance.respectedExistingVolumeCount
+    ?? null;
+}
 
 async function notifyVolumeGenerationPhase(input: {
   novelId: string;
   scope: VolumeGenerationScope;
   phase: VolumeGenerationPhase;
+  chapterProgress?: VolumeGenerationPhaseEvent["chapterProgress"];
   label: string;
   options: VolumeGenerateOptions;
 }): Promise<void> {
@@ -77,91 +91,10 @@ async function notifyVolumeGenerationPhase(input: {
     scope: input.scope,
     phase: input.phase,
     label: input.label,
+    chapterProgress: input.chapterProgress,
   });
 }
 
-async function loadGenerationContext(params: {
-  novelId: string;
-  workspace: VolumeWorkspace;
-  storyMacroPlanService: Pick<StoryMacroPlanService, "getPlan">;
-}): Promise<{
-  novel: VolumeGenerationNovel;
-  storyMacroPlan: StoryMacroPlanResult;
-}> {
-  const { novelId, storyMacroPlanService } = params;
-  const [rawNovel, storyMacroPlan] = await Promise.all([
-    prisma.novel.findUnique({
-      where: { id: novelId },
-      select: {
-        title: true,
-        description: true,
-        targetAudience: true,
-        bookSellingPoint: true,
-        competingFeel: true,
-        first30ChapterPromise: true,
-        commercialTagsJson: true,
-        estimatedChapterCount: true,
-        narrativePov: true,
-        pacePreference: true,
-        emotionIntensity: true,
-        primaryStoryMode: {
-          select: {
-            id: true,
-            name: true,
-            description: true,
-            template: true,
-            parentId: true,
-            profileJson: true,
-            createdAt: true,
-            updatedAt: true,
-          },
-        },
-        secondaryStoryMode: {
-          select: {
-            id: true,
-            name: true,
-            description: true,
-            template: true,
-            parentId: true,
-            profileJson: true,
-            createdAt: true,
-            updatedAt: true,
-          },
-        },
-        genre: {
-          select: { name: true },
-        },
-        characters: {
-          orderBy: { createdAt: "asc" },
-          select: {
-            name: true,
-            role: true,
-            currentGoal: true,
-            currentState: true,
-          },
-        },
-      },
-    }),
-    storyMacroPlanService.getPlan(novelId).catch(() => null),
-  ]);
-
-  if (!rawNovel) {
-    throw new Error("小说不存在。");
-  }
-
-  const novel: VolumeGenerationNovel = {
-    ...rawNovel,
-    storyModePromptBlock: buildStoryModePromptBlock({
-      primary: rawNovel.primaryStoryMode ? normalizeStoryModeOutput(rawNovel.primaryStoryMode) : null,
-      secondary: rawNovel.secondaryStoryMode ? normalizeStoryModeOutput(rawNovel.secondaryStoryMode) : null,
-    }),
-  };
-
-  return {
-    novel,
-    storyMacroPlan,
-  };
-}
 
 async function generateStrategy(params: {
   document: VolumePlanDocument;
@@ -172,13 +105,17 @@ async function generateStrategy(params: {
 }): Promise<VolumePlanDocument> {
   const { document, novel, workspace, storyMacroPlan, options } = params;
   const chapterBudget = deriveChapterBudget({ novel, workspace, options });
+  const placeholderWorkspace = isInitializationPlaceholderVolumeWorkspace(workspace.volumes);
   const volumeCountGuidance = buildVolumeCountGuidance({
     chapterBudget,
-    existingVolumeCount: workspace.volumes.length,
-    respectExistingVolumeCount: options.respectExistingVolumeCount,
+    existingVolumeCount: placeholderWorkspace ? 0 : workspace.volumes.length,
+    respectExistingVolumeCount: placeholderWorkspace ? false : options.respectExistingVolumeCount,
     userPreferredVolumeCount: options.userPreferredVolumeCount,
     maxVolumeCount: MAX_VOLUME_COUNT,
   });
+  const fixedRecommendedVolumeCount = resolveFixedRecommendedVolumeCount(volumeCountGuidance);
+  const expectedVolumeCount = fixedRecommendedVolumeCount
+    ?? volumeCountGuidance.decisionVolumeCountRange.max;
   await notifyVolumeGenerationPhase({
     novelId: document.novelId,
     scope: "strategy",
@@ -190,7 +127,8 @@ async function generateStrategy(params: {
     asset: createVolumeStrategyPrompt({
       maxVolumeCount: MAX_VOLUME_COUNT,
       allowedVolumeCountRange: volumeCountGuidance.allowedVolumeCountRange,
-      fixedRecommendedVolumeCount: volumeCountGuidance.userPreferredVolumeCount,
+      decisionVolumeCountRange: volumeCountGuidance.decisionVolumeCountRange,
+      fixedRecommendedVolumeCount,
       hardPlannedVolumeRange: volumeCountGuidance.hardPlannedVolumeRange,
     }),
     promptInput: {
@@ -211,6 +149,7 @@ async function generateStrategy(params: {
       provider: options.provider,
       model: options.model,
       temperature: options.temperature ?? 0.3,
+      automaticMaxTokens: resolveVolumeStrategyOutputTokenBudget(expectedVolumeCount),
       novelId: document.novelId,
       taskId: options.taskId,
       stage: "volume_strategy",
@@ -284,15 +223,21 @@ async function generateSkeleton(params: {
   if (!document.strategyPlan) {
     throw new Error("请先生成卷战略建议。");
   }
+  if (document.critiqueReport?.overallRisk === "high") {
+    throw new Error("当前卷战略审查为高风险，请先重新生成或修订卷战略，再生成卷骨架。");
+  }
   const chapterBudget = deriveChapterBudget({ novel, workspace, options });
+  const placeholderWorkspace = isInitializationPlaceholderVolumeWorkspace(workspace.volumes);
   const volumeCountGuidance = buildVolumeCountGuidance({
     chapterBudget,
-    existingVolumeCount: workspace.volumes.length,
-    respectExistingVolumeCount: options.respectExistingVolumeCount,
+    existingVolumeCount: placeholderWorkspace ? 0 : workspace.volumes.length,
+    respectExistingVolumeCount: placeholderWorkspace ? false : options.respectExistingVolumeCount,
     userPreferredVolumeCount: options.userPreferredVolumeCount,
     maxVolumeCount: MAX_VOLUME_COUNT,
   });
-  const targetVolumeCount = document.strategyPlan.recommendedVolumeCount;
+  const targetVolumeCount = Math.max(1, Math.round(
+    options.skeletonVolumeCount ?? document.strategyPlan.recommendedVolumeCount,
+  ));
   await notifyVolumeGenerationPhase({
     novelId: document.novelId,
     scope: "skeleton",
@@ -324,6 +269,7 @@ async function generateSkeleton(params: {
       provider: options.provider,
       model: options.model,
       temperature: options.temperature ?? 0.35,
+      maxTokens: Math.min(6_000, 800 + targetVolumeCount * 520),
       novelId: document.novelId,
       taskId: options.taskId,
       stage: "volume_strategy",
@@ -411,10 +357,11 @@ async function generateChapterList(params: {
     workspace,
     storyMacroPlan,
     options,
-    notifyPhase: async (label) => notifyVolumeGenerationPhase({
+    notifyPhase: async (label, chapterProgress) => notifyVolumeGenerationPhase({
       novelId: document.novelId,
       scope: "chapter_list",
       phase: "prompt",
+      chapterProgress,
       label,
       options,
     }),
@@ -426,6 +373,17 @@ async function generateChapterList(params: {
       }
       : undefined,
   });
+  if ((options.generationMode ?? "full_volume") === "single_beat") {
+    await options.onIntermediateDocument?.({
+      scope: "chapter_list",
+      document: mergedDocument,
+      isFinal: true,
+      targetVolumeId: targetVolume.id,
+      targetBeatKey: options.targetBeatKey,
+      generationMode: options.generationMode,
+    });
+    return mergedDocument;
+  }
   const rebalancedDocument = await generateRebalance({
     document: mergedDocument,
     novel,
@@ -463,17 +421,8 @@ async function generateChapterDetail(params: {
     throw new Error("生成章节细化时必须指定 detailMode。");
   }
 
-  const promptInput = {
-    novel,
-    workspace,
-    storyMacroPlan,
-    strategyPlan: document.strategyPlan,
-    targetVolume,
-    targetBeatSheet: getBeatSheet(document, targetVolume.id),
-    targetChapter,
-    guidance: options.guidance,
-    detailMode,
-  };
+  const promptInput=await prepareChapterDetailPrompt({document,novel,workspace,storyMacroPlan,options,targetVolume,targetChapter,detailMode,db:prisma});
+  const {previousChapterResult}=promptInput;
   await notifyVolumeGenerationPhase({
     novelId: document.novelId,
     scope: "chapter_detail",
@@ -527,9 +476,11 @@ async function generateChapterDetail(params: {
         output: await generateChapterTaskSheetDetail({
           promptInput: {
             ...promptInput,
+            previousChapterResult,
             detailMode: "task_sheet",
           },
           options,
+          pageContract: await readPageContractPreparation(prisma, document.novelId, targetChapter),
         }),
       };
 
@@ -585,6 +536,7 @@ export async function generateVolumePlanDocument(params: {
     workspace,
     storyMacroPlanService,
   });
+  if (options.confirmedCast?.length) novel.confirmedCast = options.confirmedCast;
   const currentWorkspace: VolumeWorkspace = {
     ...workspace,
     ...baseDocument,

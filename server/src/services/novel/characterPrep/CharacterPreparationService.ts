@@ -13,6 +13,8 @@ import type {
   SupplementalCharacterGenerationResult,
 } from "@ai-novel/shared/types/novel";
 import type { LLMProvider } from "@ai-novel/shared/types/llm";
+import type {CharacterCastOptionMember, Prisma} from "@prisma/client";
+import {saveOpeningCast} from "./opening/saveOpeningCast";
 import { prisma } from "../../../db/prisma";
 import { runStructuredPrompt } from "../../../prompting/core/promptRunner";
 import { buildCharacterCastContextBlocks } from "../../../prompting/prompts/novel/characterPreparation.contextBlocks";
@@ -29,6 +31,7 @@ import {
   type CharacterVisibleProfileGenerateOptions,
 } from "../characterProfile/CharacterVisibleProfileService";
 import { CharacterDynamicsService } from "../dynamics/CharacterDynamicsService";
+import { CharacterMindService } from "../characterMind/CharacterMindService";
 import { CharacterPreparationSupplementalService } from "./characterPreparationSupplemental";
 import {
   parseCharacterProhibitionsJson,
@@ -52,9 +55,42 @@ interface CharacterPrepOptions {
 }
 
 interface CharacterCastApplyOptions {
+  requireEmptyCast?: boolean;
   overrideQualityGate?: boolean;
   visibleProfileGeneration?: CharacterVisibleProfileGenerateOptions;
-  postApplyMode?: "sync" | "background";
+  postApplyMode?: "sync" | "background" | "deferred";
+}
+
+function openingMemberInput(member: CharacterCastOptionMember) {
+  return {
+    name: member.name,
+    role: member.role,
+    gender: member.gender as "male" | "female" | "other" | "unknown",
+    castRole: member.castRole,
+    storyFunction: member.storyFunction,
+    relationToProtagonist: member.relationToProtagonist ?? undefined,
+    personality: member.personality ?? undefined,
+    background: member.background ?? undefined,
+    development: member.development ?? undefined,
+    identityLabel: member.identityLabel ?? undefined,
+    factionLabel: member.factionLabel ?? undefined,
+    stanceLabel: member.stanceLabel ?? undefined,
+    powerLevel: member.powerLevel ?? undefined,
+    realm: member.realm ?? undefined,
+    currentLocation: member.currentLocation ?? undefined,
+    availability: member.availability ?? undefined,
+    prohibitions: parseCharacterProhibitionsJson(member.prohibitionsJson),
+    outerGoal: member.outerGoal ?? undefined,
+    innerNeed: member.innerNeed ?? undefined,
+    fear: member.fear ?? undefined,
+    wound: member.wound ?? undefined,
+    misbelief: member.misbelief ?? undefined,
+    secret: member.secret ?? undefined,
+    moralLine: member.moralLine ?? undefined,
+    firstImpression: member.firstImpression ?? undefined,
+    currentGoal: member.outerGoal ?? undefined,
+    currentState: "等待进入正文",
+  };
 }
 
 function toOptionalText(value: string | null | undefined): string | null {
@@ -215,6 +251,7 @@ function serializeCharacterCastOptionWithQuality(
 export class CharacterPreparationService {
   private readonly novelContextService = new NovelContextService();
   private readonly characterDynamicsService = new CharacterDynamicsService();
+  private readonly characterMindService = new CharacterMindService();
   private readonly characterVisibleProfileService = new CharacterVisibleProfileService();
   private readonly worldContextGateway = new WorldContextGateway();
   private readonly supplementalService = new CharacterPreparationSupplementalService(
@@ -311,6 +348,7 @@ export class CharacterPreparationService {
     });
     const contextBlocks = buildCharacterCastContextBlocks({
       projectTitle: novel.title,
+      estimatedChapterCount: novel.estimatedChapterCount,
       storyInput: storyInput || "暂无直接故事输入，请结合书级约束补齐真实可入戏角色。",
       genreName: novel.genre?.name ?? null,
       storyModeBlock,
@@ -374,6 +412,47 @@ export class CharacterPreparationService {
         error,
       });
     }
+
+    try {
+      await this.characterMindService.bootstrapMindStates(
+        input.novelId,
+        input.characterIds,
+        input.visibleProfileGeneration,
+      );
+    } catch (error) {
+      console.warn("[character-cast-apply] 角色思路线补齐失败", {
+        ...logContext,
+        stage: "character_mind",
+        error,
+      });
+    }
+  }
+
+  async runDeferredEnhancements(
+    novelId: string,
+    visibleProfileGeneration?: CharacterVisibleProfileGenerateOptions,
+  ): Promise<void> {
+    const [appliedOption, characters] = await Promise.all([
+      prisma.characterCastOption.findFirst({
+        where: { novelId, status: "applied" },
+        orderBy: { updatedAt: "desc" },
+        select: { id: true },
+      }),
+      prisma.character.findMany({
+        where: { novelId },
+        orderBy: { createdAt: "asc" },
+        select: { id: true },
+      }),
+    ]);
+    if (!appliedOption || characters.length === 0) {
+      return;
+    }
+    await this.runPostApplyEnhancements({
+      novelId,
+      optionId: appliedOption.id,
+      characterIds: characters.map((character) => character.id),
+      visibleProfileGeneration,
+    });
   }
 
   private async normalizeCharacterCastOptions(
@@ -395,6 +474,7 @@ export class CharacterPreparationService {
   }
 
   private async repairCharacterCastOptions(input: {
+    novelId: string;
     parsed: CharacterCastOptionResponseParsed;
     assessment: CharacterCastBatchAssessment;
     contextBlocks: ReturnType<typeof buildCharacterCastContextBlocks>;
@@ -408,6 +488,7 @@ export class CharacterPreparationService {
       },
       contextBlocks: input.contextBlocks,
       options: {
+        novelId: input.novelId,
         provider: input.options.provider,
         model: input.options.model,
         temperature: Math.max(0.2, Math.min(input.options.temperature ?? 0.55, 0.6)),
@@ -558,6 +639,7 @@ export class CharacterPreparationService {
       },
       contextBlocks: context.contextBlocks,
       options: {
+        novelId,
         provider: options.provider,
         model: options.model,
         temperature: options.temperature ?? 0.5,
@@ -569,6 +651,7 @@ export class CharacterPreparationService {
     let assessment = assessCharacterCastBatch(parsed.options, context.storyInput);
     if (assessment.autoApplicableOptionIndex === null) {
       parsed = await this.repairCharacterCastOptions({
+        novelId,
         parsed,
         assessment,
         contextBlocks: context.contextBlocks,
@@ -624,141 +707,140 @@ export class CharacterPreparationService {
       orderBy: { createdAt: "asc" },
     });
 
+    if (options.requireEmptyCast && existingCharacters.length > 0) {
+      throw new Error("本书已有角色，请保留角色资料后重新准备阵容。");
+    }
     const characterIdByName = new Map<string, string>();
     const involvedCharacterIds: string[] = [];
     let createdCount = 0;
     let updatedCount = 0;
 
-    for (const member of option.members) {
-      const matched = existingCharacters.find((item) => item.name === member.name);
-      if (matched) {
-        updatedCount += 1;
-        const updated = await this.novelContextService.updateCharacter(novelId, matched.id, {
-          name: member.name,
-          role: member.role,
-          gender: member.gender as "male" | "female" | "other" | "unknown",
-          castRole: member.castRole,
-          storyFunction: member.storyFunction,
-          relationToProtagonist: member.relationToProtagonist ?? undefined,
-          personality: fillIfMissing(matched.personality, member.personality),
-          background: fillIfMissing(matched.background, member.background),
-          development: fillIfMissing(matched.development, member.development),
-          identityLabel: fillIfMissing(matched.identityLabel, member.identityLabel),
-          factionLabel: fillIfMissing(matched.factionLabel, member.factionLabel),
-          stanceLabel: fillIfMissing(matched.stanceLabel, member.stanceLabel),
-          powerLevel: fillIfMissing(matched.powerLevel, member.powerLevel),
-          realm: fillIfMissing(matched.realm, member.realm),
-          currentLocation: fillIfMissing(matched.currentLocation, member.currentLocation),
-          availability: fillIfMissing(matched.availability, member.availability),
-          prohibitions: parseCharacterProhibitionsJson(matched.prohibitionsJson).length === 0
-            ? parseCharacterProhibitionsJson(member.prohibitionsJson)
-            : undefined,
-          outerGoal: member.outerGoal ?? undefined,
-          innerNeed: member.innerNeed ?? undefined,
-          fear: member.fear ?? undefined,
-          wound: member.wound ?? undefined,
-          misbelief: member.misbelief ?? undefined,
-          secret: member.secret ?? undefined,
-          moralLine: member.moralLine ?? undefined,
-          firstImpression: member.firstImpression ?? undefined,
-        });
-        involvedCharacterIds.push(updated.id);
-        characterIdByName.set(updated.name, updated.id);
-        continue;
+    const saveRelationsAndOption = async (db: Prisma.TransactionClient, replace: boolean) => {
+      const uniqueCharacterIds = Array.from(new Set(involvedCharacterIds));
+      if (replace) await db.characterRelation.deleteMany({
+        where: {
+          novelId,
+          OR: [
+            { sourceCharacterId: { in: uniqueCharacterIds } },
+            { targetCharacterId: { in: uniqueCharacterIds } },
+          ],
+        },
+      });
+
+      const seenRelationKeys = new Set<string>();
+      const relationRows = option.relations
+        .map((relation) => {
+          const sourceCharacterId = characterIdByName.get(relation.sourceName);
+          const targetCharacterId = characterIdByName.get(relation.targetName);
+          if (!sourceCharacterId || !targetCharacterId || sourceCharacterId === targetCharacterId) {
+            return null;
+          }
+          const relationKey = `${sourceCharacterId}:${targetCharacterId}`;
+          if (seenRelationKeys.has(relationKey)) {
+            return null;
+          }
+          seenRelationKeys.add(relationKey);
+          return {
+            novelId,
+            sourceCharacterId,
+            targetCharacterId,
+            surfaceRelation: relation.surfaceRelation,
+            hiddenTension: relation.hiddenTension || null,
+            conflictSource: relation.conflictSource || null,
+            secretAsymmetry: relation.secretAsymmetry || null,
+            dynamicLabel: relation.dynamicLabel || null,
+            nextTurnPoint: relation.nextTurnPoint || null,
+          };
+        })
+        .filter((item): item is NonNullable<typeof item> => Boolean(item));
+
+      if (!replace && relationRows.length !== option.relations.length) throw new Error("阵容包含无效的人物关系，请重新核对角色名单。");
+      if (relationRows.length > 0) {
+        await db.characterRelation.createMany({ data: relationRows });
       }
 
-      createdCount += 1;
-      const created = await this.novelContextService.createCharacter(novelId, {
-        name: member.name,
-        role: member.role,
-        gender: member.gender as "male" | "female" | "other" | "unknown",
-        castRole: member.castRole,
-        storyFunction: member.storyFunction,
-        relationToProtagonist: member.relationToProtagonist ?? undefined,
-        personality: member.personality ?? undefined,
-        background: member.background ?? undefined,
-        development: member.development ?? undefined,
-        identityLabel: member.identityLabel ?? undefined,
-        factionLabel: member.factionLabel ?? undefined,
-        stanceLabel: member.stanceLabel ?? undefined,
-        powerLevel: member.powerLevel ?? undefined,
-        realm: member.realm ?? undefined,
-        currentLocation: member.currentLocation ?? undefined,
-        availability: member.availability ?? undefined,
-        prohibitions: parseCharacterProhibitionsJson(member.prohibitionsJson),
-        outerGoal: member.outerGoal ?? undefined,
-        innerNeed: member.innerNeed ?? undefined,
-        fear: member.fear ?? undefined,
-        wound: member.wound ?? undefined,
-        misbelief: member.misbelief ?? undefined,
-        secret: member.secret ?? undefined,
-        moralLine: member.moralLine ?? undefined,
-        firstImpression: member.firstImpression ?? undefined,
-        currentGoal: member.outerGoal ?? undefined,
-        currentState: "等待进入正文",
+      if (replace) await db.characterCastOption.updateMany({
+        where: { novelId },
+        data: { status: "draft" },
       });
-      involvedCharacterIds.push(created.id);
-      characterIdByName.set(created.name, created.id);
+      await db.characterCastOption.update({
+        where: { id: option.id },
+        data: { status: "applied" },
+      });
+      return relationRows.length;
+    };
+
+    let relationCount = 0;
+    if (options.requireEmptyCast) {
+      const members = option.members.map(member => {
+        const {prohibitions, ...fields} = openingMemberInput(member);
+        return {...fields, prohibitionsJson: serializeCharacterProhibitions(prohibitions)};
+      });
+      await saveOpeningCast(novelId, members, async (tx, rows) => {
+        for (const row of rows) {
+          involvedCharacterIds.push(row.id);
+          characterIdByName.set(row.name, row.id);
+        }
+        relationCount = await saveRelationsAndOption(tx, false);
+      });
+      createdCount = involvedCharacterIds.length;
+    } else {
+      for (const member of option.members) {
+        const matched = existingCharacters.find((item) => item.name === member.name);
+        if (matched) {
+          updatedCount += 1;
+          const updated = await this.novelContextService.updateCharacter(novelId, matched.id, {
+            name: member.name,
+            role: member.role,
+            gender: member.gender as "male" | "female" | "other" | "unknown",
+            castRole: member.castRole,
+            storyFunction: member.storyFunction,
+            relationToProtagonist: member.relationToProtagonist ?? undefined,
+            personality: fillIfMissing(matched.personality, member.personality),
+            background: fillIfMissing(matched.background, member.background),
+            development: fillIfMissing(matched.development, member.development),
+            identityLabel: fillIfMissing(matched.identityLabel, member.identityLabel),
+            factionLabel: fillIfMissing(matched.factionLabel, member.factionLabel),
+            stanceLabel: fillIfMissing(matched.stanceLabel, member.stanceLabel),
+            powerLevel: fillIfMissing(matched.powerLevel, member.powerLevel),
+            realm: fillIfMissing(matched.realm, member.realm),
+            currentLocation: fillIfMissing(matched.currentLocation, member.currentLocation),
+            availability: fillIfMissing(matched.availability, member.availability),
+            prohibitions: parseCharacterProhibitionsJson(matched.prohibitionsJson).length === 0
+              ? parseCharacterProhibitionsJson(member.prohibitionsJson)
+              : undefined,
+            outerGoal: member.outerGoal ?? undefined,
+            innerNeed: member.innerNeed ?? undefined,
+            fear: member.fear ?? undefined,
+            wound: member.wound ?? undefined,
+            misbelief: member.misbelief ?? undefined,
+            secret: member.secret ?? undefined,
+            moralLine: member.moralLine ?? undefined,
+            firstImpression: member.firstImpression ?? undefined,
+          });
+          involvedCharacterIds.push(updated.id);
+          characterIdByName.set(updated.name, updated.id);
+          continue;
+        }
+
+        createdCount += 1;
+        const created = await this.novelContextService.createCharacter(novelId, openingMemberInput(member));
+        involvedCharacterIds.push(created.id);
+        characterIdByName.set(created.name, created.id);
+      }
+      relationCount = await saveRelationsAndOption(prisma, true);
     }
 
     const uniqueCharacterIds = Array.from(new Set(involvedCharacterIds));
-    await prisma.characterRelation.deleteMany({
-      where: {
-        novelId,
-        OR: [
-          { sourceCharacterId: { in: uniqueCharacterIds } },
-          { targetCharacterId: { in: uniqueCharacterIds } },
-        ],
-      },
-    });
-
-    const seenRelationKeys = new Set<string>();
-    const relationRows = option.relations
-      .map((relation) => {
-        const sourceCharacterId = characterIdByName.get(relation.sourceName);
-        const targetCharacterId = characterIdByName.get(relation.targetName);
-        if (!sourceCharacterId || !targetCharacterId || sourceCharacterId === targetCharacterId) {
-          return null;
-        }
-        const relationKey = `${sourceCharacterId}:${targetCharacterId}`;
-        if (seenRelationKeys.has(relationKey)) {
-          return null;
-        }
-        seenRelationKeys.add(relationKey);
-        return {
-          novelId,
-          sourceCharacterId,
-          targetCharacterId,
-          surfaceRelation: relation.surfaceRelation,
-          hiddenTension: relation.hiddenTension || null,
-          conflictSource: relation.conflictSource || null,
-          secretAsymmetry: relation.secretAsymmetry || null,
-          dynamicLabel: relation.dynamicLabel || null,
-          nextTurnPoint: relation.nextTurnPoint || null,
-        };
-      })
-      .filter((item): item is NonNullable<typeof item> => Boolean(item));
-
-    if (relationRows.length > 0) {
-      await prisma.characterRelation.createMany({ data: relationRows });
-    }
-
-    await prisma.characterCastOption.updateMany({
-      where: { novelId },
-      data: { status: "draft" },
-    });
-    await prisma.characterCastOption.update({
-      where: { id: option.id },
-      data: { status: "applied" },
-    });
-
     const postApplyInput = {
       novelId,
       optionId: option.id,
       characterIds: uniqueCharacterIds,
       visibleProfileGeneration: options.visibleProfileGeneration,
     };
-    if (options.postApplyMode === "background") {
+    if (options.postApplyMode === "deferred") {
+      // 快速开篇把增强资料延后到首章正文完成后，由持久化副作用任务补齐。
+    } else if (options.postApplyMode === "background") {
       void this.runPostApplyEnhancements(postApplyInput).catch((error) => {
         console.warn("[character-cast-apply] 阵容应用后台补齐任务失败", {
           novelId,
@@ -776,9 +858,9 @@ export class CharacterPreparationService {
       optionId: option.id,
       createdCount,
       updatedCount,
-      relationCount: relationRows.length,
+      relationCount,
       characterIds: uniqueCharacterIds,
-      primaryCharacterId: characterIdByName.get(option.members[0]?.name ?? "") ?? null,
+      primaryCharacterId: characterIdByName.get(option.members.find(member => member.castRole === "protagonist")?.name ?? option.members[0]?.name ?? "") ?? null,
       qualityOverrideApplied: hasQualityRisk && Boolean(options.overrideQualityGate),
       qualityWarnings: assessment.blockingReasons,
     };

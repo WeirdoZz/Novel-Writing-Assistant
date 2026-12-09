@@ -1,7 +1,12 @@
 import { z } from "zod";
-import { chapterSceneCardSchema } from "@ai-novel/shared/types/chapterLengthControl";
 import type { VolumeCountRange } from "@ai-novel/shared/types/novel";
+import {
+  getVolumeBeatSlot,
+  getVolumeBeatRoleLabel,
+  resolveVolumeBeatSlotKey,
+} from "@ai-novel/shared/types/volumeBeatSlots";
 import { MAX_VOLUME_COUNT } from "@ai-novel/shared/types/volumePlanning";
+import { volumeBeatSchema, validateVolumeBeatSlots } from "@ai-novel/shared/types/volumeBeatSheet";
 
 function normalizeObjectAlias(raw: unknown, aliasMap: Record<string, string[]>): unknown {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -137,8 +142,9 @@ function normalizeRebalanceDirection(value: unknown, actions?: unknown): unknown
 
 function normalizeBeatPayload(raw: unknown): unknown {
   const normalized = normalizeObjectAlias(raw, {
-    key: ["beatKey", "stageKey", "id"],
-    label: ["beatLabel", "stageLabel", "name", "title"],
+    key: ["beatKey", "stageKey", "id", "slot", "slotKey", "roleKey"],
+    label: ["beatLabel", "stageLabel", "roleLabel", "职能", "节奏职能"],
+    title: ["shortTitle", "customTitle", "displayTitle", "name", "短标题", "本卷标题"],
     summary: ["beatSummary", "description", "detail", "content", "摘要", "概要", "说明"],
     chapterSpanHint: [
       "chapterSpan",
@@ -169,8 +175,39 @@ function normalizeBeatPayload(raw: unknown): unknown {
   }
 
   const record = normalized as Record<string, unknown>;
+  const rawKey = typeof record.key === "string" ? record.key : "";
+  const rawLabel = typeof record.label === "string" ? record.label : "";
+  const rawTitle = typeof record.title === "string" ? record.title.trim() : "";
+  const resolvedKey = resolveVolumeBeatSlotKey(rawKey) ?? resolveVolumeBeatSlotKey(rawLabel);
+  const roleLabel = resolvedKey
+    ? getVolumeBeatRoleLabel(resolvedKey)
+    : (rawLabel.trim() || "节奏段");
+  const slot = resolvedKey ? getVolumeBeatSlot(resolvedKey) : null;
+  const aliasTokens = new Set(
+    [roleLabel, ...(slot?.aliases ?? [])]
+      .map((item) => item.trim().toLowerCase().replace(/[\s_\-·・]+/g, ""))
+      .filter(Boolean),
+  );
+  let title = rawTitle;
+  if (!title && rawLabel.trim() && rawLabel.trim() !== roleLabel) {
+    const prefix = `${roleLabel} · `;
+    const candidate = rawLabel.trim().startsWith(prefix)
+      ? rawLabel.trim().slice(prefix.length).trim()
+      : rawLabel.trim();
+    const candidateToken = candidate.toLowerCase().replace(/[\s_\-·・]+/g, "");
+    if (!aliasTokens.has(candidateToken)) {
+      title = candidate;
+    }
+  }
+  if (title === roleLabel || aliasTokens.has(title.toLowerCase().replace(/[\s_\-·・]+/g, ""))) {
+    title = "";
+  }
+
   return {
     ...record,
+    key: resolvedKey ?? rawKey.trim(),
+    label: roleLabel,
+    title: title || null,
     mustDeliver: normalizeStringArray(record.mustDeliver),
   };
 }
@@ -341,106 +378,40 @@ function normalizeRebalancePayload(raw: unknown): unknown {
   };
 }
 
-function normalizeSceneCardPayload(raw: unknown): unknown {
-  const normalized = normalizeObjectAlias(raw, {
-    key: ["sceneKey", "id"],
-    title: ["sceneTitle", "label", "name"],
-    purpose: ["objective", "goal", "summary"],
-    mustAdvance: ["mustAdvanceItems", "advanceItems", "deliverables"],
-    mustPreserve: ["mustPreserveItems", "preserveItems", "guardrails"],
-    entryState: ["startState", "sceneEntry", "openingState"],
-    exitState: ["endState", "sceneExit", "closingState"],
-    forbiddenExpansion: ["forbiddenExpansions", "mustAvoid", "forbidden"],
-    targetWordCount: ["target_word_count", "targetWords", "wordCount", "budget", "字数"],
-  });
-  if (!normalized || typeof normalized !== "object" || Array.isArray(normalized)) {
-    return normalized;
-  }
-  const record = normalized as Record<string, unknown>;
-  return {
-    ...record,
-    mustAdvance: normalizeStringArray(record.mustAdvance),
-    mustPreserve: normalizeStringArray(record.mustPreserve),
-    forbiddenExpansion: normalizeStringArray(record.forbiddenExpansion),
-    targetWordCount: normalizeInteger(record.targetWordCount),
-  };
-}
-
-function normalizeScenePlanPayload(raw: unknown): unknown {
-  const normalized = normalizeObjectAlias(raw, {
-    taskSheet: ["任务单", "task_sheet", "writingTask", "执行任务单"],
-    sceneCards: ["scenePlan", "scenes", "scene_cards", "sceneCardList"],
-  });
-  if (!normalized || typeof normalized !== "object" || Array.isArray(normalized)) {
-    return normalized;
-  }
-  const record = normalized as Record<string, unknown>;
-  return {
-    ...record,
-    sceneCards: Array.isArray(record.sceneCards)
-      ? record.sceneCards.map((item) => normalizeSceneCardPayload(item))
-      : record.sceneCards,
-  };
-}
-
-function normalizeBoundaryPayload(raw: unknown): unknown {
-  const normalized = normalizeObjectAlias(raw, {
-    exclusiveEvent: ["exclusive_event", "chapterExclusiveEvent", "独占事件", "核心独占事件"],
-    endingState: ["ending_state", "chapterEndingState", "章末状态", "本章结束状态"],
-    nextChapterEntryState: ["next_chapter_entry_state", "nextEntryState", "下章起始状态", "下章入口状态"],
-    conflictLevel: ["冲突等级", "conflict_level", "conflict"],
-    revealLevel: ["揭露等级", "reveal_level", "reveal"],
-    targetWordCount: ["目标字数", "target_word_count", "wordCount", "字数"],
-    mustAvoid: ["禁止事项", "避免事项", "must_avoid"],
-    payoffRefs: ["兑现关联", "payoff_refs", "payoffs", "关联兑现"],
-  });
-  if (!normalized || typeof normalized !== "object" || Array.isArray(normalized)) {
-    return normalized;
-  }
-  const record = normalized as Record<string, unknown>;
-  return {
-    ...record,
-    conflictLevel: normalizeInteger(record.conflictLevel),
-    revealLevel: normalizeInteger(record.revealLevel),
-    targetWordCount: normalizeInteger(record.targetWordCount),
-    payoffRefs: normalizeStringArray(record.payoffRefs),
-  };
-}
-
 const generatedVolumeSkeletonSchema = z.object({
-  title: z.string().trim().min(1),
-  summary: z.string().trim().optional().nullable(),
-  openingHook: z.string().trim().min(1),
-  mainPromise: z.string().trim().min(1),
-  primaryPressureSource: z.string().trim().min(1),
-  coreSellingPoint: z.string().trim().min(1),
-  escalationMode: z.string().trim().min(1),
-  protagonistChange: z.string().trim().min(1),
-  midVolumeRisk: z.string().trim().min(1),
-  climax: z.string().trim().min(1),
-  payoffType: z.string().trim().min(1),
-  nextVolumeHook: z.string().trim().min(1),
-  resetPoint: z.string().trim().optional().nullable(),
-  openPayoffs: z.array(z.string().trim().min(1)).default([]),
+  title: z.string().trim().min(1).max(80),
+  summary: z.string().trim().max(240).optional().nullable(),
+  openingHook: z.string().trim().min(1).max(160),
+  mainPromise: z.string().trim().min(1).max(160),
+  primaryPressureSource: z.string().trim().min(1).max(160),
+  coreSellingPoint: z.string().trim().min(1).max(160),
+  escalationMode: z.string().trim().min(1).max(160),
+  protagonistChange: z.string().trim().min(1).max(160),
+  midVolumeRisk: z.string().trim().min(1).max(160),
+  climax: z.string().trim().min(1).max(160),
+  payoffType: z.string().trim().min(1).max(120),
+  nextVolumeHook: z.string().trim().min(1).max(160),
+  resetPoint: z.string().trim().max(160).optional().nullable(),
+  openPayoffs: z.array(z.string().trim().min(1).max(120)).max(8).default([]),
 });
 
 const generatedChapterListItemSchema = z.object({
-  title: z.string().trim().min(1),
-  summary: z.string().trim().min(1),
+  title: z.string().trim().min(1).max(80),
+  summary: z.string().trim().min(1).max(420),
 });
 
 const generatedChapterBeatBlockItemSchema = z.preprocess((raw) => normalizeChapterListItemPayload(raw), z.object({
-  title: z.string().trim().min(1),
-  summary: z.string().trim().min(1),
-  beatKey: z.string().trim().min(1),
+  title: z.string().trim().min(1).max(80),
+  summary: z.string().trim().min(1).max(420),
+  beatKey: z.string().trim().min(1).max(64),
 }));
 
 const generatedVolumeStrategyVolumeSchema = z.object({
   sortOrder: z.number().int().min(1),
   planningMode: z.enum(["hard", "soft"]),
-  roleLabel: z.string().trim().min(1),
-  coreReward: z.string().trim().min(1),
-  escalationFocus: z.string().trim().min(1),
+  roleLabel: z.string().trim().min(1).max(32),
+  coreReward: z.string().trim().min(1).max(64),
+  escalationFocus: z.string().trim().min(1).max(64),
   uncertaintyLevel: z.enum(["low", "medium", "high"]),
 });
 
@@ -448,16 +419,10 @@ const generatedVolumeUncertaintySchema = z.object({
   targetType: z.enum(["book", "volume", "beat_sheet", "chapter_list"]),
   targetRef: z.string().trim().min(1),
   level: z.enum(["low", "medium", "high"]),
-  reason: z.string().trim().min(1),
+  reason: z.string().trim().min(1).max(64),
 });
 
-const generatedVolumeBeatSchema = z.preprocess(normalizeBeatPayload, z.object({
-  key: z.string().trim().min(1),
-  label: z.string().trim().min(1),
-  summary: z.string().trim().min(1),
-  chapterSpanHint: z.string().trim().min(1),
-  mustDeliver: z.array(z.string().trim().min(1)).min(1).max(6),
-}));
+const generatedVolumeBeatSchema = z.preprocess(normalizeBeatPayload, volumeBeatSchema);
 
 const generatedVolumeCritiqueIssueSchema = z.object({
   targetRef: z.string().trim().min(1),
@@ -495,8 +460,19 @@ export function createVolumeChapterBeatBlockSchema(config: {
   exactChapterCount?: number;
   expectedBeatKey?: string;
   expectedBeatLabel?: string | null;
+  characterIds?: string[];
 } = {}) {
   const { exactChapterCount, expectedBeatKey, expectedBeatLabel } = config;
+  const itemSchema = config.characterIds === undefined ? generatedChapterBeatBlockItemSchema : z.preprocess(
+    (raw) => normalizeChapterListItemPayload(raw), z.object({
+      title: z.string().trim().min(1).max(80), summary: z.string().trim().min(1).max(420),
+      beatKey: z.string().trim().min(1).max(64),
+      plannedCharacterIds: z.array(z.string().trim().min(1)).max(config.characterIds.length).superRefine((ids, ctx) => {
+        if (new Set(ids).size !== ids.length || ids.some(id => !config.characterIds!.includes(id))) {
+          ctx.addIssue({code:z.ZodIssueCode.custom,message:"出场安排只能使用角色目录中的 ID，不能重复或使用其他书籍角色。"});
+        }
+      }),
+    }));
   return z.preprocess(
     (raw) => normalizeChapterBeatBlockPayload(raw, { expectedBeatKey, expectedBeatLabel }),
     z.object({
@@ -504,8 +480,8 @@ export function createVolumeChapterBeatBlockSchema(config: {
     beatLabel: z.string().trim().min(1),
     chapterCount: z.number().int().min(1),
     chapters: typeof exactChapterCount === "number"
-      ? z.array(generatedChapterBeatBlockItemSchema).length(exactChapterCount)
-      : z.array(generatedChapterBeatBlockItemSchema).min(1).max(24),
+      ? z.array(itemSchema).length(exactChapterCount)
+      : z.array(itemSchema).min(1).max(24),
   }).superRefine((value, ctx) => {
     if (value.chapterCount !== value.chapters.length) {
       ctx.addIssue({
@@ -545,6 +521,7 @@ export function createVolumeChapterBeatBlockSchema(config: {
 export function createVolumeStrategySchema(config: {
   maxVolumeCount?: number;
   allowedVolumeCountRange?: VolumeCountRange | null;
+  decisionVolumeCountRange?: VolumeCountRange | null;
   fixedRecommendedVolumeCount?: number | null;
   hardPlannedVolumeRange?: VolumeCountRange | null;
 } = {}) {
@@ -553,6 +530,7 @@ export function createVolumeStrategySchema(config: {
     min: 1,
     max: maxVolumeCount,
   };
+  const decisionVolumeCountRange = config.decisionVolumeCountRange ?? allowedVolumeCountRange;
   const fixedRecommendedVolumeCount = typeof config.fixedRecommendedVolumeCount === "number"
     ? config.fixedRecommendedVolumeCount
     : null;
@@ -560,14 +538,17 @@ export function createVolumeStrategySchema(config: {
     min: 1,
     max: maxVolumeCount,
   };
+  const recommendedVolumeCountRange = fixedRecommendedVolumeCount === null
+    ? decisionVolumeCountRange
+    : allowedVolumeCountRange;
 
   return z.object({
-    recommendedVolumeCount: z.number().int().min(allowedVolumeCountRange.min).max(allowedVolumeCountRange.max),
+    recommendedVolumeCount: z.number().int().min(recommendedVolumeCountRange.min).max(recommendedVolumeCountRange.max),
     hardPlannedVolumeCount: z.number().int().min(hardPlannedVolumeRange.min).max(hardPlannedVolumeRange.max),
-    readerRewardLadder: z.string().trim().min(1),
-    escalationLadder: z.string().trim().min(1),
-    midpointShift: z.string().trim().min(1),
-    notes: z.string().trim().min(1),
+    readerRewardLadder: z.string().trim().min(1).max(160),
+    escalationLadder: z.string().trim().min(1).max(160),
+    midpointShift: z.string().trim().min(1).max(160),
+    notes: z.string().trim().min(1).max(160),
     volumes: z.array(generatedVolumeStrategyVolumeSchema).min(1).max(maxVolumeCount),
     uncertainties: z.array(generatedVolumeUncertaintySchema).max(maxVolumeCount).default([]),
   }).superRefine((value, ctx) => {
@@ -626,10 +607,10 @@ export function createVolumeStrategyCritiqueSchema() {
   });
 }
 
-export function createVolumeBeatSheetSchema() {
+export function createVolumeBeatSheetSchema(targetChapterCount?: number) {
   return z.preprocess(normalizeBeatSheetPayload, z.object({
-    beats: z.array(generatedVolumeBeatSchema).min(5).max(8),
-  }));
+    beats: z.array(generatedVolumeBeatSchema).min(1).max(8),
+  }).superRefine((value, ctx) => validateVolumeBeatSlots(value, ctx, targetChapterCount)));
 }
 
 export function createVolumeRebalanceSchema() {
@@ -638,57 +619,9 @@ export function createVolumeRebalanceSchema() {
   }));
 }
 
-export function createChapterPurposeSchema() {
-  return z.preprocess(
-    (raw) => normalizeObjectAlias(raw, {
-      purpose: ["章节目标", "chapterGoal", "goal", "objective"],
-    }),
-    z.object({
-      purpose: z.string().trim().min(1),
-    }),
-  );
-}
-
-export function createChapterBoundarySchema() {
-  return z.preprocess(normalizeBoundaryPayload, z.object({
-    exclusiveEvent: z.string().trim().min(1),
-    endingState: z.string().trim().min(1),
-    nextChapterEntryState: z.string().trim().min(1),
-    conflictLevel: z.number().int().min(0).max(100),
-    revealLevel: z.number().int().min(0).max(100),
-    targetWordCount: z.number().int().min(200).max(20000),
-    mustAvoid: z.string().trim().min(1),
-    payoffRefs: z.array(z.string().trim().min(1)).default([]),
-  }));
-}
-
-export function createChapterTaskSheetSchema() {
-  return z.preprocess(normalizeScenePlanPayload, z.object({
-    taskSheet: z.string().trim().min(1),
-    sceneCards: z.array(z.preprocess(normalizeSceneCardPayload, chapterSceneCardSchema)).min(1),
-  }));
-}
-
-export function createChapterExecutionContractSchema() {
-  return z.preprocess(
-    (raw) => {
-      const normalized = normalizeScenePlanPayload(normalizeBoundaryPayload(normalizeObjectAlias(raw, {
-        purpose: ["绔犺妭鐩爣", "chapterGoal", "goal", "objective"],
-      })));
-      return normalized;
-    },
-    z.object({
-      purpose: z.string().trim().min(1),
-      exclusiveEvent: z.string().trim().min(1),
-      endingState: z.string().trim().min(1),
-      nextChapterEntryState: z.string().trim().min(1),
-      conflictLevel: z.number().int().min(0).max(100),
-      revealLevel: z.number().int().min(0).max(100),
-      targetWordCount: z.number().int().min(200).max(20000),
-      mustAvoid: z.string().trim().min(1),
-      payoffRefs: z.array(z.string().trim().min(1)).default([]),
-      taskSheet: z.string().trim().min(1),
-      sceneCards: z.array(z.preprocess(normalizeSceneCardPayload, chapterSceneCardSchema)).min(1),
-    }),
-  );
-}
+export {
+  createChapterBoundarySchema,
+  createChapterExecutionContractSchema,
+  createChapterPurposeSchema,
+  createChapterTaskSheetSchema,
+} from "./chapterDetail/chapterDetailSchemas";

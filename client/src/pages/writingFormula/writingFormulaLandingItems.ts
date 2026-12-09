@@ -1,12 +1,10 @@
+import { i18n as uiI18n, formatDateTime } from "../../i18n/index.ts";
 import {
   buildStyleIntentSummary,
   type StyleBinding,
   type StyleProfile,
 } from "@ai-novel/shared/types/styleEngine";
-import {
-  buildReadableRuleEntries,
-  buildReadableRuleSummary,
-} from "./writingFormulaRulePresentation";
+import { buildReadableRuleSummary } from "./writingFormulaRulePresentation";
 import { getStyleProfileOriginLabel, isStarterStyleProfile } from "./writingFormulaV2.shared";
 
 export interface LandingProfileItem {
@@ -14,7 +12,6 @@ export interface LandingProfileItem {
   name: string;
   originLabel: string;
   summaryLine: string;
-  detailLines: string[];
   description: string;
   recentNovelTitle?: string | null;
   category?: string | null;
@@ -66,17 +63,17 @@ function firstNonEmptyText(...values: unknown[]): string {
 function formatSourceTypeLabel(sourceType: StyleProfile["sourceType"]): string {
   switch (sourceType) {
     case "manual":
-      return "手动整理";
+      return uiI18n.t("presentation.organizedManually", {ns: "writingFormula"});
     case "from_text":
-      return "从文本提取";
+      return uiI18n.t("presentation.extractedFromSourceText", {ns: "writingFormula"});
     case "from_book_analysis":
-      return "拆书生成";
+      return uiI18n.t("presentation.generatedFromBookAnalysis", {ns: "writingFormula"});
     case "from_knowledge_document":
-      return "知识库原文";
+      return uiI18n.t("presentation.knowledgeBaseSource", {ns: "writingFormula"});
     case "from_current_work":
-      return "当前工作提炼";
+      return uiI18n.t("presentation.extractedFromCurrentWork", {ns: "writingFormula"});
     default:
-      return "其他来源";
+      return uiI18n.t("presentation.otherSource", {ns: "writingFormula"});
   }
 }
 
@@ -86,29 +83,29 @@ function formatUpdatedAtLabel(value: string): string {
     return value.slice(0, 10);
   }
 
-  return new Intl.DateTimeFormat("zh-CN", {
+  return formatDateTime(date, {
     month: "numeric",
     day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
     hour12: false,
-  }).format(date);
+  });
 }
 
 function buildNarrativeSummary(profile: StyleProfile): string {
-  return buildReadableRuleSummary("narrativeRules", profile.narrativeRules, "还没有明确剧情推进摘要。");
+  return buildReadableRuleSummary("narrativeRules", profile.narrativeRules, uiI18n.t("presentation.noPlotProgressionSummaryYet", {ns: "writingFormula"}));
 }
 
 function buildCharacterSummary(profile: StyleProfile): string {
-  return buildReadableRuleSummary("characterRules", profile.characterRules, "还没有明确人物表达摘要。");
+  return buildReadableRuleSummary("characterRules", profile.characterRules, uiI18n.t("presentation.noCharacterExpressionSummaryYet", {ns: "writingFormula"}));
 }
 
 function buildLanguageSummary(profile: StyleProfile): string {
-  return buildReadableRuleSummary("languageRules", profile.languageRules, "还没有明确语言质感摘要。");
+  return buildReadableRuleSummary("languageRules", profile.languageRules, uiI18n.t("presentation.noLanguageTextureSummaryYet", {ns: "writingFormula"}));
 }
 
 function buildRhythmSummary(profile: StyleProfile): string {
-  return buildReadableRuleSummary("rhythmRules", profile.rhythmRules, "还没有明确节奏控制摘要。");
+  return buildReadableRuleSummary("rhythmRules", profile.rhythmRules, uiI18n.t("presentation.noPacingSummaryYet", {ns: "writingFormula"}));
 }
 
 function buildSourceContentPreview(sourceContent?: string | null): string | null {
@@ -150,20 +147,11 @@ export function buildLandingProfileItems(params: BuildLandingProfileItemsParams)
     })
     .map((profile) => {
       const profileSummary = buildStyleIntentSummary({ styleProfile: profile });
-      const characterEntries = buildReadableRuleEntries("characterRules", profile.characterRules);
-      const dialogueEntry = characterEntries.find((entry) => entry.key === "dialogueStyle");
-      const emotionEntry = characterEntries.find((entry) => entry.key === "emotionExpression");
-      const detailLines = [
-        firstNonEmptyText(profile.description, profileSummary?.readingFeel)
-          ? `读感承诺：${firstNonEmptyText(profile.description, profileSummary?.readingFeel)}`
-          : "",
-        `语言质感：${buildLanguageSummary(profile)}`,
-        dialogueEntry ? `对白风格：${dialogueEntry.value}` : "",
-        emotionEntry ? `情绪外显：${emotionEntry.value}` : "",
-        profileSummary?.antiAiFocus.length
-          ? `反 AI 约束：${profileSummary.antiAiFocus.join("；")}`
-          : "",
-      ].filter(Boolean);
+      const description = firstNonEmptyText(
+        profile.description,
+        profileSummary?.readingFeel,
+        uiI18n.t("presentation.addTheIntendedReadingExperienceInTheStyleSettings", {ns: "writingFormula"}),
+      );
       const recentNovelBinding = recentNovelBindingsByProfileId.get(profile.id);
       const selectedPresetLabel = profile.selectedExtractionPresetKey
         ? (
@@ -176,9 +164,8 @@ export function buildLandingProfileItems(params: BuildLandingProfileItemsParams)
         id: profile.id,
         name: profile.name,
         originLabel: getStyleProfileOriginLabel(profile),
-        summaryLine: detailLines[0] ?? profile.description ?? "暂无写法摘要。",
-        detailLines,
-        description: firstNonEmptyText(profile.description, profileSummary?.readingFeel, "这套写法还没有写清楚读感定位。"),
+        summaryLine: description,
+        description,
         recentNovelTitle: recentNovelBinding
           ? (novelTitleMap[recentNovelBinding.targetId] ?? recentNovelBinding.targetId)
           : null,

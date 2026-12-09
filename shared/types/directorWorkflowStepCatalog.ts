@@ -1,8 +1,9 @@
+import type {UiMessage} from "./api.js";
 import type {
   NovelWorkflowCheckpoint,
   NovelWorkflowMilestoneType,
   NovelWorkflowStage,
-} from "./novelWorkflow";
+} from "./novelWorkflow.js";
 import {
   WORKFLOW_CHECKPOINT_CATALOG,
   WORKFLOW_DISPLAY_STAGES,
@@ -23,6 +24,7 @@ const WORKFLOW_STAGE_TO_DISPLAY_STAGE: Partial<Record<NovelWorkflowStage | strin
   project_setup: "project_setup",
   auto_director: "project_setup",
   story_macro: "story_planning",
+  world_setup: "world_setup",
   character_setup: "character_setup",
   volume_strategy: "volume_strategy",
   structured_outline: "structured_outline",
@@ -55,6 +57,23 @@ export function getWorkflowStepCatalogEntry(stepId: string): WorkflowStepCatalog
     throw new Error(`Unknown workflow step catalog entry: ${stepId}`);
   }
   return entry;
+}
+
+export function getOrderedWorkflowStepCatalogEntriesByStage(
+  stage: string,
+): WorkflowStepCatalogEntry[] {
+  return WORKFLOW_STEP_CATALOG
+    .filter((entry) => entry.stage === stage)
+    .slice()
+    .sort((a, b) => {
+      const orderDiff = (a.orchestrationOrder ?? Number.MAX_SAFE_INTEGER)
+        - (b.orchestrationOrder ?? Number.MAX_SAFE_INTEGER);
+      return orderDiff !== 0 ? orderDiff : a.id.localeCompare(b.id);
+    });
+}
+
+export function getWorkflowStepPrerequisiteIds(stepId: string): string[] {
+  return [...(getWorkflowStepCatalogEntry(stepId).prerequisiteStepIds ?? [])];
 }
 
 export function findWorkflowStepCatalogEntryByNodeKey(
@@ -143,21 +162,21 @@ export function getWorkflowCheckpointLabel(input: {
   status?: string | null;
   preferPausedLabel?: boolean;
   fallback?: string | null;
-}): string {
+}, presentation?:{labelUiMessage?:UiMessage}): string {
   const checkpoint = findWorkflowCheckpointCatalogEntry(input.checkpointType);
   if (!checkpoint) {
-    return input.fallback?.trim() || "暂无";
+    return input.fallback?.trim() || checkpointText("暂无", "none", presentation);
   }
   if (input.status === "waiting_approval" && checkpoint.waitingApprovalLabel) {
-    return checkpoint.waitingApprovalLabel;
+    return checkpointText(checkpoint.waitingApprovalLabel, checkpoint.checkpoint+".waitingApprovalLabel", presentation);
   }
   if (input.preferPausedLabel && checkpoint.pausedLabel) {
-    return checkpoint.pausedLabel;
+    return checkpointText(checkpoint.pausedLabel, checkpoint.checkpoint+".pausedLabel", presentation);
   }
   if (input.status && input.status !== "waiting_approval" && checkpoint.runningLabel) {
-    return checkpoint.runningLabel;
+    return checkpointText(checkpoint.runningLabel, checkpoint.checkpoint+".runningLabel", presentation);
   }
-  return checkpoint.label;
+  return checkpointText(checkpoint.label, checkpoint.checkpoint+".label", presentation);
 }
 
 export function resolveWorkflowApprovalPointForCheckpoint(
@@ -180,4 +199,9 @@ export function getWorkflowStepWriteContractRequirements(): Array<{
       mayModifyUserContent: entry.mayModifyUserContent,
       requiresPolicyAction: Boolean(entry.policyAction),
     }));
+}
+
+function checkpointText(raw:string,identity:string,presentation?:{labelUiMessage?:UiMessage}):string {
+  if(presentation)presentation.labelUiMessage={key:"directorMetadata:checkpoint."+identity};
+  return raw;
 }

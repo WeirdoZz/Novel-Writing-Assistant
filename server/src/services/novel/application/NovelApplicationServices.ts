@@ -7,6 +7,9 @@ import { NovelWorldManualService } from "../worldContext/NovelWorldManualService
 import { CharacterPreparationService } from "../characterPrep/CharacterPreparationService";
 import { CharacterDynamicsService } from "../dynamics/CharacterDynamicsService";
 import { CharacterVisibleProfileService } from "../characterProfile/CharacterVisibleProfileService";
+import { CharacterMindService } from "../characterMind/CharacterMindService";
+import { CharacterInfluenceService } from "../characterInfluence/CharacterInfluenceService";
+import { CharacterDialogueService } from "../characterDialogue/CharacterDialogueService";
 import {
   buildManualChapterControlPolicy,
   registerChapterExecutionStageRunner,
@@ -19,7 +22,25 @@ import { ChapterRuntimeCoordinator } from "../runtime/ChapterRuntimeCoordinator"
 import { NovelVolumeService } from "../volume/NovelVolumeService";
 import { NovelChapterEditorService } from "../chapterEditor/NovelChapterEditorService";
 import { ChapterEditorWorkspaceService } from "../chapterEditor/ChapterEditorWorkspaceService";
+import { novelHumanStyleFeedbackService } from "../../styleEngine/NovelHumanStyleFeedbackService";
 import type { NovelApplicationServices } from "./NovelApplicationContracts";
+import type { NovelSnapshotListItem } from "@ai-novel/shared/types/novel";
+
+function toNovelSnapshotListItem(snapshot: {
+  id: string;
+  novelId: string;
+  label: string | null;
+  triggerType: string;
+  createdAt: Date;
+}): NovelSnapshotListItem {
+  return {
+    id: snapshot.id,
+    novelId: snapshot.novelId,
+    label: snapshot.label,
+    triggerType: snapshot.triggerType as NovelSnapshotListItem["triggerType"],
+    createdAt: snapshot.createdAt.toISOString(),
+  };
+}
 
 export class DefaultNovelApplicationServices {
   private readonly core = new NovelCoreService();
@@ -30,12 +51,14 @@ export class DefaultNovelApplicationServices {
   private readonly characterPreparationService = new CharacterPreparationService();
   private readonly characterDynamicsService = new CharacterDynamicsService();
   private readonly characterVisibleProfileService = new CharacterVisibleProfileService();
+  private readonly characterMindService = new CharacterMindService();
+  private readonly characterInfluenceService = new CharacterInfluenceService();
+  private readonly characterDialogueService = new CharacterDialogueService();
   private readonly volumeService = new NovelVolumeService();
   private readonly chapterEditorWorkspaceService = new ChapterEditorWorkspaceService();
   private readonly chapterEditorService = new NovelChapterEditorService();
   private readonly chapterRuntimeCoordinator = new ChapterRuntimeCoordinator();
   private readonly qualityRepairCoordinator = new ChapterRuntimeCoordinator({
-    reviewChapterAfterRepair: (novelId, chapterId, options) => this.core.reviewChapter(novelId, chapterId, options),
     resolveAuditIssues: (novelId, issueIds) => this.core.resolveAuditIssues(novelId, issueIds),
   });
 
@@ -102,6 +125,10 @@ export class DefaultNovelApplicationServices {
     return this.core.deleteChapter(...args);
   }
 
+  setChapterProvenance(...args: Parameters<NovelCoreService["setChapterProvenance"]>) {
+    return this.core.setChapterProvenance(...args);
+  }
+
   listCharacters(...args: Parameters<NovelCoreService["listCharacters"]>) {
     return this.core.listCharacters(...args);
   }
@@ -150,10 +177,10 @@ export class DefaultNovelApplicationServices {
     const snapshot = await this.core.createNovelSnapshot(novelId, triggerType, label);
     const volumeWorkspace = await this.volumeService.getVolumes(novelId).catch(() => null);
     if (!volumeWorkspace) {
-      return snapshot;
+      return toNovelSnapshotListItem(snapshot);
     }
     const payload = JSON.parse(snapshot.snapshotData) as Record<string, unknown>;
-    return prisma.novelSnapshot.update({
+    const updatedSnapshot = await prisma.novelSnapshot.update({
       where: { id: snapshot.id },
       data: {
         snapshotData: JSON.stringify({
@@ -163,10 +190,19 @@ export class DefaultNovelApplicationServices {
         }),
       },
     });
+    return toNovelSnapshotListItem(updatedSnapshot);
   }
 
   listNovelSnapshots(...args: Parameters<NovelCoreService["listNovelSnapshots"]>) {
     return this.core.listNovelSnapshots(...args);
+  }
+
+  listChapterSnapshots(...args: Parameters<NovelCoreService["listChapterSnapshots"]>) {
+    return this.core.listChapterSnapshots(...args);
+  }
+
+  getChapterSnapshot(...args: Parameters<NovelCoreService["getChapterSnapshot"]>) {
+    return this.core.getChapterSnapshot(...args);
   }
 
   async restoreFromSnapshot(novelId: string, snapshotId: string) {
@@ -432,8 +468,24 @@ export class DefaultNovelApplicationServices {
     return this.chapterEditorService.previewAiRevision(...args);
   }
 
+  previewChapterCursorContinuation(...args: Parameters<NovelChapterEditorService["previewCursorContinuation"]>) {
+    return this.chapterEditorService.previewCursorContinuation(...args);
+  }
+
   getChapterEditorWorkspace(...args: Parameters<ChapterEditorWorkspaceService["getWorkspace"]>) {
     return this.chapterEditorWorkspaceService.getWorkspace(...args);
+  }
+
+  getNovelHumanStyleFeedback(...args: Parameters<typeof novelHumanStyleFeedbackService.getBookFeedback>) {
+    return novelHumanStyleFeedbackService.getBookFeedback(...args);
+  }
+
+  recordNovelHumanStyleFeedback(...args: Parameters<typeof novelHumanStyleFeedbackService.recordFeedback>) {
+    return novelHumanStyleFeedbackService.recordFeedback(...args);
+  }
+
+  removeNovelHumanStyleFeedback(...args: Parameters<typeof novelHumanStyleFeedbackService.removeFeedbackPair>) {
+    return novelHumanStyleFeedbackService.removeFeedbackPair(...args);
   }
 
   getNovelState(...args: Parameters<NovelCoreService["getNovelState"]>) {
@@ -573,6 +625,10 @@ export class DefaultNovelApplicationServices {
     return this.characterPreparationService.applyCharacterCastOption(...args);
   }
 
+  runDeferredCharacterEnhancements(...args: Parameters<CharacterPreparationService["runDeferredEnhancements"]>) {
+    return this.characterPreparationService.runDeferredEnhancements(...args);
+  }
+
   generateSupplementalCharacters(...args: Parameters<CharacterPreparationService["generateSupplementalCharacters"]>) {
     return this.characterPreparationService.generateSupplementalCharacters(...args);
   }
@@ -637,6 +693,50 @@ export class DefaultNovelApplicationServices {
 
   rebuildCharacterDynamics(...args: Parameters<CharacterDynamicsService["rebuildDynamics"]>) {
     return this.characterDynamicsService.rebuildDynamics(...args);
+  }
+
+  getCharacterMindState(...args: Parameters<CharacterMindService["getCurrentMindState"]>) {
+    return this.characterMindService.getCurrentMindState(...args);
+  }
+
+  refreshCharacterMindState(...args: Parameters<CharacterMindService["refreshMindState"]>) {
+    return this.characterMindService.refreshMindState(...args);
+  }
+
+  listCharacterInfluenceProposals(...args: Parameters<CharacterInfluenceService["listInfluenceProposals"]>) {
+    return this.characterInfluenceService.listInfluenceProposals(...args);
+  }
+
+  generateCharacterInfluenceProposals(...args: Parameters<CharacterInfluenceService["generateInfluenceProposals"]>) {
+    return this.characterInfluenceService.generateInfluenceProposals(...args);
+  }
+
+  acceptCharacterInfluenceProposal(...args: Parameters<CharacterInfluenceService["acceptInfluenceProposal"]>) {
+    return this.characterInfluenceService.acceptInfluenceProposal(...args);
+  }
+
+  dismissCharacterInfluenceProposal(...args: Parameters<CharacterInfluenceService["dismissInfluenceProposal"]>) {
+    return this.characterInfluenceService.dismissInfluenceProposal(...args);
+  }
+
+  getActiveCharacterDialogueSession(...args: Parameters<CharacterDialogueService["getActiveSession"]>) {
+    return this.characterDialogueService.getActiveSession(...args);
+  }
+
+  startCharacterDialogueSession(...args: Parameters<CharacterDialogueService["startSession"]>) {
+    return this.characterDialogueService.startSession(...args);
+  }
+
+  sendCharacterDialogueTurn(...args: Parameters<CharacterDialogueService["sendTurn"]>) {
+    return this.characterDialogueService.sendTurn(...args);
+  }
+
+  activateCharacterDialogueInfluence(...args: Parameters<CharacterDialogueService["activateLatestDraftInfluence"]>) {
+    return this.characterDialogueService.activateLatestDraftInfluence(...args);
+  }
+
+  dismissCharacterDialogueInfluence(...args: Parameters<CharacterDialogueService["dismissLatestDraftInfluence"]>) {
+    return this.characterDialogueService.dismissLatestDraftInfluence(...args);
   }
 }
 

@@ -11,12 +11,25 @@ export function deriveChapterBudget(params: {
   options: VolumeGenerateOptions;
 }): number {
   const { novel, workspace, options } = params;
-  return Math.max(
-    options.estimatedChapterCount ?? 0,
-    novel.estimatedChapterCount ?? 0,
-    workspace.volumes.flatMap((volume) => volume.chapters).length,
-    12,
-  );
+  const explicitChapterCount = options.estimatedChapterCount;
+  if (typeof explicitChapterCount === "number" && Number.isFinite(explicitChapterCount) && explicitChapterCount > 0) {
+    return Math.max(1, Math.round(explicitChapterCount));
+  }
+  const existingChapterCount = workspace.volumes.flatMap((volume) => volume.chapters).length;
+  return novel.estimatedChapterCount != null
+    ? Math.max(novel.estimatedChapterCount, existingChapterCount)
+    : Math.max(existingChapterCount, 12);
+}
+
+/**
+ * 均分份额：单卷章节预算的下限。
+ *
+ * 正在生成的卷当前章数反映的是写作进度而非计划规模（issue #173：已有 3 章、
+ * 节奏板规划 55 章的卷，加权只分到 3 章预算，导致节奏板被误判为"跨度异常"）。
+ * 以某卷为目标分配预算时，其预算不得低于均分份额。
+ */
+export function resolveEvenShareChapterBudget(chapterBudget: number, volumeCount: number): number {
+  return Math.max(3, Math.round(chapterBudget / Math.max(volumeCount, 1)));
 }
 
 function buildEvenChapterBudgets(input: {

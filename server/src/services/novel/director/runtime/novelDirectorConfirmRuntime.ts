@@ -1,16 +1,26 @@
-import { isFullBookAutopilotRunMode } from "@ai-novel/shared/types/novelDirector";
+import { DirectorTaskStateWriter } from "../state";
+import {
+  CREATIVE_CARRYOVER_CONTRACT_SCHEMA_VERSION,
+  requireAdoptedCreativeCarryoverContract,
+  resolveCreativeCarryoverCloseness,
+  serializeCreativeCarryoverContract,
+} from "@ai-novel/shared/types/creativeCarryoverContract";
+import {
+  DEFAULT_DIRECTOR_STARTUP_PREPARATION,
+  isFullBookAutopilotRunMode,
+} from "@ai-novel/shared/types/novelDirector";
 import type {
   BookSpec,
   DirectorConfirmApiResponse,
   DirectorConfirmRequest,
 } from "@ai-novel/shared/types/novelDirector";
+import { buildDirectorCompletionProfile } from "@ai-novel/shared/types/directorCompletion";
 import type { NovelContextService } from "../../NovelContextService";
 import type { NovelWorkflowService } from "../../workflow/NovelWorkflowService";
 import {
   buildNovelEditResumeTarget,
-  parseSeedPayload,
-  parseResumeTarget,
 } from "../../workflow/novelWorkflow.shared";
+import { DirectorStateReader, toDirectorTaskDataView } from "../state/DirectorStateReader";
 import { novelFramingSuggestionService } from "../../NovelFramingSuggestionService";
 import { resolveDirectorBookFraming } from "./novelDirectorFraming";
 import {
@@ -25,6 +35,13 @@ import type { DirectorRuntimeService } from "./DirectorRuntimeService";
 import type { NovelDirectorRuntimeOrchestrator } from "./novelDirectorRuntimeOrchestrator";
 import type { NovelDirectorPipelineRuntime } from "../novelDirectorPipelineRuntime";
 import { getDirectorConfirmNovelCreateStepModule } from "../workflowStepRuntime/directorWorkflowStepModules";
+import { runStructuredPrompt } from "../../../../prompting/core/promptRunner";
+import { writingPlatformRecommendationPrompt } from "../../../../prompting/prompts/novel/writingPlatformRecommendation.prompts";
+import { writingPlatformProfileService } from "../../../../modules/novel/writing-platform";
+import { prisma } from "../../../../db/prisma";
+import { directorIssuePolicyService } from "../issues/DirectorIssuePolicyService";
+import { novelCreateResourceRecommendationService } from "../../NovelCreateResourceRecommendationService";
+import { referenceStyleBindingService } from "../reference";
 
 type WorkflowTaskSnapshot = Awaited<ReturnType<NovelWorkflowService["getTaskByIdWithoutHealing"]>>;
 
@@ -54,8 +71,14 @@ export class NovelDirectorConfirmRuntime {
   }) {}
 
   async confirmCandidate(input: DirectorConfirmRequest): Promise<DirectorConfirmApiResponse> {
-    const resolvedInput = applyDirectorRunModeContract(await this.deps.enrichDirectorStyleContext(input));
-    const runMode = resolvedInput.runMode;
+    const resolvedInput = applyDirectorRunModeContract({
+      ...await this.deps.enrichDirectorStyleContext(input),
+      runMode: "full_book_autopilot" as const,
+      startupPreparation: input.startupPreparation ?? DEFAULT_DIRECTOR_STARTUP_PREPARATION,
+      completionProfile: input.completionProfile
+        ?? buildDirectorCompletionProfile(input.estimatedChapterCount ?? input.candidate.targetChapterCount),
+    });
+    const runMode = "full_book_autopilot" as const;
     const title = resolvedInput.candidate.workingTitle.trim() || resolvedInput.title?.trim() || "未命名项目";
     const description = resolvedInput.description?.trim() || resolvedInput.candidate.logline.trim();
     const bookSpec = toBookSpec(
@@ -63,11 +86,20 @@ export class NovelDirectorConfirmRuntime {
       resolvedInput.idea,
       resolvedInput.estimatedChapterCount,
     );
-    const workflowTask = await this.deps.workflowService.bootstrapTask({
+    const existingTask = resolvedInput.workflowTaskId?.trim()
+      ? await this.deps.workflowService.getTaskByIdWithoutHealing(resolvedInput.workflowTaskId.trim())
+      : null;
+    if (existingTask && existingTask.lane !== "auto_director") {
+      throw new Error("Candidate confirmation requires an auto director task.");
+    }
+    // Repeated confirmations must reach the creation claim without rewriting the
+    // winner's contract, including the interval before the novel is attached.
+    const workflowTask = existingTask ?? await new DirectorTaskStateWriter(this.deps.workflowService).initializeTask({
       workflowTaskId: resolvedInput.workflowTaskId,
       lane: "auto_director",
       title,
-      seedPayload: this.deps.buildDirectorSeedPayload({ ...resolvedInput, runMode }, null, {
+      directorState: this.deps.buildDirectorSeedPayload({ ...resolvedInput, runMode }, null, {
+        startupPreparation: resolvedInput.startupPreparation,
         directorSession: buildDirectorSessionState({
           runMode,
           phase: "candidate_selection",
@@ -75,6 +107,17 @@ export class NovelDirectorConfirmRuntime {
         }),
       }),
     });
+    const expectedCarryoverMode = resolvedInput.writingMode === "continuation" && resolvedInput.continuationBookAnalysisId
+      ? "continuation" as const
+      : resolvedInput.referenceBookAnalysisId ? "adaptation" as const : "";
+    const adoptedCarryover = workflowTask.novelId ? null : requireAdoptedCreativeCarryoverContract(
+      (await new DirectorStateReader().readTaskDataById(workflowTask.id) as DirectorWorkflowSeedPayload | null)?.creativeCarryoverContract,
+      expectedCarryoverMode,
+      expectedCarryoverMode === "continuation"
+        ? resolvedInput.continuationBookAnalysisId
+        : resolvedInput.referenceBookAnalysisId,
+      resolvedInput.referenceClosenessMode,
+    );
     await this.deps.directorRuntime.initializeRun({
       taskId: workflowTask.id,
       novelId: workflowTask.novelId,
@@ -146,6 +189,81 @@ export class NovelDirectorConfirmRuntime {
           ...resolvedBookFraming,
           runMode,
         };
+        const foundation = await novelCreateResourceRecommendationService.resolveRequired({
+          title,
+          description,
+          targetAudience: resolvedBookFraming.targetAudience,
+          bookSellingPoint: resolvedBookFraming.bookSellingPoint,
+          competingFeel: resolvedBookFraming.competingFeel,
+          first30ChapterPromise: resolvedBookFraming.first30ChapterPromise,
+          commercialTags: resolvedBookFraming.commercialTags,
+          genreId: directorInput.genreId || directorInput.candidate.productionFoundation?.genre.id,
+          primaryStoryModeId: directorInput.primaryStoryModeId || directorInput.candidate.productionFoundation?.primaryStoryMode.id,
+          secondaryStoryModeId: directorInput.secondaryStoryModeId || directorInput.candidate.productionFoundation?.secondaryStoryMode?.id,
+          writingLanguage: directorInput.writingLanguage,
+          writingMode: directorInput.writingMode,
+          projectMode: directorInput.projectMode,
+          narrativePov: directorInput.narrativePov,
+          pacePreference: directorInput.pacePreference,
+          styleTone: directorInput.styleTone,
+          emotionIntensity: directorInput.emotionIntensity,
+          aiFreedom: directorInput.aiFreedom,
+          powerSystemPreference: directorInput.powerSystemPreference,
+          provider: directorInput.provider,
+          model: directorInput.model,
+          temperature: directorInput.temperature,
+        });
+        const resolvedDirectorInput: DirectorConfirmRequest = {
+          ...directorInput,
+          genreId: foundation.genreId,
+          primaryStoryModeId: foundation.primaryStoryModeId,
+          secondaryStoryModeId: foundation.secondaryStoryModeId,
+          candidate: {
+            ...directorInput.candidate,
+            productionFoundation: foundation.recommendation,
+          },
+        };
+        const selectedPlatform = resolvedDirectorInput.writingPlatformPreference && resolvedDirectorInput.writingPlatformPreference !== "ai_recommend"
+          ? resolvedDirectorInput.writingPlatformPreference
+          : resolvedDirectorInput.candidate.recommendedWritingPlatform
+            ? resolvedDirectorInput.candidate.recommendedWritingPlatform
+            : (await runStructuredPrompt({
+            asset: writingPlatformRecommendationPrompt,
+            promptInput: {
+              narrativeForm: "long_novel",
+              title,
+              description,
+              targetAudience: resolvedBookFraming.targetAudience,
+              bookSellingPoint: resolvedBookFraming.bookSellingPoint,
+              styleTone: resolvedDirectorInput.styleTone,
+              originalIdea: resolvedDirectorInput.idea,
+            },
+            options: {
+              taskId: workflowTask.id,
+              entrypoint: "auto_director",
+              stage: "writing_platform_recommend",
+              writingLanguage: resolvedDirectorInput.writingLanguage,
+              temperature: 0.25,
+            },
+            })).output.platform;
+        const platformSnapshot = await writingPlatformProfileService.snapshot(selectedPlatform, "long_novel");
+
+        // Only the creation-claim owner finalizes the complete startup contract.
+        // Attachment closes this boundary; subsequent progress writes are run-only.
+        await new DirectorTaskStateWriter(this.deps.workflowService).initializeTask({
+          workflowTaskId: workflowTask.id,
+          lane: "auto_director",
+          title,
+          directorState: this.deps.buildDirectorSeedPayload(resolvedDirectorInput, null, {
+            startupPreparation: resolvedDirectorInput.startupPreparation,
+            creativeCarryoverContract: adoptedCarryover,
+            directorSession: buildDirectorSessionState({
+              runMode,
+              phase: "candidate_selection",
+              isBackgroundRunning: false,
+            }),
+          }),
+        }, { replaceLaunchContract: "candidate_confirmation" });
 
         const novelCreateModule = getDirectorConfirmNovelCreateStepModule();
         const createdNovel = await this.deps.runtimeOrchestrator.runStepModule({
@@ -153,7 +271,7 @@ export class NovelDirectorConfirmRuntime {
           taskId: workflowTask.id,
           targetId: workflowTask.id,
           runner: async () => {
-            await this.deps.workflowService.markTaskRunning(workflowTask.id, {
+            await new DirectorTaskStateWriter(this.deps.workflowService).markRunning(workflowTask.id, {
               stage: "auto_director",
               itemKey: "novel_create",
               itemLabel: "正在创建小说项目",
@@ -167,10 +285,11 @@ export class NovelDirectorConfirmRuntime {
               competingFeel: resolvedBookFraming.competingFeel,
               first30ChapterPromise: resolvedBookFraming.first30ChapterPromise,
               commercialTags: resolvedBookFraming.commercialTags,
-              genreId: resolvedInput.genreId?.trim() || undefined,
-              primaryStoryModeId: resolvedInput.primaryStoryModeId?.trim() || undefined,
-              secondaryStoryModeId: resolvedInput.secondaryStoryModeId?.trim() || undefined,
+              genreId: resolvedDirectorInput.genreId,
+              primaryStoryModeId: resolvedDirectorInput.primaryStoryModeId,
+              secondaryStoryModeId: resolvedDirectorInput.secondaryStoryModeId,
               worldId: resolvedInput.worldId?.trim() || undefined,
+              writingLanguage: resolvedDirectorInput.writingLanguage,
               writingMode: resolvedInput.writingMode,
               projectMode: resolvedInput.projectMode,
               narrativePov: resolvedInput.narrativePov,
@@ -189,6 +308,14 @@ export class NovelDirectorConfirmRuntime {
               sourceKnowledgeDocumentId: resolvedInput.sourceKnowledgeDocumentId ?? undefined,
               continuationBookAnalysisId: resolvedInput.continuationBookAnalysisId ?? undefined,
               continuationBookAnalysisSections: resolvedInput.continuationBookAnalysisSections ?? undefined,
+              referenceBookAnalysisId: resolvedInput.referenceBookAnalysisId ?? undefined,
+              referenceBookAnalysisSections: resolvedInput.referenceBookAnalysisSections ?? undefined,
+              creativeCarryoverContractJson: adoptedCarryover
+                ? serializeCreativeCarryoverContract(adoptedCarryover)
+                : null,
+              creativeCarryoverContractSchemaVersion: adoptedCarryover
+                ? CREATIVE_CARRYOVER_CONTRACT_SCHEMA_VERSION
+                : null,
             });
             await this.deps.workflowService.attachNovelToTask(workflowTask.id, novel.id, "project_setup");
             return novel;
@@ -208,7 +335,27 @@ export class NovelDirectorConfirmRuntime {
         if (!createdNovel?.id) {
           throw new Error("自动导演建书节点没有返回小说项目。");
         }
+        const executionDirectorInput: DirectorConfirmRequest = resolvedDirectorInput;
+        await prisma.novel.update({
+          where: { id: createdNovel.id },
+          data: {
+            writingPlatform: selectedPlatform,
+            writingPlatformProfileVersion: platformSnapshot.profileVersion,
+            writingPlatformSnapshotJson: JSON.stringify(platformSnapshot),
+          },
+        });
+        if (executionDirectorInput.issueGovernanceVersion === 1 && executionDirectorInput.issuePolicy) {
+          await directorIssuePolicyService.saveNovelOverride(createdNovel.id, executionDirectorInput.issuePolicy);
+        }
         await this.deps.ensurePrimaryNovelStyleBinding(createdNovel.id, resolvedInput.styleProfileId);
+        if (resolvedInput.referenceBookAnalysisId && resolvedInput.writingMode !== "continuation" && !resolvedInput.styleProfileId) {
+          await referenceStyleBindingService.scheduleOrBindForNovel({
+            novelId: createdNovel.id, referenceBookAnalysisId: resolvedInput.referenceBookAnalysisId,
+            writingMode: resolvedInput.writingMode,
+            closenessMode: adoptedCarryover ? resolveCreativeCarryoverCloseness(adoptedCarryover) : resolvedInput.referenceClosenessMode,
+            provider: executionDirectorInput.provider, model: executionDirectorInput.model,
+          });
+        }
         const directorSession = buildDirectorSessionState({
           runMode,
           phase: "story_macro",
@@ -219,16 +366,15 @@ export class NovelDirectorConfirmRuntime {
           taskId: workflowTask.id,
           stage: "story_macro",
         });
-        await this.deps.workflowService.bootstrapTask({
-          workflowTaskId: workflowTask.id,
-          novelId: createdNovel.id,
-          lane: "auto_director",
-          title,
-          seedPayload: this.deps.buildDirectorSeedPayload(directorInput, createdNovel.id, {
+        await new DirectorTaskStateWriter(this.deps.workflowService).updateDirectorRunStateFromTaskData(
+          workflowTask.id,
+          this.deps.buildDirectorSeedPayload(executionDirectorInput, createdNovel.id, {
+            startupPreparation: executionDirectorInput.startupPreparation,
             directorSession,
             resumeTarget,
           }),
-        });
+          { title },
+        );
         await this.deps.directorRuntime.initializeRun({
           taskId: workflowTask.id,
           novelId: createdNovel.id,
@@ -236,7 +382,7 @@ export class NovelDirectorConfirmRuntime {
           policyMode: this.resolveInitialPolicyMode(runMode),
           summary: "自动导演已创建小说项目并进入统一运行时。",
         });
-        await this.deps.runtimeOrchestrator.markTaskRunning(
+        await this.deps.runtimeOrchestrator.markRunning(
           workflowTask.id,
           "story_macro",
           "book_contract",
@@ -247,7 +393,7 @@ export class NovelDirectorConfirmRuntime {
           await this.deps.pipelineRuntime.runPipeline({
             taskId: workflowTask.id,
             novelId: createdNovel.id,
-            input: directorInput,
+            input: executionDirectorInput,
             startPhase: "story_macro",
             scope: "book",
             approveCurrentGate: isFullBookAutopilotRunMode(runMode),
@@ -280,7 +426,7 @@ export class NovelDirectorConfirmRuntime {
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "自动导演确认链执行失败。";
-      await this.deps.workflowService.markTaskFailed(workflowTask.id, message);
+      await new DirectorTaskStateWriter(this.deps.workflowService).markFailed(workflowTask.id, message);
       throw error;
     }
   }
@@ -307,13 +453,14 @@ export class NovelDirectorConfirmRuntime {
     if (!novel) {
       throw new Error("自动导演确认链未能读取已创建的小说项目。");
     }
-    const seedPayload = parseSeedPayload<DirectorWorkflowSeedPayload>(task.seedPayloadJson) ?? {};
-    const directorSession = seedPayload.directorSession ?? buildDirectorSessionState({
+    const storedState = await new DirectorStateReader().readTaskStateById(task.id);
+    const directorTaskData = (storedState ? toDirectorTaskDataView(storedState) : {}) as DirectorWorkflowSeedPayload;
+    const directorSession = directorTaskData.directorSession ?? buildDirectorSessionState({
       runMode: normalizeDirectorRunMode(input.runMode),
       phase: "story_macro",
       isBackgroundRunning: true,
     });
-    const resumeTarget = parseResumeTarget(task.resumeTargetJson) ?? buildNovelEditResumeTarget({
+    const resumeTarget = storedState?.run.resumeTarget ?? buildNovelEditResumeTarget({
       novelId: task.novelId,
       taskId: task.id,
       stage: "story_macro",

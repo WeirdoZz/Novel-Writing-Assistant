@@ -1,5 +1,6 @@
 node_modules/
 dist/
+*.tsbuildinfo
 .turbo/
 .DS_Store
 .env
@@ -13,6 +14,7 @@ server/dev.db
 server/dev.db-shm
 server/dev.db-wal
 server/tmp_*.js
+/server/tmp/
 server/tmp/**/*.db
 server/tmp/**/*.db*
 server/tmp/**/*.db-*
@@ -26,12 +28,15 @@ server/src/prisma/dev.db-journal
 .histyory/
 .logs/
 .tmp/
+demo/.state/
+demo/.build/
 .codegraph/
 .trae/
 server/.tmp/
 desktop/build/
 desktop/runtime-migration-smoke/
 server/prisma-diff-migrations-to-schema.sql
+/*-summary.md
 
 # AI tool artifacts
 .claude/plan/
@@ -39,3 +44,6 @@ server/prisma-diff-migrations-to-schema.sql
 .spec-workflow/
 .codex-backups/
 .cursor/
+
+# Generated public copies of self-contained architecture artifacts
+site/public/architecture/

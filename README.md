@@ -1,611 +1,515 @@
-﻿# AI 小说创作工作台 / AI Novel Production Engine
-一个面向长篇小说创作的 AI Native 开源项目。
+<p align="center">
+  <img src="./desktop/builder/app-icon-128.png" alt="Biz Novel Studio 图标" width="88" height="88" />
+</p>
 
-当前开发主线：
-`Creative Hub + 自动导演开书 + 本书世界上下文 + 整本生产主链 + 写法引擎`
+<h1 align="center">AI 小说创作工作台</h1>
+<p align="center"><strong>Biz Novel Studio · 从一句灵感，走向一本完整小说</strong></p>
+<p align="center">AI 帮你规划世界与角色、逐章写作、检查和保存，让长篇创作有一条可以继续走下去的路。</p>
+<p align="center"><sub>Open-source AI novel writing assistant and long-form production studio.</sub></p>
 
-![Monorepo](https://img.shields.io/badge/Monorepo-pnpm%20workspace-3C873A)
-![Frontend](https://img.shields.io/badge/Frontend-React%20%2B%20Vite-61DAFB)
-![Backend](https://img.shields.io/badge/Backend-Express%20%2B%20Prisma-111827)
-![LangChain](https://img.shields.io/badge/AI-LangChain-0EA5E9)
-![LangGraph](https://img.shields.io/badge/Agent-LangGraph-7C3AED)
-![Editor](https://img.shields.io/badge/Editor-Plate-7C3AED)
-![Database](https://img.shields.io/badge/Database-SQLite%20%2B%20Prisma-111827)
-![Vector DB](https://img.shields.io/badge/RAG-Qdrant-E63946)
+<p align="center">
+  <a href="https://biznovelstudio.com"><strong>🌐 项目官网｜使用文档、下载安装与更新说明</strong></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest"><img src="https://img.shields.io/github/v/release/ExplosiveCoderflome/AI-Novel-Writing-Assistant?style=flat-square&amp;label=Windows%20%E6%A1%8C%E9%9D%A2%E7%89%88&amp;color=17556b" alt="最新桌面版本" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-17556b?style=flat-square" alt="AGPL-3.0 许可证" /></a>
+  <a href="https://linux.do/"><img src="https://img.shields.io/badge/LINUX%20DO-%E7%A4%BE%E5%8C%BA-FDD835?style=flat-square&amp;labelColor=222" alt="LINUX DO 社区" /></a>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Frontend-React%20%2B%20Vite-61DAFB?style=flat-square" alt="前端 · React + Vite" />
+  <img src="https://img.shields.io/badge/AI-LangChain-0EA5E9?style=flat-square" alt="AI · LangChain" />
+  <img src="https://img.shields.io/badge/Agent-LangGraph-7C3AED?style=flat-square" alt="Agent · LangGraph" />
+  <img src="https://img.shields.io/badge/RAG-Qdrant-E63946?style=flat-square" alt="向量检索 · Qdrant" />
+</p>
+
+<p align="center">
+  <a href="https://trendshift.io/repositories/26664"><img src="https://trendshift.io/api/badge/repositories/26664" alt="ExplosiveCoderflome/AI-Novel-Writing-Assistant | Trendshift" width="250" height="55" /></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest"><strong>下载 Windows 桌面版</strong></a> ·
+  <a href="https://biznovelstudio.com">项目官网与文档</a> ·
+  <a href="#快速开始">第一次使用</a> ·
+  <a href="#源码运行">源码运行</a> ·
+  <a href="https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/issues">问题反馈</a>
+</p>
 
 
-## ✨ 项目简介
+---
 
-这是一个**面向长篇小说的 AI 生产系统**。
+你只需要先有一个想法。这个工作台会帮你把方向、人物、世界和章节接起来，在创作过程中保留正文、设定与进度。长篇由自动导演持续推进，短篇走独立的完整成稿流程。它面向第一次写小说的人，也为需要维护长期资料、研究 AI 创作流程的作者与开发者提供更细的工具。
 
-它不再是“你写一句，AI补一句”的聊天模式，而是：
+**桌面版适合直接开始写作；源码版适合开发和自行部署。** 模型需要使用你自己的 API 配置，知识库检索可按需启用。
 
-- 👉 从一个想法出发
-- 👉 自动构建世界观、人物、剧情结构
-- 👉 管理知识与设定（RAG）
-- 👉 控制写作风格与叙事一致性
-- 👉 最终生成完整章节甚至整本小说
+[最新更新](#最新更新) · [能做什么](#现在已经能做什么) · [导演版本与模式](#导演版本与运行模式) · [功能预览](#功能预览) · [文档导航](#文档导航) · [参与项目](#参与项目)
 
-## Windows 桌面版
+## 最新更新
 
-如果你只是想直接下载安装并开始使用，优先从桌面版入口进入：
+### 2026-12-08 · v0.9.1
 
-- 下载入口：[GitHub Releases](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases)
-- 最新版本页：[Latest Release](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest)
-- 建议优先下载 `Setup.exe` 安装版；如果你不想安装，或者想放在 U 盘 / 临时目录里直接运行，再选择 `portable` 版本
+#### 新增
 
+- 「模型路由管理」提供全局「使用服务商默认上限」开关，让支持的生成请求由服务商决定单次输出长度。调用明细会显示上限来源。
 
+#### 优化
 
-## 项目定位
+- 「照着一本书写」的承接方案贯穿分卷、章纲和单章正文。AI 会按章参考前三章各自的开篇方向，后续持续参考所选的钩子、冲突和回报节奏。写正文时优先完成本章任务，并遵守已确认的人物设定。
+- 参考创作可复用原书写法，首次遇到原书时由后台准备，作者自己选的写法优先。AI 会在成稿后检查是否误用了原作专名，尝试在当前章内修正，同时保留新书已确认的完整名称。
 
-很多 AI 写作工具的使用方式其实差不多：
-- 你输入一句 Prompt
-- 它回你一段正文
-- 不满意就重试
-- 写短篇还行，写长篇容易越写越散
+#### 修复
 
-这个仓库是“AI 导演式长篇小说生产系统”，而不是传统的写作聊天壳子。
+- 对话开书自动找回最近未立项对话，开书提示与当前会话的方案保持一致。
+- 参考创作立项中断后，重试可以在导演任务启动前补存与当前参考书匹配的承接方案。开书重试提示和提示词工作台的承接标签支持中英文界面，专名检查及修补说明跟随作品创作语言。
+- 对话中的短篇要求可转入短篇创作，保留故事方向、作者要求、创作语言、参考作品及「同题仿写／结构借鉴」选择。
+- 完整短篇在书架显示实际正文字数和完成进度，后续修订失败不影响作品完成状态。
+- 短篇修订未产生变化时可直接继续修改，并显示修改进度；中途失败保留已生成内容，便于接续完成。
+- 提示词工作台可查看对话开书、整书修改、资料查证和短篇修订的示例提示词。
+- 书架的 V2 导演作品卡片按已写章节和作品状态显示摘要。手机端的对话开书页面使用与其他创作页一致的宽度限制。
 
-它最核心的产品判断是：
+[查看完整更新历史](docs/releases/release-notes.md) · [角色功能开发计划](docs/plans/character-system-upgrade-plan.md) · [查看已发布的桌面安装包](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest)
 
-- 目标用户优先是完全不懂写作的新手，而不是熟悉结构设计的资深作者。
-- 优先解决“如何把整本书写完”，再逐步优化“写得多精巧”。
-- AI 不只是一个补全文本的模型，而是参与规划、判断、调度、执行和追踪的系统角色。
+正式桌面版以 GitHub Release 的 **v0.9.1** 五平台安装包为准。新包发布前，可从 [GitHub Releases](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest) 下载当前正式版。`v0.9.0`、`v0.8.14`、`v0.8.13`、`v0.8.12`、`v0.8.11`、`v0.8.10`、`v0.8.9`、`v0.8.8`、`v0.8.7` 和 `v0.8.6` 均提供完整五平台安装包，`v0.8.5` 亦为完整五平台，`v0.8.4` 缺 Windows 包，`v0.8.3` 标签曾推送但打包失败、无安装包，`v0.8.2` 附注标签也不对应可下载版本。功能与致谢见[完整更新历史](docs/releases/release-notes.md)。开发版功能需要在源码环境中验证。
 
-如果你正在找的是下面这种项目，这个仓库会更值得关注：
+## 赞助与支持
 
-- 想验证 AI 是否真的能参与整本小说生产，而不是只写单段文案。
-- 想研究 AI Native Product、Agent Workflow、LangGraph 编排怎样落到真实创作业务。
-- 想把世界观、角色、拆书、知识库、写法控制和章节生成串成一套稳定工作流。
+感谢以下赞助商对本项目的支持：
 
+<p align="center">
+  <a href="https://www.blacksmith.sh/"><img src="./assets/sponsors/blacksmith-powered.png" alt="CI powered by Blacksmith" height="72" /></a>
+  <a href="https://dartnode.com"><img src="./assets/sponsors/dartnode-powered.png" alt="Powered by DartNode" height="72" /></a>
+  <a href="https://www.vultr.com/"><img src="./assets/sponsors/vultr.svg" alt="Powered by Vultr" height="72" /></a>
+</p>
+
+<p align="center">This project is tested with <a href="https://www.browserstack.com/">BrowserStack</a>. Documentation powered by <a href="https://mintlify.com">Mintlify</a>.</p>
+
+<!-- Verified on DartNode: DNOS-0F4D2E99 -->
 
 
 ## 现在已经能做什么
 
-### 1. AI 自动导演开书
+| 你想完成的事 | 工作台怎样帮助你 | 了解更多 |
+| --- | --- | --- |
+| 把一个点子变成一本书的方向 | 自动导演整理题材、卖点、人物目标和候选方向；也可从热门题材或完成的拆书起步 | [小说与开书入口](./docs/public/modules/novels.md) |
+| 写一篇完整短篇 | 从想法与方向选择进入 3,000—30,000 字短篇生产，连续阅读、修改和导出；也可另建长篇延展原故事 | [短篇使用路径](#写一篇完整短篇) |
+| 持续写出后续章节 | V2 围绕授权范围推进近期规划、章节任务、场景、正文、检查与保存；V1 保留原工作流程 | [版本与模式说明](#导演版本与运行模式) |
+| 维护同一本书的世界与人物 | 保存本书世界、角色、关系和章节状态，查看世界地图与角色关系图，为后续创作提供资料 | [世界样本库](./docs/public/modules/world-sample-library.md) · [角色库](./docs/public/modules/character-library.md) |
+| 控制作品的表达方式 | 写法资产与反 AI 规则参与正文生成、检查和局部修文；检测与自动修正按本书设置生效 | [写法引擎](./docs/public/modules/style-engine.md) · [反 AI 规则](./docs/public/modules/anti-ai-rules.md) |
+| 学习参考作品并复用资料 | 拆书分析结构、人物与写法，回溯原文证据；结果可用于知识库、写法资产或参考开书 | [拆书工作台](./docs/public/modules/book-analysis.md) |
+| 让长期资料参与写作 | 知识库与 RAG 检索召回相关资料，配合本书世界、角色和写法组装章节上下文 | [知识库](./docs/public/modules/knowledge-base.md) |
+| 看懂 AI 在做什么、消耗多少 | AI 实况查看执行过程并在断线后重连；V2 小说用量页查看已记录的调用消耗；运行记录查看进度与来源 | [运行记录](./docs/public/modules/task-center.md) · [用量说明](#ai-用量怎么看) |
+| 减少连续创作中的重复消耗 | 稳定资料与动态剧情分开组织，保留可复用的输入前缀，并减少相同条件下的重复审校 | [Token 缓存与调用优化](#token-缓存与调用优化) |
+| 让不同任务使用合适的模型 | 在页面配置供应商、连接测试与模型路由，为规划、正文、审阅、拆书分别选择模型 | [模型设置](./docs/public/modules/system-settings.md) · [模型路由](./docs/public/modules/model-routing.md) |
+| 把小说延展成其他素材 | 从已有章节、人物与场景整理漫画分镜、角色视觉资产和短剧素材 | [漫画](./docs/public/modules/comic-workspace.md) · [短剧](./docs/public/modules/short-drama-workspace.md) |
 
-- 可以从一句模糊灵感直接进入自动导演，不必先自己把世界观、主线、角色和卷纲全想完；系统会先整理项目设定、对齐书级 framing，再生成多套整本方向和对应标题组。
-- 方案选择不再只是“满意就确认、不满意就整批重来”。如果第一轮方向不够准，可以继续生成下一轮；如果已经偏向某一套，也可以只让 AI 修这套方案，或者只重做这套的标题组。
-- 自动导演创建时已经支持三种推进方式：`按重要阶段审核`、`自动推进到可开写`、`继续自动执行前 10 章`。对应链路会把书级方向、故事宏观规划、本书世界准备、角色准备、卷战略、节奏拆章和章节执行接成一条连续流程。
-- 这条链路已经支持检查点恢复、现有项目接管、页内继续推进和换模型重试。到 `chapter_batch_ready` 之后，不仅能直接进入章节执行，也可以继续让 AI 自动执行前 10 章的写作、审校和修复。
-- 自动导演里的角色阶段也不再无条件把第一套阵容直接落库。现在会优先生成可直接进入正文的人物资产；如果角色名仍像功能位、缺少身份锚点或质量不够稳定，系统会停在角色审核点，而不是继续把坏阵容带进后续卷规划和拆章。
+创作中枢 **Creative Hub** 也提供对话式的创作引导、规划和工具调用，帮助你找到下一步。漫画与短剧适合在小说主线、角色和章节内容明确之后使用。[了解创作中枢](./docs/public/modules/creative-hub.md)
 
-### 2. Creative Hub 与 Agent Runtime
+## 导演版本与运行模式
 
-- `Creative Hub` 现在已经不只是一个聊天页，而是在往统一创作中枢收：对话、追问、规划、工具调用、执行状态和回合总结都在往这里并。
-- 系统里已经有了比较明确的 Planner、Tool Registry、Runtime、审批节点、状态卡片和中断恢复链路，说明这个项目现在关注的已经不是“AI 会不会写字”，而是“AI 能不能组织一条真实的创作工作流”。
-- 如果你关心的是 AI Native Product 怎么落地，这一块已经不是零散按钮拼盘了，而是开始长出一套值得继续往下做的骨架。
+**长篇创作先选导演版本，再选这次怎样推进。V2 不等于全自动，V1 也不等于手动。** 短篇使用独立流程，不参与导演版本选择。
 
-### 3. 整本生产主链
+### V1 与 V2 怎么选
 
-- 单章运行时、章节执行和整本批量 pipeline 现在都在往同一条主链上收，不再是“这里一个试写入口，那里一个批量按钮”的割裂状态。
-- 已经可以从结构化规划、章节目录和资产准备状态出发，启动整本写作任务，并持续查看当前阶段、失败原因和下一步建议。
-- 它当然还不是那种完全不用管的一键出书机，但也已经不是“只能演示几张截图”的阶段了，至少主链是真的能往前推。
+| | 导演 V1 | 导演 V2 |
+| --- | --- | --- |
+| 使用入口 | 原导演与小说工作台，保留熟悉的分阶段创作入口 | 本书导演台，集中阅读目录、正文和资料，并推进下一段创作 |
+| 适合情况 | 继续原有小说，或希望沿用原工作台操作 | 从新书开始，按授权范围连续规划和生成 |
+| 任务与恢复 | 使用自己的任务、检查点与恢复流程 | 使用自己的运行、阶段结果与保存进度 |
+| 版本选择 | 历史小说保留所属版本 | V2 可用时，新书默认优先选择 V2 |
 
-### 4. 写法引擎
+开书页可以选择可用的导演版本。已有小说需要先结束当前创作，再在本书设置切换；已保存正文与历史记录会保留。**切换版本只保存选择，不会自动开始生成，也不会恢复另一个版本的旧任务。**
 
-- 写法现在不再只是提示词里的一段长说明，而是可以保存、编辑、绑定、试写和复用的长期资产。
-- 可以从现有文本里提取写法特征，并把原文样本一起保存下来，后面不是只能靠记忆去猜“当时那个味道到底怎么来的”。
-- 提取出来的特征会沉淀成可见特征池，进入编辑页以后可以逐项启用、停用和组合，写法规则也会跟着同步重编译，便于后续试写、修正和整本绑定。
-- 这意味着写法引擎现在已经开始真的参与生成、检测和修正链路，而不是一个摆在侧边栏里的概念功能。
+桌面版和源码部署默认提供 V1/V2 选择；如需暂时关闭 V2，可显式设置 `DIRECTOR_NEXT_ENABLED=false`。此开关只控制 V2 是否可用，不会替已有小说更换导演。
 
-### 5. 本书世界、角色、拆书、知识库联动
+### V2 的全自动与按阶段确认
 
-- 世界观已经不只是大段设定文本，而是可以从世界意图生成世界骨架，再沉淀成世界手册、规则、势力、地点、关系和冲突入口。
-- 每本小说可以拥有自己的本书世界：从世界库导入、按本书主题生成、手动同步差异，或保存回世界库复用。
-- 世界地图和势力图谱会进入章节上下文，角色准备也能结合势力倾向、世界规则和身份边界生成更贴合舞台的人物。
-- 拆书结果和知识库文档可以继续回灌到规划、续写和正文生成；系统会按当前章节任务、角色和冲突检索相关上下文，而不是只靠一次性提示词。
+| 创作方式 | AI 怎样推进 | 你需要做什么 |
+| --- | --- | --- |
+| **全自动推进** | 在本次授权范围内补齐所需规划，写正文、检查和保存，普通阶段结果自动继续 | 先选择方向和范围；遇到明确暂停事项时处理，再从本书导演台继续 |
+| **按阶段确认（半自动）** | 在需要确认的阶段保存结果，等待你核对后继续；正文在批次收尾确认 | 打开本阶段结果，核对后点击确认；无需逐章手动触发整条链 |
 
-### 6. 模型路由与本地运行
+书名旁与导演台顶部会显示当前方式，后续正文批次沿用所选模式。V2 的阶段确认在本书导演台完成；“运行记录”负责查看状态和打开来源页，继续、恢复、取消等操作在来源工作台处理。
 
-- 已经支持 OpenAI、DeepSeek、SiliconFlow、xAI 等多提供商配置，规划、正文、审阅这些链路可以按路由拆开配。
-- 前后端已经完成 Monorepo 拆分，适合本地持续开发，也比较适合继续往 Prompt Registry、Workflow Registry 和 Runtime 这条路上扩。
-- 默认使用 SQLite 就能把主链先跑起来；如果你要完整体验知识库 / RAG，再按需接 Qdrant 就行，不需要一上来就把所有基础设施堆满。
+### 全自动为什么也可能停下
 
+全自动会继续执行你授权的范围，**范围完成后需要你选择下一段**。例如提交第 1—3 章，完成后不会擅自写第 4 章。
 
-## 典型使用路径
+遇到模型不可用、需要重新规划、用量保护或数据完整性问题时，系统也可能暂停。普通局部质量问题默认记录为章节提醒并继续；如果明确选择“质量优先”的处理策略，则可能在正文保存后等待人工处理。
 
-1. 在小说创建页输入一句灵感，先让 AI 自动导演给出整本方向候选。
-2. 进入 `项目设定`，先把题材、卖点、目标读者感受和前 30 章承诺定下来。
-3. 用 `故事宏观规划`、`本书世界` 和 `角色准备`，把整本主线、舞台边界和角色网补到能写。
-4. 进入 `卷战略 / 卷骨架` 决定怎么分卷，再到 `节奏 / 拆章` 把当前卷落到章节列表和单章细化。
-5. 按需绑定拆书结果、知识库文档和写法资产，让后续正文不只是靠一次性提示词。
-6. 进入 `章节执行` 逐章写作、审计、修复，必要时回到卷工作台做再平衡和重规划。
-7. 想加速推进时，再启动整本生产任务，持续查看状态、失败原因和回灌结果。
-
-## 当前长篇生成能力支撑图
-
-![当前长篇生成能力支撑图](./images/流程图.svg?v=1)
-
-- 开书定盘负责先把这本书“要写成什么样”说清楚，避免后面越写越散。
-- 整本控制层和卷级规划层负责把长篇拆成可推进、可回看、可调整的结构，而不是一次性写死。
-- 角色、世界观、写法、知识库和质量控制一起托住单章生成，让每一章都尽量还在同一本书里。
-- 每写完一章，系统都会把新状态回灌回去，继续影响后续章节、卷级节奏和必要时的重规划。
-
-## 最新更新
-
-完整历史更新见 [docs/releases/release-notes.md](./docs/releases/release-notes.md)。
-
-### 2026-06-09
-
-彻底修复了正文即兴写出的硬设定（交易性质、金额、票号、数量等）无法跨章保持一致的问题，并新增便于反复测试的章节重置工具。
-
-- 章节定稿时自动抽取正文中的关键硬事实并写入事实账本，下一章生成时即可读到真实前文，消除"私下交易被改写成公务流程"这类跨章设定矛盾。
-- 章节摘要与事实抽取已接入全书自动执行流程，不再只能从前端手动触发。
-- 新增"重置所有章节正文"开发工具，便于反复重新生成测试。
-- 修复懒规划（JIT）模式下结构化大纲步骤被误报"未产出"的问题；补充小说生成质量守卫（世界观污染词防护、关键节点守卫、章节连续性诊断）。
-
-## 功能预览
-### 功能概览中的95%以上编写都是AI完成
-
-下面这组截图优先展示当前版本正在使用的单书工作流：从自动导演开书，到项目设定、故事宏观规划、角色准备、卷战略、节奏拆章、章节执行，再到质量修复，已经开始收成一条连续推进链，而不是一组彼此割裂的演示页。
-
-### Creative Hub
-
-统一承载对话、规划、工具执行和创作推进的创作中枢。
-
-![创作中枢](./images/创作中枢.png)
-
-### 自动导演模式
-
-自动导演创建页现在会把一句灵感、导演起始参数、书级 framing、模型设置和运行方式收进同一面板；进入方向选择后，不只是给你两套整本方案，还会配套书名组选项、推荐理由和定向重做入口，适合先把这本书“该怎么开”定下来。
-
-![自动导演创建](./images/导演模式-创建.png)
-
-![自动导演选择方向](./images/导演模式-选择方向.png)
-
-![自动导演执行中](./images/导演模式-创建中.png)
-
-![自动导演交接与继续执行](./images/导演模式-编辑.png)
-
-### 项目设定
-
-项目设定已经挂到单书工作台的连续流程里：左侧能直接看到当前步骤与整体进度，上方能看到 AI 接管状态，正文区则集中处理标题、简介、书级 framing、写法确认和本书真正会用到的世界边界。
-
-![项目设定](./images/write/项目设定.png)
-
-### 故事宏观规划
-
-故事宏观规划不再只是大段摘要，而是先把故事引擎、推进与兑现摘要、长期对立和前 30 章承诺压成后续可继承的书级引导层，先保证整本主线能推，再把卷级和章节级规划建在这套底盘上。
-
-![故事宏观规划](./images/write/故事宏观规划.png)
-
-### 角色准备
-
-角色准备页现在更像角色工作台而不是角色表单：会先盘点目标区段的核心角色，再给出 AI 阵容方案、结构关系网和动态角色系统，减少开书后角色断档、功能位缺失和关系推进失速。
-
-![角色准备](./images/write/角色准备.png)
-
-### 卷战略 / 卷骨架
-
-卷战略阶段已经开始显式区分“卷战略、卷骨架、节奏板、拆章节”四个阶段完成度。系统会先判断当前是不是已经具备继续推进条件，再生成卷战略建议、审查卷骨架，并把版本控制与影响分析收进同一页。
-
-![卷战略 / 卷骨架](./images/write/卷战略.png)
-
-### 节奏 / 拆章
-
-节奏 / 拆章现在把节奏段列表、批量细化、单章标题、摘要、章节目标和任务单放进同一工作区；可以按当前可见章节或指定范围连续细化，也可以对摘要和目标做局部 AI 修正，更适合连载网文式的持续推进。
-
-![节奏 / 拆章](./images/write/节奏拆章.png)
-
-### 章节执行
-
-章节执行页现在更像主写作工作台：左侧是章节卡片与下一步状态，中间是已保存正文和版本区，右侧则把执行计划、正文写作、审核、修复、状态同步和伏笔回填收在同一套动作面板里，适合逐章推进。
-
-![章节执行](./images/write/章节执行.png)
-
-### 质量修复
-
-质量修复已经从零散按钮收成独立工作台：可以围绕当前章节执行审核、执行修复、生成钩子，并结合当前批次、质量阈值和 AI 输出继续往后处理，适合把“写完之后怎么稳住质量”也纳入主流程。
-
-![质量修复](./images/write/质量修复.png)
-
-### 正文修改
-
-当一章已经写出正文后，还可以进入独立正文编辑器继续局部改写。正文修改页会把任务单、审计结果和修复链路继续挂在这章身上，避免用户在“主写作区”和“精修区”之间断掉上下文。
-
-![正文修改](./images/正文修改.jpeg)
-
-### 小说列表
-
-从这里进入开书、管理、编辑和整本生产。
-
-![小说列表](./images/小说列表.png)
-
-### 拆书分析
-
-把参考作品拆成结构化知识，再回灌给后续创作链路。
-
-![拆书分析](./images/拆书.png)
-
-### 知识库
-
-统一管理文档、索引、重建任务和检索能力。
-
-![知识库](./images/知识库.png)
-
-### 世界观
-
-世界观不再只是描述文本，而是能生成世界骨架、维护世界手册，并绑定为每本小说自己的本书世界上下文。
-
-![世界观](./images/世界观.png)
-
-### 角色库
-
-统一维护角色基础档案与小说内角色信息。
-
-![角色库](./images/角色库.png)
-
-### 类型管理
-
-集中维护题材与类型资产，让故事规划、角色准备和正文生成共享同一套题材语言。
-
-![类型管理](./images/类型管理.jpeg)
-
-### 流派管理
-
-把推进模式、兑现方式和冲突边界收成可复用的流派模式资产，让整本书更容易保持读者预期。
-
-![流派管理](./images/流派管理.jpeg)
-
-### 标题工坊
-
-批量生成、筛选和微调书名与标题方向，降低新手在开书命名阶段的试错成本。
-
-![标题工坊](./images/标题工坊.jpeg)
-
-### 写法引擎与反 AI 规则
-
-统一管理写法资产、风格约束和反 AI 规则，让正文更像作品本身，而不是模板式补全文本。
-
-![写法引擎与反 AI 规则](./images/写法引擎与反AI规则.jpeg)
-![配置写法引擎的效果](./images/ScreenShot_2026-04-22_154855_026.png)
-
-### 任务中心
-
-查看拆书、知识库重建和其他后台任务的排队、执行与失败状态。
-
-![任务中心](./images/任务中心.png)
-
-### 模型配置
-
-为不同能力配置不同模型，减少一套模型硬吃所有任务的成本。
-
-![模型配置](./images/模型配置.png)
+V2 单章默认上限为 **100,000 Tokens**，累计包含该章的生成、检查、修文与资料整理调用。新章节按输入扣除供应商已报告的缓存命中后加输出计数；历史章节保留原计量方式。这是用量保护上限，与整次创作预算不同。达到上限时可在本书导演台查看原因，并按建议或自定额度继续本章，保留正文、累计用量和恢复位置。
 
 ## 快速开始
 
+### 下载安装
+
+普通写作使用推荐 Windows 桌面版，无需安装 Node.js、pnpm 或手动启动服务端。
+
+| 选择 | 下载文件 | 适合谁 |
+| --- | --- | --- |
+| 安装版 | `Biz-Novel-Studio-<版本>-setup-x64.exe` | 长期使用，按安装向导完成安装 |
+| 便携版 | `Biz-Novel-Studio-<版本>-portable-x64.exe` | 希望从独立目录直接启动 |
+
+**[前往最新桌面版下载页 →](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest)**
+
+### 选择创作入口
+
+| 想写什么 | 从哪里进入 |
+| --- | --- |
+| 连续推进的长篇小说 | 小说列表或首页的“AI 自动导演开书”，新书可选择 V2 |
+| 一次读完、有完整结局的短篇 | 小说列表或首页的“创作短篇”，由 AI 整理方向与篇幅 |
+| 参考一本作品开新书 | 先完成拆书，再从“照着一本书写”进入开书 |
+
+### 用 V2 写出第一段正文
+
+1. **配置模型。** 在系统设置填写供应商、API Key、API 地址和文本模型，完成连接测试；首次使用先确保一个模型可用。
+2. **输入灵感。** 从小说开书入口选择 V2，输入故事想法。没有想法时可先看热门题材，有参考作品时可从完成的拆书进入。
+3. **选择方向。** 查看候选方案和标题，选定这本书想写成的样子，再进入本书导演台。
+4. **选择推进方式与范围。** 想让 AI 连续推进就选全自动，想核对阶段结果就选按阶段确认；先提交一小段章节，观察正文效果与用量。
+5. **查看并继续。** 勾选“跟随生成”观看正文流式输出。范围结束后检查已保存章节，选择下一段；出现暂停时阅读原因，从本书导演台处理。
+
+写法引擎、知识库和高级模型路由可以在跑通第一段正文后逐步配置。[安装与准备](./docs/public/installation.md) · [热门题材雷达](./docs/public/modules/market-radar.md) · [参考作品开书](./docs/public/modules/book-analysis.md)
+
+### 写一篇完整短篇
+
+配置好模型后，打开“创作短篇”，输入想法，让 AI 推荐方向与篇幅；选择方向后开始生成。调整篇幅或创作方向时，先让 AI 重新适配方案，再确认生产。
+
+短篇按内部片段生成，阅读与导出呈现连续正文；成稿后进行全篇检查和至多一次必要修复。你可以直接编辑，也可以提出修改要求，核对 AI 的修改范围后确认。“发展成长篇”会创建新作品，保留原短篇。改写中断时可“继续修改”；需要调整结构时，先“查看调整方案”，核对后“确认并继续”。
+
+### AI 用量怎么看
+
+在 V2 本书顶部或书架打开 **“AI 用量”**，先看全书已记录用量，再按章节、步骤、厂商、模型或状态筛选调用。规划、正文、审阅和修文都可能产生消耗，不能只按最终正文长度判断。
+
+- **总 Tokens = 输入 Tokens + 输出 Tokens。** 缓存命中与未命中属于输入，不要再加一次。
+- 缓存统计以厂商返回为准；没有提供的统计显示未知，不能当作零。固定规则与稳定资料更容易复用，正文和章节任务变化时命中率可能不同。
+- 用量页覆盖已记录的调用；未记录的旧历史不会被估算补齐。Tokens 是调用计数，实际费用以厂商账单为准。
+
+### 遇到暂停或错误
+
+先查看本书导演台的暂停原因，再从对应工作台处理；需要追溯时打开“运行记录”查看状态和来源。保存的正文与任务进度有独立边界，重复点击生成不能代替恢复。
+
+[常见问题](./docs/public/faq.md) · [故障排查](./docs/public/troubleshooting.md)
+
+模型、用量与写法等进阶配置可在作品创作过程中按需开启；具体操作见[模型设置](./docs/public/modules/system-settings.md)、[模型路由](./docs/public/modules/model-routing.md)与[项目文档站](https://explosivecoderflome.github.io/AI-Novel-Writing-Assistant/)。
+
+## 功能预览
+
+以下截图展示现有功能示例，包含 V1 工作台与资料工具；界面与当前版本可能有差异。V2 的入口、模式与操作以[上方使用说明](#导演版本与运行模式)为准。
+
+### 章节写作与拆书
+
+| V1 章节执行工作台 | 拆书与参考资料 |
+| --- | --- |
+| ![V1 章节执行：阅读正文并查看生成与检查入口](./images/write/章节执行.png) | ![拆书工作台：整理参考作品的结构与人物](./images/v2/微信截图_20260813220038.png) |
+| 正文、章节任务与检查结果围绕同一章组织。 | 从作品结构和原文证据中整理可复用的创作资料。 |
+
+<details>
+<summary><strong>展开：开书方向与 V1 分阶段工作台</strong></summary>
+
+### 开书方向选择
+
+![自动导演方向选择示例](./images/导演模式-选择方向.png)
+
+### V1 的故事规划与角色准备
+
+| 故事宏观规划 | 角色准备 |
+| --- | --- |
+| ![V1 故事宏观规划](./images/write/故事宏观规划.png) | ![V1 角色准备](./images/write/角色准备.png) |
+
+### V1 的卷规划与节奏拆章
+
+| 卷战略 | 节奏与章节规划 |
+| --- | --- |
+| ![V1 卷战略](./images/write/卷战略.png) | ![V1 节奏拆章](./images/write/节奏拆章.png) |
+
+</details>
+
+<details>
+<summary><strong>展开：世界资料、写法与模型配置</strong></summary>
+
+### 世界资料与可视化
+
+![世界手册与可视化示例](./images/v2/微信截图_20260813220255.png)
+
+### 写法引擎与反 AI 规则
+
+| 写法资产 | 表达规则 |
+| --- | --- |
+| ![写法引擎](./images/v2/微信截图_20260813220303.png) | ![反 AI 规则](./images/v2/微信截图_20260813220310.png) |
+
+### 模型配置
+
+![模型供应商配置示例](./images/模型配置.png)
+
+</details>
+
+## 从灵感到章节的创作链
+
+下面展示长篇的持续创作路径。实线表示创作推进，虚线表示按需导入资料或提供约束；短篇进入独立的计划、生成与全篇检查流程。
+
+```mermaid
+flowchart TB
+    subgraph Planning[开书与本书规划]
+        IDEA[灵感与故事方向] --> CONTRACT[本书创作约定]
+        CONTRACT -->|按题材需要准备| WORLD[本书世界 · 规则与舞台]
+        WORLD --> CHARACTERS[本书角色 · 目标与关系]
+        CHARACTERS --> PLAN[卷纲与近期章节规划]
+    end
+
+    subgraph Assets[可选外部资产与表达规则]
+        REFERENCE[参考作品 · 拆书结果]
+        WORLD_LIBRARY[外部世界 · 世界样本库]
+        CHARACTER_LIBRARY[外部角色 · 基础角色库]
+        STYLE_LIBRARY[写法引擎 · 写法资产]
+        ANTI_AI[去 AI 化 · 反 AI 规则]
+        KNOWLEDGE[知识库 · 参考资料]
+        RULES[本书生效写法与表达规则]
+    end
+
+    subgraph Production[章节生产与持续创作]
+        RANGE[授权正文范围] --> CONTEXT[组装本章上下文]
+        CONTEXT --> DRAFT[正文生成]
+        DRAFT --> REVIEW[章节检查]
+        REVIEW -->|通过或按策略保留提醒| SAVE[保存正文与检查结果]
+        REVIEW -->|按策略允许修正| PATCH[预算内局部修文]
+        PATCH --> RECHECK[复验并选择保留稿]
+        RECHECK --> SAVE
+        SAVE --> STATE[同步角色 · 资源 · 伏笔状态]
+        STATE -->|本次范围完成| RESULT[查看结果与质量提醒]
+        STATE -->|授权范围内继续| CONTEXT
+    end
+
+    PLAN --> RANGE
+    RESULT -->|选择下一批| PLAN
+    REFERENCE -.->|参考结构与人物| CONTRACT
+    REFERENCE -.->|提取文风与技法| STYLE_LIBRARY
+    REFERENCE -.->|沉淀参考资料| KNOWLEDGE
+    WORLD_LIBRARY -.->|导入为本书副本| WORLD
+    CHARACTER_LIBRARY -.->|导入并适配本书| CHARACTERS
+    STYLE_LIBRARY -.->|绑定本书写法| RULES
+    ANTI_AI -.->|全局基线与写法专属规则| RULES
+    WORLD -.->|世界规则与秘密边界| CONTEXT
+    CHARACTERS -.->|人物事实与当前状态| CONTEXT
+    KNOWLEDGE -.->|按需召回| PLAN
+    KNOWLEDGE -.->|按需召回| CONTEXT
+    RULES -.->|生成遵循表达约束| CONTEXT
+    RULES -.->|专项检测按设置启用| REVIEW
+    RULES -.->|修文遵循规则与权限| PATCH
+```
+
+- **外部世界与角色：** [世界样本](./docs/public/modules/world-sample-library.md)导入为本书世界副本，[角色库](./docs/public/modules/character-library.md)资产导入为本书角色，按当前故事调整；本书剧情变化保留在书内，长期资产由你决定是否同步。
+- **写法与去 AI 化：** [写法引擎](./docs/public/modules/style-engine.md)与[反 AI 规则](./docs/public/modules/anti-ai-rules.md)提供生效的表达约束。专项检测按设置加入章节检查；需要修正时，沿用局部修文流程与规则权限，只提醒的规则保留为质量提醒。
+- **参考资料与状态回流：** 拆书和知识库提供按需参考，每章写后同步的人物、资源和伏笔状态参与后续章节，帮助连续创作承接已发生的剧情。
+
+V1 与 V2 分别编排这条链，已保存的小说资料可以复用。章节检查与修文按本次质量策略执行，暂停与恢复方式见[使用说明](#遇到暂停或错误)。
+
+<details>
+<summary><strong>查看生产链与交互架构图</strong></summary>
+
+![长篇生成能力支撑图](./images/流程图.svg)
+
+[![自动导演交互架构图](./docs/architecture/diagram.webp)](https://explosivecoderflome.github.io/AI-Novel-Writing-Assistant/architecture/auto-director-idea-to-novel.detailed.workflow.html)
+
+[打开交互架构图](https://explosivecoderflome.github.io/AI-Novel-Writing-Assistant/architecture/auto-director-idea-to-novel.detailed.workflow.html) · [图表源数据](./docs/architecture/auto-director-idea-to-novel.detailed.workflow.json)
+
+交互图由 [Archify](https://github.com/tt-a1i/archify) 生成，展示产品生产链的细节；V2 的独立运行与恢复规则见[开发 Wiki](./docs/wiki/workflows/director-version-isolation.md)。
+
+</details>
+
+## 文档导航
+
+| 你想了解什么 | 从这里开始 |
+| --- | --- |
+| 下载、模型准备与第一次启动 | [安装与准备](./docs/public/installation.md) · [模型设置](./docs/public/modules/system-settings.md) |
+| V2 的首次创作与模式选择 | [本文快速开始](#快速开始) · [版本与运行模式](#导演版本与运行模式) |
+| 短篇生成与后续修改 | [短篇使用路径](#写一篇完整短篇) · [短篇工作流开发说明](./docs/wiki/workflows/creation-studio-short-story.md) |
+| Token 缓存优化与消耗统计 | [缓存与调用优化](#token-缓存与调用优化) · [AI 用量读法](#ai-用量怎么看) |
+| V1 的分阶段创作路径 | [第一本小说实操路径](./docs/public/playbook/first-novel-walkthrough.md) · [自动导演阶段全景](./docs/public/flow/auto-director-pipeline.md) |
+| 维护写法、人物和资料 | [写法引擎](./docs/public/modules/style-engine.md) · [角色库](./docs/public/modules/character-library.md) · [知识库](./docs/public/modules/knowledge-base.md) |
+| 任务异常与恢复 | [故障排查](./docs/public/troubleshooting.md) · [运行记录](./docs/public/modules/task-center.md) · [V1 按阶段恢复](./docs/public/playbook/recovery-by-phase.md) |
+| 原理、模块边界与开发规范 | [开发 Wiki](./docs/wiki/README.md) · [文档目录](./docs/README.md) · [协作规则](./AGENTS.md) |
+| 历史更新与后续方向 | [完整更新记录](./docs/releases/release-notes.md) · [当前路线图](./TASK.md) |
+
+也可以在[在线文档站](https://biznovelstudio.com)搜索模块与使用问题。
+
+## 源码运行
+
 ### 环境要求
 
-- Node.js `^20.19.0 || ^22.12.0 || >=24.0.0`
-  推荐直接使用 `20.19.x LTS`
-- pnpm `>= 10.6`
-  推荐直接使用仓库声明的 `pnpm@10.6.0`
-- 至少一组可用的 LLM API Key
-  也可以先把项目跑起来，再在页面里配置
-- 如果你要完整体验知识库 / RAG，再额外准备可用的 Qdrant
+| 项目 | 要求 |
+| --- | --- |
+| Node.js | `^24.0.0`，与根目录 `package.json` 一致 |
+| pnpm | `>=10.6.0`，仓库声明使用 `pnpm@10.6.0` |
+| 文本模型 | 至少一组可用 API 配置，可在启动后填写 |
+| 数据库 | 默认本地 SQLite；可通过服务端配置使用 PostgreSQL |
+| 知识库检索 | 可选 Qdrant 与 Embedding 模型，不是首次写作的前置条件 |
 
-### 1. 安装依赖
+### 安装与启动
 
 ```bash
+git clone https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant.git
+cd AI-Novel-Writing-Assistant
 pnpm install
 ```
 
-默认的 `pnpm install` 现在只准备 Web / Server 开发所需依赖，不会在首次安装时强制下载 Electron 桌面运行时。
+复制服务端配置文件，任选与你的终端对应的一条：
 
-- 如果你只是运行现有 Web / Server 开发流，到这里就够了
-- 如果你要启动桌面端开发壳，首次运行 `pnpm dev:desktop` 时会自动补拉 Electron 运行时
-- 如果你想提前完成这一步，也可以手动执行：
-
-```bash
-pnpm run prepare:desktop-runtime
-```
-
-桌面端运行时首次下载需要可访问 Electron 分发源的网络环境；如果你所在网络无法访问 GitHub Releases，建议先配置代理或镜像后再执行桌面端命令。
-
-如果你在 Windows 上执行 `pnpm install` 时卡在 `prisma preinstall`，通常先检查这两类问题：
-
-1. Node 版本过低
-   Prisma 7 目前要求 Node `^20.19.0 || ^22.12.0 || >=24.0.0`。如果你还在 `20.0 ~ 20.18`，建议先升级到 `20.19.x LTS` 再安装。
-2. `script-shell` 被配置成了交互式 shell
-   如果全局 `npm/pnpm script-shell` 被设成了 `cmd.exe /k` 之类会保留提示符的形式，Prisma 的 lifecycle script 可能不会自动退出，看起来就像安装“卡死”在：
-   `node_modules/.../prisma>`
-
-可以先运行下面几条命令自查：
-
-```bash
-node -v
-pnpm config get script-shell
-npm config get script-shell
-```
-
-如果 `script-shell` 返回的是带 `/k` 的 `cmd.exe`，建议删除这项配置后重新打开终端：
-
-```bash
-npm config delete script-shell
-pnpm config delete script-shell
-```
-
-然后重新执行：
-
-```bash
-pnpm install
-```
-
-### 2. 配置环境变量
-
-这个仓库通过 pnpm workspace 分别启动前后端，所以环境变量也是按子包读取的：
-
-- 服务端运行在 `server/` 工作目录，默认读取 `server/.env`
-- 前端运行在 `client/` 工作目录，默认读取 `client/.env` / `client/.env.local`
-- 根目录 `.env.example` 目前更适合当“总览参考”，不是 `pnpm dev` 默认读取的主入口
-
-#### 2.1 服务端环境变量
-
-先复制服务端示例文件：
-
-```bash
-# macOS / Linux
-cp server/.env.example server/.env
-
+```powershell
 # Windows PowerShell
 Copy-Item server/.env.example server/.env
 ```
 
-最少建议先确认这些项目：
-
-- `DATABASE_URL`
-  默认就是本地 SQLite，可直接使用
-- `RAG_ENABLED`
-  如果你暂时不接知识库，建议先设为 `false`
-- `QDRANT_URL`、`QDRANT_API_KEY`
-  只有要启用 Qdrant / RAG 时才需要
-
-注意：
-
-- `OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`SILICONFLOW_API_KEY` 这类变量可以先留空
-- 项目启动后，也可以在页面中配置模型供应商和默认模型
-
-#### 2.2 前端环境变量
-
-大多数本地开发场景，其实不需要单独创建前端 env。
-
-因为前端开发模式下默认会把 API 指到：
-
-```text
-http(s)://当前页面 hostname:3000/api
-```
-
-这也包括“同一台机器启动服务，然后用局域网 IP 在别的设备上访问”的场景。
-例如页面开在 `http://192.168.0.37:5173`，前端默认会自动把 API 指到：
-
-```text
-http://192.168.0.37:3000/api
-```
-
-只有在这些场景下，才建议创建 `client/.env`：
-
-- 前端和后端不在同一台机器
-- 你想把前端显式指向别的 API 地址
-- 你需要固定 `VITE_API_BASE_URL`
-
-如果你已经复制了 `client/.env.example`，又发现浏览器请求都跑到了 `http://localhost:3000/api`，通常就是因为你把 API 显式固定死了。对同机 / 局域网访问，建议直接删除或注释掉 `VITE_API_BASE_URL`。
-
-示例：
-
 ```bash
 # macOS / Linux
-cp client/.env.example client/.env
-
-# Windows PowerShell
-Copy-Item client/.env.example client/.env
+cp server/.env.example server/.env
 ```
 
-内容通常只需要：
+在 `server/.env` 中确认：
 
 ```env
-# 同机 / 局域网访问时，通常不需要这一行
-# VITE_API_BASE_URL=http://localhost:3000/api
-```
+# 默认开放 V1/V2 选择；如需暂时关闭 V2，可设置为 false
+DIRECTOR_NEXT_ENABLED=true
 
-#### 2.3 模型供应商并不一定要写死在 env
-
-当前项目已经支持在页面里配置模型相关设置：
-
-- `/settings`
-  配置供应商 API Key、默认模型、连通性测试
-- `/settings/model-routes`
-  给不同任务分配不同 provider / model
-- `/knowledge?tab=settings`
-  配置 Embedding provider、Embedding model、集合命名和自动重建策略
-
-所以环境变量里的 `OPENAI_MODEL`、`DEEPSEEK_MODEL`、`EMBEDDING_MODEL` 等，更适合当作：
-
-- 启动默认值
-- 数据库里还没保存设置时的回退值
-
-### 3. 启动开发环境
-
-```bash
-pnpm dev
-```
-
-如果你已经复制好了 `server/.env` 和 `client/.env`，默认就是直接运行这一条。
-不需要在首次启动前手动再执行 `prisma generate`、`prisma db push` 或 `pnpm db:migrate`。
-
-默认情况下：
-
-- 前端：`http://localhost:5173`
-- 后端：`http://localhost:3000`
-- API：`http://localhost:3000/api`
-
-首次启动服务端时，会自动执行 Prisma generate 和 `db push`。
-只有在你自己修改了 Prisma schema，或者要处理正式迁移流程时，才需要手动使用 Prisma / 数据库相关命令。
-
-建议第一次启动后先做这几步：
-
-1. 打开 `http://localhost:5173/settings`，至少配置一组可用的模型供应商 API Key
-2. 打开 `http://localhost:5173/settings/model-routes`，检查各任务实际使用的模型路由
-3. 如果要启用知识库，打开 `http://localhost:5173/knowledge?tab=settings`，保存 Embedding / Collection 设置
-
-### 4. 如果你使用 Qdrant Cloud
-
-如果你只是先体验主流程，其实可以先跳过 Qdrant，直接在 `server/.env` 里设：
-
-```env
+# 尚未配置 Qdrant 时关闭检索，先跑通创作
 RAG_ENABLED=false
 ```
 
-如果你要启用 Qdrant Cloud，可以按下面的最小流程来：
-
-1. 到 [Qdrant Cloud](https://cloud.qdrant.io/) 注册账号。
-2. 在 `Clusters` 页面创建一个集群。
-   测试阶段用 Free cluster 就够了。
-3. 集群创建完成后，到集群详情页复制 Cluster URL。
-4. 在集群详情页的 `API Keys` 中创建并复制一个 Database API Key。
-   这个 key 创建后通常只展示一次，建议立即保存。
-5. 把它们写入 `server/.env`：
-
-```env
-QDRANT_URL=https://your-cluster.region.cloud.qdrant.io:6333
-QDRANT_API_KEY=your_database_api_key
-```
-
-6. 启动项目后，再去 `知识库 -> 向量设置` 页面选择 Embedding provider / model，并保存集合设置。
-
-对这个项目来说，`QDRANT_URL` 建议直接填 REST 地址，也就是带 `:6333` 的地址。
-
-如果你想手动验证连通性，可以用：
-
-```bash
-curl -X GET "https://your-cluster.region.cloud.qdrant.io:6333" \
-  --header "api-key: your_database_api_key"
-```
-
-你也可以把集群地址后面拼上 `:6333/dashboard` 打开 Qdrant Web UI。
-
-Qdrant 官方文档：
-
-- [Create a Cluster](https://qdrant.tech/documentation/cloud/create-cluster/)
-- [Database Authentication in Qdrant Managed Cloud](https://qdrant.tech/documentation/cloud/authentication/)
-- [Cloud Quickstart](https://qdrant.tech/documentation/cloud/quickstart-cloud/)
-
-### 5. 可选初始化
-
-下面这些都不是首次启动 `pnpm dev` 的前置步骤：
-
-```bash
-pnpm db:seed
-pnpm db:studio
-```
-
-## 常用命令
+然后在仓库根目录启动：
 
 ```bash
 pnpm dev
-pnpm build
-pnpm typecheck
-pnpm lint
-# 仅在你开发/调整 Prisma schema 时再手动使用
-pnpm db:migrate
-pnpm db:seed
-pnpm db:studio
-pnpm --filter @ai-novel/server test
-pnpm --filter @ai-novel/server test:routes
-pnpm --filter @ai-novel/server test:book-analysis
 ```
+
+前端默认为 `http://localhost:5173`，服务端为 `http://localhost:3000`。首次开发启动会准备 Prisma Client 与数据库结构，通常无需先手动执行数据库命令；如需连接已有数据库，先核对配置并保留备份。启动后打开系统设置配置并测试模型。
+
+Web 开发默认通过 Vite 的同源 `/api` 代理访问服务端，同机与局域网访问通常无需创建 `client/.env`。前后端分开部署或需要指定其他服务端时，才设置 `VITE_API_BASE_URL`。
+
+### 常用命令
+
+| 命令 | 用途 |
+| --- | --- |
+| `pnpm dev` | 启动共享包、服务端和 Web 客户端 |
+| `pnpm dev:desktop` | 启动桌面开发环境，首次按需准备 Electron 运行时 |
+| `pnpm dev:site` | 预览公开介绍与文档站 |
+| `pnpm build` | 构建共享包、服务端和 Web 客户端 |
+| `pnpm typecheck` | 检查共享包、服务端、客户端和桌面端类型 |
+| `pnpm test` | 运行服务端快速测试 |
+| `pnpm test:client` | 运行客户端测试 |
+| `pnpm check:docs-manifest` | 检查公开文档清单与阶段说明 |
+
+完整命令以[根目录 package.json](./package.json)为准；测试范围与隔离规则见[后端测试说明](./docs/architecture/testing.md)。
+
+<details>
+<summary><strong>高级配置：环境变量、知识库与安装排查</strong></summary>
+
+### 配置文件在哪里
+
+- 服务端读取 `server/.env`；前端读取 `client/.env` 或 `client/.env.local`。
+- 根目录 `.env.example` 用作总览，不能代替子包配置。
+- API Key 和模型可以在系统设置保存；模型路由用于分别配置规划、正文、审阅和拆书。
+- 默认 SQLite 连接为 `file:./dev.db`；已有数据的位置由实际运行配置决定，桌面版与源码版的数据目录不同。
+
+### 前后端分开运行
+
+如果前端需要连接另一台机器上的 API，在 `client/.env` 中填写：
+
+```env
+VITE_API_BASE_URL=http://your-server:3000/api
+```
+
+更改 Vite 环境变量后重新启动前端。服务端端口、绑定地址和跨域配置见 [server/.env.example](./server/.env.example)；正式 Web 部署还需要按实际域名设置访问边界。
+
+### 启用知识库检索
+
+准备 Qdrant 地址与凭据，在 `server/.env` 中配置：
+
+```env
+RAG_ENABLED=true
+QDRANT_URL=http://127.0.0.1:6333
+QDRANT_API_KEY=
+```
+
+使用远程实例时替换地址和凭据。启动后在“知识库 → 向量设置”配置 Embedding 模型与集合，再导入并索引资料。[知识库使用说明](./docs/public/modules/knowledge-base.md)
+
+### 安装卡住或桌面运行时未准备
+
+先检查 Node 版本与包管理器配置：
+
+```bash
+node -v
+pnpm -v
+pnpm config get script-shell
+npm config get script-shell
+```
+
+如果 `script-shell` 配置为 `cmd.exe /k`，安装脚本可能停在交互式提示符；移除该自定义设置后重开终端再安装。桌面开发首次需要下载 Electron 运行时，网络不可用时先处理代理或镜像；也可单独执行 `pnpm run prepare:desktop-runtime`。
+
+</details>
 
 ## 技术栈与架构
 
-### 技术栈
-
-| 层级 | 技术 |
+| 层级 | 主要技术 |
 | --- | --- |
-| 前端 | React 19、Vite、React Router、TanStack Query、Plate |
-| 后端 | Express 5、Prisma、Zod |
-| AI 编排 | LangChain、LangGraph |
-| 数据库 | SQLite |
-| RAG | Qdrant |
-| 工程形态 | pnpm workspace Monorepo |
-
-### Monorepo 结构
+| 客户端 | React 19、Vite、TypeScript、TanStack Query、Plate |
+| 服务端 | Express 5、Prisma、Zod |
+| AI 与工具编排 | LangChain、LangGraph、产品级 Prompt Registry |
+| 桌面端 | Electron |
+| 数据与检索 | SQLite / PostgreSQL、Qdrant |
+| 工程组织 | pnpm workspace |
 
 ```text
-client/   React + Vite 前端
-server/   Express + Prisma + Agent Runtime + Creative Hub
-shared/   前后端共享类型与协议
-images/   README 与产品预览截图
-scripts/  启动和辅助脚本
-docs/     设计文档、阶段检查点、模块计划与历史归档
+client/   Web 界面、小说工作台与导演台
+server/   API、模型调用、导演与章节生产
+shared/   前后端共享类型与运行契约
+desktop/  Electron 壳、桌面运行与打包
+site/     公开介绍站与文档导航
+docs/     使用文档、开发 Wiki、设计与发布记录
+scripts/  启动、验证与工程脚本
+images/   功能预览与文档截图
 ```
 
-更细的文档分区说明可以看 [docs/README.md](./docs/README.md)。
+V2 内核位于 `server/src/modules/director/`，业务能力由应用层接入；V1 保留自己的编排模块。两者共用已保存的小说资产与底层章节能力，任务、恢复和版本归属独立管理。[版本隔离规则](./docs/wiki/workflows/director-version-isolation.md) · [模块边界](./docs/wiki/architecture/module-boundaries.md) · [章节生产链](./docs/wiki/workflows/chapter-production-chain.md)
 
-### 当前系统关注点
+## 相关项目
 
-- `Creative Hub` 负责统一创作中枢与 Agent 运行时体验
-- `Novel Setup / Director` 负责从一句灵感走到整本可写
-- `Novel Production` 负责整本生成主链
-- `Style Engine` 负责写法资产、特征提取、绑定和反 AI 协同
-- `Knowledge / Book Analysis / World` 负责长期上下文沉淀与回灌
+- [Ani Book Skill](https://github.com/ExplosiveCoderflome/ani-book-skill)：面向 Codex 的长篇中文小说生产 Skill。如果你习惯在编程工具里工作，可以把开书、拆书、规划、正文与修订交给 Codex 按 Skill 流程推进，产物保存在本地 Markdown / YAML 文件中，可直接阅读、编辑和备份。
 
-## 当前路线图
+## 参与项目
 
-当前最重要的不是继续堆零散功能，而是提高“小白把整本书写完”的成功率。
+欢迎通过 [Issues](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/issues)反馈问题，或提交 Pull Request。优先关注连续生成与恢复、新手开书体验、长篇一致性和可追溯的模型用量。反馈时附上使用版本、所选导演与模式、操作步骤和相关日志，会更容易定位问题。
 
-### P0
+提交贡献前请阅读 [CONTRIBUTING.md](./CONTRIBUTING.md) 与 [CLA.md](./CLA.md)，并说明第三方代码、素材及其许可证。感谢参与测试、提出建议和提交修复的朋友，也感谢贡献者 [@ystyleb](https://github.com/ystyleb)。
 
-- 稳定自动导演连续执行，减少误停链、重复审校和异常 Token 消耗
-- 让本书世界、角色、伏笔、时间线和章节任务稳定进入后续写作上下文
-- 降低新手从一句灵感到可连续写章之间的判断成本和修复成本
+### 友情链接
 
-### P1
+<p align="center">
+  <a href="https://linux.do/"><img src="https://img.shields.io/badge/LINUX%20DO-%E7%A4%BE%E5%8C%BA-FDD835?style=flat-square&amp;labelColor=222" alt="LINUX DO 社区" /></a>
+</p>
 
-- 提高整本一致性、节奏稳定性、人物成长质量和世界状态继承质量
-- 让写法资产、世界约束、章节重规划、审阅反馈和质量债形成闭环
-- 让系统更擅长“持续掌控整本书”，而不只是“生成某一章”
+<p align="center">
+  <a href="https://linux.do/"><strong>LINUX DO</strong></a>
+  ·
+  <a href="https://linux.do/t/topic/2738271">本项目讨论帖</a>
+</p>
 
-### P2
+### 交流与支持
 
-- 继续强化多阶段 Agent 协同和运行时可观察性
-- 完善更自动化的生产调度、恢复策略、回合记忆和整本质量控制
+想交流创作体验、自动导演或项目开发，可以扫码加入 QQ 群 **Ai创作交流群（QQ 群号：238609090）**。如果工作台对你有帮助，也欢迎支持持续开发与维护。
 
-## 交流反馈
+| QQ 交流群 | 支持项目（支付宝） |
+| --- | --- |
+| <img src="./images/群2.png" alt="QQ 群二维码" width="240" /> | <img src="./images/c838dd8eb412d6fde536b2a43f53e95.jpg" alt="支付宝支持二维码" width="240" /> |
 
-如果你想反馈问题、交流使用体验，或者讨论自动导演、整本生产主链、写法引擎等方向，可以扫码加入 QQ 群。
+### 在 Codex 中创作：Ani Book Skill
 
-![QQ 群二维码](./images/群.png)
-
-## 贡献方式
-
-如果你想参与这个项目，最有价值的贡献方向包括：
-
-- 提升整本生产稳定性
-- 改善新手开书体验和自动导演成功率
-- 强化写法引擎、知识库回灌和世界观一致性链路
-- 补充测试、错误回放和运行时可观察性
-
-欢迎直接提 Issue 或 Pull Request。
-提交 Pull Request 即表示你确认自己有权提交该内容，并已阅读且同意 [CLA.md](./CLA.md)；如果包含第三方代码、素材、AI 生成内容或其他受许可证约束的内容，请在 PR 中明确说明来源和许可证。详见 [CONTRIBUTING.md](./CONTRIBUTING.md)。
-
-## 致谢
-
-感谢提交修复 Pull Request 的贡献者 [@ystyleb](https://github.com/ystyleb)。
-
-
-## 说明
-
-- 这是一个持续快速迭代中的 AI Native 创作系统，功能边界仍在演化。
-- README 优先描述当前最值得体验、最能代表方向的能力，而不是列出全部历史实现细节。
-- 如果你更关心阶段目标、优先级和后续优化计划，请直接查看 [TASK.md](./TASK.md)。
+希望直接在 Codex 的本地文件工作区推进长篇，可以了解配套的 [Ani Book Skill](https://github.com/ExplosiveCoderflome/ani-book-skill)，通过阶段工件持续规划、写作和审校。本仓库提供可视化工作台，两种入口按你的使用习惯选择。
 
 ## License
 
-本项目采用双许可证授权模式：
+本项目默认基于 [GNU AGPL-3.0-only](./LICENSE) 授权，附加条款（署名、修改版标识、商标）见 [NOTICE](./NOTICE)。
 
-- 默认情况下，本项目基于 GNU Affero General Public License v3.0 (AGPLv3) 授权，详见 [LICENSE](./LICENSE)；归属与附加说明见 [NOTICE](./NOTICE)。
-- 服务型商用：将本项目（或其修改版本）作为后端以 SaaS、托管或其他形式向第三方提供服务，须通过作者获取商业授权许可。
-- 请遵守开源协议条款，并在适用场景下取得相应授权。
+- 遵守 AGPL-3.0 即可免费使用，包括商用。以网络服务形式提供修改版时，须向用户公开修改后的源码，并保留 NOTICE 要求的署名。
+- 无法或不希望遵守上述义务的，可申请商业授权，详见 [COMMERCIAL.md](./COMMERCIAL.md)。
+- 新贡献默认按 [CLA.md](./CLA.md) 提交，可随项目按 AGPL-3.0-only 分发，也可纳入维护者另行提供的商业授权。
 
-贡献说明：新贡献默认按 [CLA.md](./CLA.md) 提交，可随项目按 AGPL-3.0-only 分发，并可纳入项目维护者另行提供的商业授权；详见 [CONTRIBUTING.md](./CONTRIBUTING.md)。
-
+[贡献与授权说明](./CONTRIBUTING.md)

@@ -1,10 +1,14 @@
 import type {
   KnowledgeBindingTargetType,
+  KnowledgeDocumentKind,
   KnowledgeDocumentStatus,
   KnowledgeRecallTestResult,
 } from "@ai-novel/shared/types/knowledge";
 import { prisma } from "../../db/prisma";
+import {isDemoSandbox} from "../../platform/deployment/demo/config";
+import { ragConfig } from "../../config/rag";
 import { ragServices } from "../rag";
+import { RAG_ENABLED_KEY } from "../settings/ragSettingKeys";
 import {
   buildKnowledgeContentHash,
   normalizeKnowledgeContent,
@@ -12,6 +16,24 @@ import {
 } from "./common";
 
 export class KnowledgeService {
+  private async enableRagForManualReindex(): Promise<void> {
+    if (isDemoSandbox()) throw new Error("体验空间未启用知识库索引。");
+    if (ragConfig.enabled) {
+      return;
+    }
+    await prisma.appSetting.upsert({
+      where: { key: RAG_ENABLED_KEY },
+      update: { value: "true" },
+      create: { key: RAG_ENABLED_KEY, value: "true" },
+    });
+    ragConfig.enabled = true;
+    ragServices.ragWorker.start();
+  }
+
+  private getPendingIndexStatus(): "idle" | "queued" {
+    return ragConfig.enabled ? "queued" : "idle";
+  }
+
   private async loadLatestFailedIndexErrors(documentIds: string[]): Promise<Map<string, string | null>> {
     if (documentIds.length === 0) {
       return new Map();
@@ -39,13 +61,22 @@ export class KnowledgeService {
     return errorMap;
   }
 
-  private queueKnowledgeRebuild(documentId: string): void {
-    void ragServices.ragIndexService.enqueueOwnerJob("rebuild", "knowledge_document", documentId).catch(() => {
+  private queueKnowledgeRebuild(documentId: string, payload?: Record<string, unknown>): void {
+    if (!ragConfig.enabled) {
+      return;
+    }
+    const enqueue = payload
+      ? ragServices.ragIndexService.enqueueOwnerJob("rebuild", "knowledge_document", documentId, { payload })
+      : ragServices.ragIndexService.enqueueOwnerJob("rebuild", "knowledge_document", documentId);
+    void enqueue.catch(() => {
       // Keep knowledge document CRUD resilient even if reindex queueing fails.
     });
   }
 
   private queueKnowledgeDelete(documentId: string): void {
+    if (!ragConfig.enabled) {
+      return;
+    }
     void ragServices.ragIndexService.enqueueOwnerJob("delete", "knowledge_document", documentId).catch(() => {
       // Keep knowledge document CRUD resilient even if delete queueing fails.
     });
@@ -67,12 +98,14 @@ export class KnowledgeService {
 
   async listDocuments(filters: {
     keyword?: string;
+    kind?: KnowledgeDocumentKind;
     status?: KnowledgeDocumentStatus;
   } = {}) {
     const keyword = filters.keyword?.trim();
     const rows = await prisma.knowledgeDocument.findMany({
       where: {
         ...(filters.status ? { status: filters.status } : { status: { not: "archived" } }),
+        ...(filters.kind ? { kind: filters.kind } : {}),
         ...(keyword
           ? {
             OR: [
@@ -98,6 +131,8 @@ export class KnowledgeService {
       id: item.id,
       title: item.title,
       fileName: item.fileName,
+      kind: item.kind,
+      sourceAnalysisId: item.sourceAnalysisId,
       status: item.status,
       activeVersionId: item.activeVersionId,
       activeVersionNumber: item.activeVersionNumber,
@@ -147,6 +182,8 @@ export class KnowledgeService {
       id: document.id,
       title: document.title,
       fileName: document.fileName,
+      kind: document.kind,
+      sourceAnalysisId: document.sourceAnalysisId,
       status: document.status,
       activeVersionId: document.activeVersionId,
       activeVersionNumber: document.activeVersionNumber,
@@ -176,21 +213,37 @@ export class KnowledgeService {
     title?: string;
     fileName: string;
     content: string;
+    kind?: KnowledgeDocumentKind;
+    sourceAnalysisId?: string | null;
+    indexPayload?: Record<string, unknown>;
   }) {
     const normalizedContent = normalizeKnowledgeContent(input.content);
     const title = normalizeKnowledgeDocumentTitle(input.title, input.fileName);
     const contentHash = buildKnowledgeContentHash(normalizedContent);
+    const sourceAnalysisId = input.sourceAnalysisId?.trim() || null;
+    const kind: KnowledgeDocumentKind = input.kind ?? (sourceAnalysisId ? "analysis_published" : "user_upload");
+    if (kind === "analysis_published" && !sourceAnalysisId) {
+      throw new Error("Published analysis documents require sourceAnalysisId.");
+    }
 
     const document = await prisma.$transaction(async (tx) => {
-      const existing = await tx.knowledgeDocument.findFirst({
-        where: {
-          title,
-          status: { not: "archived" },
-        },
-        orderBy: { updatedAt: "desc" },
-      });
+      const existing = sourceAnalysisId
+        ? await tx.knowledgeDocument.findUnique({
+          where: { sourceAnalysisId },
+        })
+        : await tx.knowledgeDocument.findFirst({
+          where: {
+            title,
+            kind: "user_upload",
+            status: { not: "archived" },
+          },
+          orderBy: { updatedAt: "desc" },
+        });
 
       if (existing) {
+        if (existing.status === "archived") {
+          throw new Error("Archived knowledge documents cannot accept new versions.");
+        }
         const nextVersionNumber = existing.activeVersionNumber + 1;
         const version = await tx.knowledgeDocumentVersion.create({
           data: {
@@ -204,10 +257,13 @@ export class KnowledgeService {
         return tx.knowledgeDocument.update({
           where: { id: existing.id },
           data: {
+            title,
             fileName: input.fileName.trim(),
+            kind,
+            sourceAnalysisId,
             activeVersionId: version.id,
             activeVersionNumber: nextVersionNumber,
-            latestIndexStatus: "queued",
+            latestIndexStatus: this.getPendingIndexStatus(),
           },
           include: {
             versions: {
@@ -221,8 +277,10 @@ export class KnowledgeService {
         data: {
           title,
           fileName: input.fileName.trim(),
+          kind,
+          sourceAnalysisId,
           status: "enabled",
-          latestIndexStatus: "queued",
+          latestIndexStatus: this.getPendingIndexStatus(),
         },
       });
       const version = await tx.knowledgeDocumentVersion.create({
@@ -248,7 +306,7 @@ export class KnowledgeService {
       });
     });
 
-    this.queueKnowledgeRebuild(document.id);
+    this.queueKnowledgeRebuild(document.id, input.indexPayload);
     const detail = await this.getDocumentById(document.id);
     if (!detail) {
       throw new Error("Knowledge document not found after creation.");
@@ -257,8 +315,10 @@ export class KnowledgeService {
   }
 
   async createDocumentVersion(documentId: string, input: {
+    title?: string;
     fileName?: string;
     content: string;
+    indexPayload?: Record<string, unknown>;
   }) {
     const normalizedContent = normalizeKnowledgeContent(input.content);
     const contentHash = buildKnowledgeContentHash(normalizedContent);
@@ -274,6 +334,10 @@ export class KnowledgeService {
         throw new Error("Archived knowledge documents cannot accept new versions.");
       }
       const nextVersionNumber = existing.activeVersionNumber + 1;
+      const fileName = input.fileName?.trim() || existing.fileName;
+      const title = input.title !== undefined
+        ? normalizeKnowledgeDocumentTitle(input.title, fileName)
+        : existing.title;
       const version = await tx.knowledgeDocumentVersion.create({
         data: {
           documentId,
@@ -286,10 +350,11 @@ export class KnowledgeService {
       return tx.knowledgeDocument.update({
         where: { id: documentId },
         data: {
-          fileName: input.fileName?.trim() || existing.fileName,
+          title,
+          fileName,
           activeVersionId: version.id,
           activeVersionNumber: nextVersionNumber,
-          latestIndexStatus: "queued",
+          latestIndexStatus: this.getPendingIndexStatus(),
         },
         include: {
           versions: {
@@ -299,7 +364,7 @@ export class KnowledgeService {
       });
     });
 
-    this.queueKnowledgeRebuild(document.id);
+    this.queueKnowledgeRebuild(document.id, input.indexPayload);
     const detail = await this.getDocumentById(document.id);
     if (!detail) {
       throw new Error("Knowledge document not found after version creation.");
@@ -333,7 +398,7 @@ export class KnowledgeService {
         data: {
           activeVersionId: version.id,
           activeVersionNumber: version.versionNumber,
-          latestIndexStatus: "queued",
+          latestIndexStatus: this.getPendingIndexStatus(),
         },
         include: {
           versions: {
@@ -364,10 +429,11 @@ export class KnowledgeService {
     if (document.status === "archived") {
       throw new Error("Archived knowledge documents must be restored before reindexing.");
     }
+    await this.enableRagForManualReindex();
     const updated = await prisma.knowledgeDocument.update({
       where: { id: documentId },
       data: {
-        latestIndexStatus: "queued",
+        latestIndexStatus: this.getPendingIndexStatus(),
       },
     });
     this.queueKnowledgeRebuild(documentId);
@@ -388,7 +454,7 @@ export class KnowledgeService {
       data: {
         status,
         ...(status === "archived" ? { latestIndexStatus: "idle" } : {}),
-        ...(shouldRestoreArchivedDocument && document.activeVersionId ? { latestIndexStatus: "queued" } : {}),
+        ...(shouldRestoreArchivedDocument && document.activeVersionId ? { latestIndexStatus: this.getPendingIndexStatus() } : {}),
       },
     });
     if (shouldArchiveDocument) {
@@ -430,6 +496,7 @@ export class KnowledgeService {
         score: item.score,
         source: item.source,
         title: item.title,
+        contextPrefix: item.contextPrefix,
         chunkText: item.chunkText,
         chunkOrder: item.chunkOrder,
       })),

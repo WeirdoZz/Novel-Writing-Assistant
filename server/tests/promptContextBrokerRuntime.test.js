@@ -129,10 +129,10 @@ test("chapter writer runtime path resolves standard broker context groups", asyn
 
   const groups = new Set(resolved.blocks.map((block) => block.group));
   assert.deepEqual(resolved.brokerResolution.missingRequiredGroups, [
+    "writing_platform",
     "book_contract",
     "chapter_mission",
-    "timeline_context",
-    "previous_chapter_hook",
+    "reader_experience",
     "character_hard_facts",
     "obligation_contract",
     "volume_window",
@@ -140,10 +140,10 @@ test("chapter writer runtime path resolves standard broker context groups", asyn
     "local_state",
     "style_contract",
   ]);
+  assert.equal(groups.has("writing_platform"), false);
   assert.equal(groups.has("book_contract"), false);
   assert.equal(groups.has("chapter_mission"), false);
-  assert.equal(groups.has("timeline_context"), false);
-  assert.equal(groups.has("previous_chapter_hook"), false);
+  assert.equal(groups.has("reader_experience"), false);
   assert.equal(groups.has("character_hard_facts"), false);
   assert.equal(groups.has("obligation_contract"), false);
   assert.equal(groups.has("volume_window"), false);
@@ -167,4 +167,34 @@ test("workspace analysis prompt resolves inventory through context broker", asyn
   assert.deepEqual(resolved.brokerResolution.missingRequiredGroups, []);
   assert.deepEqual(resolved.blocks.map((block) => block.group), ["workspace_inventory"]);
   assert.match(resolved.blocks[0].content, /"novelId": "novel-1"/);
+});
+
+test("the runtime applies the asset budget after merging broker and fallback blocks", async () => {
+  const { ContextBroker } = require("../dist/prompting/context/ContextBroker");
+  const { ContextResolverRegistry } = require("../dist/prompting/context/ContextResolverRegistry");
+  const { createContextBlock } = require("../dist/prompting/core/contextBudget");
+  const { selectContextBlocks } = require("../dist/prompting/core/contextSelection");
+  const block = (id, group, priority, text) =>
+    createContextBlock({ id, group, priority, content: text, allowSummary: false });
+  const history = block("retrieval", "rag_context", 100, "优先级较高的检索参考");
+  const recent = block("recent", "recent_chapters", 10, "最近关键事实");
+  const fallback = block("saved", "state_snapshot", 60, "必须保留的状态");
+  const registry = new ContextResolverRegistry()
+    .register({ group: history.group, resolve: () => history })
+    .register({ group: recent.group, resolve: () => recent });
+  const asset = { ...chapterWriterPrompt, contextPolicy: { maxTokensBudget: 11,
+    requiredGroups: ["state_snapshot"], preferredGroups: ["recent_chapters"] } };
+  const input = {
+    asset,
+    executionContext: { entrypoint: "chapter_pipeline" },
+    requirements: [{ group: history.group, priority: 100 }, { group: recent.group, priority: 10 }],
+    broker: new ContextBroker(registry),
+    fallbackBlocks: [fallback],
+  };
+  const { blocks } = await resolvePromptContextBlocksForAsset(input);
+  const selected = selectContextBlocks(blocks, asset.contextPolicy);
+  assert.deepEqual(selected.selectedBlocks.map(block => block.id), ["saved", "recent"]);
+  assert.deepEqual(selected.droppedBlockIds, ["retrieval"]);
+  const capped = await resolvePromptContextBlocksForAsset({ ...input, maxTokensBudget: 10 });
+  assert.deepEqual(capped.brokerResolution.selectedBlockIds, ["retrieval"], "an explicit resolver cap still applies");
 });

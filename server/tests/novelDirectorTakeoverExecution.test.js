@@ -4,6 +4,41 @@ const {
   startDirectorTakeoverExecution,
 } = require("../dist/services/novel/director/runtime/novelDirectorTakeoverExecution.js");
 
+function withDirectorTaskStatePort(workflowService) {
+  let storedTask = null;
+  return {
+    ...workflowService,
+    async bootstrapTask(input) {
+      const result = await workflowService.bootstrapTask?.(input);
+      const id = result?.id ?? input.workflowTaskId?.trim() ?? "workflow_takeover_demo";
+      storedTask = {
+        id,
+        novelId: input.novelId ?? null,
+        lane: input.lane,
+        seedPayloadJson: JSON.stringify(input.seedPayload ?? {}),
+      };
+      return result ?? storedTask;
+    },
+    async getTaskById(taskId) {
+      return storedTask?.id === taskId ? storedTask : null;
+    },
+    async updateTaskWithRetry(args) {
+      if (!storedTask || storedTask.id !== args.where?.id) return null;
+      storedTask = { ...storedTask, ...args.data };
+      return storedTask;
+    },
+    async recordCheckpoint(taskId, input) {
+      const seedPayload = storedTask?.id === taskId && storedTask.seedPayloadJson
+        ? JSON.parse(storedTask.seedPayloadJson)
+        : {};
+      return workflowService.recordCheckpoint?.(taskId, { ...input, seedPayload });
+    },
+    async markTaskFailed(taskId, message) {
+      return workflowService.markTaskFailed?.(taskId, message) ?? null;
+    },
+  };
+}
+
 function buildTakeoverState() {
   return {
     novel: {
@@ -13,9 +48,11 @@ function buildTakeoverState() {
     snapshot: {
       hasStoryMacroPlan: true,
       hasBookContract: true,
+      hasWorldSetupPrepared: true,
       characterCount: 4,
       chapterCount: 10,
       volumeCount: 1,
+      hasVolumeStrategyPlan: true,
       firstVolumeId: "volume_1",
       firstVolumeChapterCount: 10,
       firstVolumeBeatSheetReady: true,
@@ -51,10 +88,9 @@ function buildTakeoverState() {
   };
 }
 
-test("restart_current_step prepares reset before bootstrapping execution", async () => {
+test("restart_current_step prepares reset before recording the production handoff", async () => {
   const calls = [];
-  const scheduled = [];
-  let runFromReadyInput = null;
+  let checkpointInput = null;
   const response = await startDirectorTakeoverExecution({
     request: {
       novelId: "novel_takeover_demo",
@@ -67,7 +103,7 @@ test("restart_current_step prepares reset before bootstrapping execution", async
       runMode: "auto_to_execution",
       autoExecutionPlan: { mode: "chapter_range" },
     },
-    workflowService: {
+    workflowService: withDirectorTaskStatePort({
       bootstrapTask: async () => {
         calls.push("bootstrap");
         return { id: "workflow_takeover_demo" };
@@ -75,20 +111,22 @@ test("restart_current_step prepares reset before bootstrapping execution", async
       markTaskRunning: async () => {
         calls.push("mark_running");
       },
-    },
+      recordCheckpoint: async (_taskId, input) => {
+        checkpointInput = input;
+        calls.push("production_handoff");
+      },
+    }),
     autoExecutionRuntime: {
       prepareRequestedAutoExecution: async (input) => {
         calls.push(["prepare_auto_execution", input.existingState]);
       },
-      runFromReady: async (input) => {
-        runFromReadyInput = input;
+      runFromReady: async () => {
         calls.push("auto_execution");
       },
     },
     buildDirectorSeedPayload: () => ({}),
-    scheduleBackgroundRun: (_taskId, runner) => {
+    scheduleBackgroundRun: () => {
       calls.push("schedule");
-      scheduled.push(runner);
     },
     runDirectorPipeline: async () => {
       calls.push("phase_pipeline");
@@ -108,10 +146,10 @@ test("restart_current_step prepares reset before bootstrapping execution", async
   assert.equal(response.strategy, "restart_current_step");
   assert.equal(response.effectiveStage, "chapter_execution");
   assert.deepEqual(calls.slice(0, 2), ["reset:chapter", "bootstrap"]);
-  assert.deepEqual(calls[2], ["prepare_auto_execution", null]);
-  await Promise.all(scheduled.map((runner) => runner()));
-  assert.ok(calls.includes("auto_execution"));
-  assert.equal(runFromReadyInput.existingState, null);
+  assert.equal(calls[2], "production_handoff");
+  assert.equal(checkpointInput.checkpointType, "production_experience_required");
+  assert.equal(calls.includes("prepare_auto_execution"), false);
+  assert.equal(calls.includes("auto_execution"), false);
 });
 
 test("restart_current_step stores rewrite snapshot reference in task seed and milestone", async () => {
@@ -131,7 +169,7 @@ test("restart_current_step stores rewrite snapshot reference in task seed and mi
       runMode: "auto_to_execution",
       autoExecutionPlan: { mode: "chapter_range" },
     },
-    workflowService: {
+    workflowService: withDirectorTaskStatePort({
       bootstrapTask: async (input) => {
         bootstrapInput = input;
         calls.push("bootstrap");
@@ -140,7 +178,10 @@ test("restart_current_step stores rewrite snapshot reference in task seed and mi
       markTaskRunning: async () => {
         calls.push("mark_running");
       },
-    },
+      recordCheckpoint: async () => {
+        calls.push("production_handoff");
+      },
+    }),
     autoExecutionRuntime: {
       prepareRequestedAutoExecution: async () => {
         calls.push("prepare_auto_execution");
@@ -196,7 +237,7 @@ test("restart_current_step stops before reset when rewrite snapshot creation fai
         runMode: "auto_to_execution",
         autoExecutionPlan: { mode: "chapter_range" },
       },
-      workflowService: {
+      workflowService: withDirectorTaskStatePort({
         bootstrapTask: async () => {
           calls.push("bootstrap");
           return { id: "workflow_takeover_demo" };
@@ -204,7 +245,7 @@ test("restart_current_step stops before reset when rewrite snapshot creation fai
         markTaskRunning: async () => {
           calls.push("mark_running");
         },
-      },
+      }),
       autoExecutionRuntime: {
         prepareRequestedAutoExecution: async () => {
           calls.push("prepare_auto_execution");
@@ -242,10 +283,11 @@ test("continue_existing does not invoke restart preparation", async () => {
       runMode: "auto_to_execution",
       autoExecutionPlan: { mode: "chapter_range" },
     },
-    workflowService: {
+    workflowService: withDirectorTaskStatePort({
       bootstrapTask: async () => ({ id: "workflow_takeover_demo" }),
       markTaskRunning: async () => {},
-    },
+      recordCheckpoint: async () => {},
+    }),
     autoExecutionRuntime: {
       prepareRequestedAutoExecution: async () => {},
       runFromReady: async () => {},
@@ -282,7 +324,7 @@ test("continue_existing from structured records downstream reset metadata and re
       runMode: "auto_to_execution",
       autoExecutionPlan: { mode: "chapter_range" },
     },
-    workflowService: {
+    workflowService: withDirectorTaskStatePort({
       bootstrapTask: async (input) => {
         bootstrapInput = input;
         calls.push("bootstrap");
@@ -292,7 +334,7 @@ test("continue_existing from structured records downstream reset metadata and re
         runningState = input;
         calls.push("mark_running");
       },
-    },
+    }),
     autoExecutionRuntime: {
       prepareRequestedAutoExecution: async () => {
         throw new Error("structured takeover should not enter auto execution before downstream reset");
@@ -354,7 +396,7 @@ test("continue_existing from structured resets downstream runtime state before b
       runMode: "auto_to_execution",
       autoExecutionPlan: { mode: "book" },
     },
-    workflowService: {
+    workflowService: withDirectorTaskStatePort({
       bootstrapTask: async (input) => {
         bootstrapInput = input;
         calls.push("bootstrap");
@@ -363,7 +405,7 @@ test("continue_existing from structured resets downstream runtime state before b
       markTaskRunning: async () => {
         calls.push("mark_running");
       },
-    },
+    }),
     autoExecutionRuntime: {
       prepareRequestedAutoExecution: async () => {
         throw new Error("structured takeover should not prepare auto execution");
@@ -390,8 +432,9 @@ test("continue_existing from structured resets downstream runtime state before b
   assert.equal(bootstrapInput.seedPayload.autoExecution, undefined);
 });
 
-test("continue_existing from chapter keeps current batch auto execution state in seed", async () => {
+test("continue_existing from chapter records the production handoff without auto execution", async () => {
   let bootstrapInput = null;
+  let checkpointInput = null;
 
   await startDirectorTakeoverExecution({
     request: {
@@ -405,13 +448,16 @@ test("continue_existing from chapter keeps current batch auto execution state in
       runMode: "auto_to_execution",
       autoExecutionPlan: { mode: "chapter_range" },
     },
-    workflowService: {
+    workflowService: withDirectorTaskStatePort({
       bootstrapTask: async (input) => {
         bootstrapInput = input;
         return { id: "workflow_takeover_demo" };
       },
       markTaskRunning: async () => {},
-    },
+      recordCheckpoint: async (_taskId, input) => {
+        checkpointInput = input;
+      },
+    }),
     autoExecutionRuntime: {
       prepareRequestedAutoExecution: async () => {},
       runFromReady: async () => {},
@@ -423,11 +469,14 @@ test("continue_existing from chapter keeps current batch auto execution state in
   });
 
   assert.equal(bootstrapInput.seedPayload.autoExecution?.nextChapterId, "chapter_1");
+  assert.equal(checkpointInput.checkpointType, "production_experience_required");
+  assert.equal(checkpointInput.seedPayload.directorSession.runMode, "auto_to_ready");
 });
 
-test("continue_existing chapter takeover clamps stale requested range to the next actionable chapter", async () => {
+test("continue_existing chapter takeover starts at the saved cursor and preserves the requested end", async () => {
   let preparedInput = null;
   let bootstrapInput = null;
+  let checkpointInput = null;
   const takeoverState = buildTakeoverState();
   takeoverState.executableRange.nextChapterOrder = 3;
   takeoverState.latestAutoExecutionState.nextChapterOrder = 3;
@@ -453,13 +502,16 @@ test("continue_existing chapter takeover clamps stale requested range to the nex
         endOrder: 10,
       },
     },
-    workflowService: {
+    workflowService: withDirectorTaskStatePort({
       bootstrapTask: async (input) => {
         bootstrapInput = input;
         return { id: "workflow_takeover_demo" };
       },
       markTaskRunning: async () => {},
-    },
+      recordCheckpoint: async (_taskId, input) => {
+        checkpointInput = input;
+      },
+    }),
     autoExecutionRuntime: {
       prepareRequestedAutoExecution: async (input) => {
         preparedInput = input;
@@ -475,9 +527,13 @@ test("continue_existing chapter takeover clamps stale requested range to the nex
     cancelReplacedRuns: async () => {},
   });
 
-  assert.equal(preparedInput.request.autoExecutionPlan.startOrder, 3);
-  assert.equal(preparedInput.request.autoExecutionPlan.endOrder, 10);
-  assert.equal(bootstrapInput.seedPayload.autoExecutionPlan.startOrder, 3);
+  assert.equal(preparedInput, null);
+  assert.deepEqual(bootstrapInput.seedPayload.autoExecutionPlan, {
+    mode: "chapter_range",
+    startOrder: 3,
+    endOrder: 10,
+  });
+  assert.equal(checkpointInput.checkpointType, "production_experience_required");
 });
 
 test("restart_current_step records downstream reset metadata for workspace navigation", async () => {
@@ -497,13 +553,13 @@ test("restart_current_step records downstream reset metadata for workspace navig
       runMode: "auto_to_execution",
       autoExecutionPlan: { mode: "chapter_range" },
     },
-    workflowService: {
+    workflowService: withDirectorTaskStatePort({
       bootstrapTask: async (input) => {
         bootstrapInput = input;
         return { id: "workflow_takeover_demo" };
       },
       markTaskRunning: async () => {},
-    },
+    }),
     autoExecutionRuntime: {
       prepareRequestedAutoExecution: async () => {},
       runFromReady: async () => {},
@@ -541,7 +597,7 @@ test("takeover startup failure after bootstrap marks the replacement task failed
         runMode: "auto_to_execution",
         autoExecutionPlan: { mode: "chapter_range" },
       },
-      workflowService: {
+      workflowService: withDirectorTaskStatePort({
         bootstrapTask: async (input) => {
           calls.push(["bootstrap", input.initialState.stage, input.initialState.itemKey]);
           return { id: "workflow_takeover_demo" };
@@ -552,7 +608,7 @@ test("takeover startup failure after bootstrap marks the replacement task failed
         markTaskFailed: async (taskId, message) => {
           calls.push(["mark_failed", taskId, message]);
         },
-      },
+      }),
       autoExecutionRuntime: {
         prepareRequestedAutoExecution: async () => {},
         runFromReady: async () => {},

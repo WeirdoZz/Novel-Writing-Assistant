@@ -7,6 +7,7 @@ const {
 } = require("../dist/services/novel/application/NovelApplicationServices.js");
 const { NovelChapterEditorService } = require("../dist/services/novel/chapterEditor/NovelChapterEditorService.js");
 const { ChapterEditorWorkspaceService } = require("../dist/services/novel/chapterEditor/ChapterEditorWorkspaceService.js");
+const { getRegisteredPromptAsset } = require("../dist/prompting/registry.js");
 
 function listen(server) {
   return new Promise((resolve) => {
@@ -16,6 +17,55 @@ function listen(server) {
     });
   });
 }
+
+const repairBrief = {
+  title: '痛感重复', problemSummary: '六段重复描写相同痛感', whyItMatters: '拖慢进入危机的节奏',
+  repairGoal: '压缩重复感受并保留两条关键线索', repairApproach: '合并没有增加信息的感受描写',
+  mustPreserve: ['保留黑石裂纹线索', '保留黑丝流入身体的发现'],
+};
+
+test('diagnostic revision passes its specific brief into the registered candidate prompt',async()=>{
+  let captured;
+  const service=new NovelChapterEditorService({loadContext:async()=>createWorkspaceContext()},async input=>{
+    captured=input;
+    return {output:{candidates:[{label:'紧凑',content:'alpha紧凑'},{label:'克制',content:'alpha克制'}]}};
+  });
+  const result=await service.previewAiRevision('novel-1','chapter-1',{
+    source:'preset',scope:'selection',presetOperation:'compress',repairBrief,
+    contentSnapshot:'alpha\n\nbeta',selection:{from:0,to:5,text:'alpha'},
+    constraints:{keepFacts:true,keepPov:true,noUnauthorizedSetting:true,preserveCoreInfo:true},
+  });
+  assert.deepEqual(captured.promptInput.repairBrief,repairBrief);
+  assert.equal(getRegisteredPromptAsset(captured.asset.id,captured.asset.version),captured.asset);
+  const messages=captured.asset.render(captured.promptInput,{}).map(message=>message.content).join('\n');
+  assert.ok(messages.includes(repairBrief.problemSummary));
+  assert.ok(messages.includes(repairBrief.repairGoal));
+  assert.ok(messages.includes('保留黑石裂纹线索'));
+  assert.equal(result.resolvedIntent.editGoal,repairBrief.repairGoal);
+  assert.ok(result.resolvedIntent.mustPreserve.includes('保留黑丝流入身体的发现'));
+});
+
+test('workspace diagnosis retains AI repair goals, approach and protected information',async()=>{
+  const service=new ChapterEditorWorkspaceService({}, {}, async()=>({output:{cards:[{
+    ...repairBrief,recommendedAction:'compress',recommendedScope:'selection',paragraphStart:1,paragraphEnd:1,
+    severity:'medium',sourceTags:['节奏'],
+  }]}}));
+  service.loadContext=async()=>createWorkspaceContext();
+  const workspace=await service.getWorkspace('novel-1','chapter-1');
+  assert.equal(workspace.diagnosticCards[0].repairGoal,repairBrief.repairGoal);
+  assert.equal(workspace.diagnosticCards[0].repairApproach,repairBrief.repairApproach);
+  assert.deepEqual(workspace.diagnosticCards[0].mustPreserve,repairBrief.mustPreserve);
+});
+
+test('registered diagnosis accepts no actionable issues and legacy cards without new repair fields',()=>{
+  const asset=getRegisteredPromptAsset('novel.chapter_editor.workspace_diagnosis','v2');
+  assert.ok(asset);
+  assert.deepEqual(asset.outputSchema.parse({cards:[]}),{cards:[]});
+  assert.doesNotThrow(()=>asset.outputSchema.parse({cards:[{
+    title:'旧诊断',problemSummary:'节奏拖慢',whyItMatters:'推进迟缓',recommendedAction:'compress',
+    recommendedScope:'selection',severity:'medium',
+  }]}));
+});
 
 function createWorkspaceContext() {
   return {
@@ -361,7 +411,67 @@ test("NovelChapterEditorService previewAiRevision supports freeform whole-chapte
   assert.ok(result.macroAlignmentNote.includes("opening pressure"));
 });
 
-test("ChapterEditorWorkspaceService maps diagnosis paragraphs into anchor ranges", async () => {
+test("NovelChapterEditorService previewCursorContinuation preserves the cursor and creates insertion diffs", async () => {
+  let capturedPromptInput = null;
+  const service = new NovelChapterEditorService(
+    {
+      loadContext: async () => createWorkspaceContext(),
+    },
+    async ({ asset, promptInput }) => {
+      assert.equal(asset.id, "novel.chapter_editor.continue_preview");
+      capturedPromptInput = promptInput;
+      return {
+        output: {
+          macroAlignmentNote: "让场景压力继续向前推进。",
+          candidates: [
+            {
+              label: "直接推进",
+              content: "门外忽然传来三下敲门声。",
+              summary: "用外部动静打破僵持。",
+              rationale: "让冲突在当前场景内自然升级。",
+              semanticTags: ["推进冲突"],
+            },
+            {
+              label: "克制过渡",
+              content: "他还没想好下一句话，门外便传来三下敲门声。",
+              summary: "先保留人物犹豫，再引入压力。",
+              rationale: "承接人物当前的隐忍状态。",
+              semanticTags: ["过渡"],
+            },
+          ],
+        },
+      };
+    },
+  );
+
+  const result = await service.previewCursorContinuation("novel-1", "chapter-1", {
+    operation: "conflict",
+    contentSnapshot: "alpha\n\nbeta",
+    cursorOffset: 5,
+    context: {
+      beforeParagraphs: [],
+      afterParagraphs: ["beta"],
+    },
+    provider: "deepseek",
+    model: "deepseek-chat",
+    temperature: 0.5,
+  });
+
+  assert.equal(result.operation, "conflict");
+  assert.deepEqual(result.targetRange, { from: 5, to: 5, text: "" });
+  assert.equal(result.candidates.length, 2);
+  assert.ok(result.candidates[0].diffChunks.some((chunk) => chunk.type === "insert"));
+  assert.equal(capturedPromptInput.operation, "conflict");
+  assert.equal(capturedPromptInput.afterParagraphs[0], "beta");
+});
+
+test("ChapterEditorWorkspaceService maps diagnosis paragraphs into anchor ranges", async (t) => {
+  const { prisma } = require("../dist/db/prisma.js");
+  const { StyleBindingService } = require("../dist/services/styleEngine/StyleBindingService.js");
+  const original = prisma.manuscriptProject.findUnique;
+  prisma.manuscriptProject.findUnique = async () => null;
+  t.after(() => { prisma.manuscriptProject.findUnique = original; });
+  t.mock.method(StyleBindingService.prototype, "resolveForGeneration", async () => null);
   const workspaceService = new ChapterEditorWorkspaceService(
     {
       getNovelById: async () => createWorkspaceContext().novel,
@@ -408,6 +518,7 @@ test("ChapterEditorWorkspaceService maps diagnosis paragraphs into anchor ranges
 test("GET workspace and POST ai-revision-preview routes return the new editor payloads", async () => {
   const originalWorkspaceMethod = DefaultNovelApplicationServices.prototype.getChapterEditorWorkspace;
   const originalRevisionMethod = DefaultNovelApplicationServices.prototype.previewChapterAiRevision;
+  let receivedRevisionPayload;
   DefaultNovelApplicationServices.prototype.getChapterEditorWorkspace = async () => ({
     chapterMeta: {
       chapterId: "chapter-1",
@@ -454,7 +565,9 @@ test("GET workspace and POST ai-revision-preview routes return the new editor pa
     },
     refreshReason: "已基于本章内容实时生成修文建议。",
   });
-  DefaultNovelApplicationServices.prototype.previewChapterAiRevision = async (_novelId, _chapterId, payload) => ({
+  DefaultNovelApplicationServices.prototype.previewChapterAiRevision = async (_novelId, _chapterId, payload) => {
+    receivedRevisionPayload = payload;
+    return {
     sessionId: "session-1",
     scope: payload.scope,
     resolvedIntent: {
@@ -495,7 +608,8 @@ test("GET workspace and POST ai-revision-preview routes return the new editor pa
       ],
     }],
     activeCandidateId: "candidate-1",
-  });
+    };
+  };
 
   const app = createApp();
   const server = http.createServer(app);
@@ -517,6 +631,7 @@ test("GET workspace and POST ai-revision-preview routes return the new editor pa
         source: "freeform",
         scope: "chapter",
         instruction: "把这一章整体改得更压抑，但别改剧情事实。",
+        repairBrief,
         contentSnapshot: "alpha\n\nbeta",
         constraints: {
           keepFacts: true,
@@ -532,9 +647,67 @@ test("GET workspace and POST ai-revision-preview routes return the new editor pa
     assert.equal(revisionPayload.success, true);
     assert.equal(revisionPayload.data.scope, "chapter");
     assert.equal(revisionPayload.data.candidates.length, 2);
+    assert.deepEqual(receivedRevisionPayload.repairBrief, repairBrief);
   } finally {
     DefaultNovelApplicationServices.prototype.getChapterEditorWorkspace = originalWorkspaceMethod;
     DefaultNovelApplicationServices.prototype.previewChapterAiRevision = originalRevisionMethod;
     await new Promise((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
   }
+});
+
+for (const explicit of [false, true]) {
+  test(`chapter editor uses ${explicit ? "explicit model" : "writer routing"} for intent, rewrite and continuation`, async (t) => {
+    require("./fixtures/compatibilitySettings.cjs");
+    const { prisma } = require("../dist/db/prisma.js");
+    const { resolveLLMClientOptions, setProviderSecretCache } = require("../dist/llm/factory.js");
+    const original = prisma.modelRouteConfig.findUnique;
+    prisma.modelRouteConfig.findUnique = async () => ({ provider:"custom_writer_fixture", model:"writer-model", temperature:0.3 });
+    t.after(() => { prisma.modelRouteConfig.findUnique = original; });
+    for (const provider of ["custom_writer_fixture", "custom_selected_fixture"]) {
+      setProviderSecretCache(provider, { key:"fixture", model:"selected-model", baseURL:"http://127.0.0.1:1/v1" });
+      t.after(() => setProviderSecretCache(provider, null));
+    }
+    const calls = [];
+    const service = new NovelChapterEditorService({ loadContext:async () => createWorkspaceContext() }, async ({asset, options}) => {
+      assert.equal(options.provider, explicit ? "custom_selected_fixture" : undefined);
+      const resolved = await resolveLLMClientOptions(options.provider, { ...options, taskType:asset.taskType });
+      assert.equal(resolved.provider, explicit ? "custom_selected_fixture" : "custom_writer_fixture");
+      assert.equal(resolved.model, explicit ? "selected-model" : "writer-model");
+      calls.push(asset.id);
+      if (asset.id.endsWith("user_intent")) return { output:{ editGoal:"tighten",toneShift:"same",paceAdjustment:"faster",conflictAdjustment:"same",emotionAdjustment:"same",mustPreserve:[],mustAvoid:[],strength:"medium",reasoningSummary:"fixture" } };
+      return { output:{ macroAlignmentNote:"fixture", candidates:[{label:"A",content:"changed text",summary:"fixture",rationale:"fixture",semanticTags:[]},{label:"B",content:"another version",summary:"fixture",rationale:"fixture",semanticTags:[]}] } };
+    });
+    const selection = explicit ? {provider:"custom_selected_fixture",model:"selected-model"} : {};
+    await service.previewAiRevision("novel-1", "chapter-1", { ...selection, source:"freeform",scope:"selection",instruction:"tighten",contentSnapshot:"alpha\n\nbeta",selection:{from:0,to:5,text:"alpha"},constraints:{keepFacts:true,keepPov:true,noUnauthorizedSetting:true,preserveCoreInfo:true} });
+    await service.previewCursorContinuation("novel-1", "chapter-1", { ...selection, operation:"continue",contentSnapshot:"alpha\n\nbeta",cursorOffset:5,context:{beforeParagraphs:["alpha"],afterParagraphs:["beta"]} });
+    assert.equal(calls.length, 3);
+  });
+}
+
+
+test("workspace diagnosis uses the configured writer route without a fixed provider", async (t) => {
+  require("./fixtures/compatibilitySettings.cjs");
+  const { prisma } = require("../dist/db/prisma.js");
+  const { resolveLLMClientOptions, setProviderSecretCache } = require("../dist/llm/factory.js");
+  const original = prisma.modelRouteConfig.findUnique;
+  prisma.modelRouteConfig.findUnique = async () => ({
+    provider: "custom_diagnosis_fixture", model: "diagnosis-model", temperature: 0.3,
+  });
+  t.after(() => { prisma.modelRouteConfig.findUnique = original; });
+  setProviderSecretCache("custom_diagnosis_fixture", { key: "fixture", model: "default-model", baseURL: "http://127.0.0.1:1/v1" });
+  t.after(() => setProviderSecretCache("custom_diagnosis_fixture", null));
+  let calls = 0;
+  const service = new ChapterEditorWorkspaceService({}, {}, async ({ asset, options }) => {
+    assert.equal(options.provider, undefined);
+    const resolved = await resolveLLMClientOptions(options.provider, { ...options, taskType: asset.taskType });
+    assert.equal(resolved.provider, "custom_diagnosis_fixture");
+    assert.equal(resolved.model, "diagnosis-model");
+    calls++;
+    return { output: { cards: [] } };
+  });
+  service.loadContext = async () => createWorkspaceContext();
+  const workspace = await service.getWorkspace("novel-1", "chapter-1");
+  assert.equal(calls, 1);
+  assert.deepEqual(workspace.diagnosticCards, []);
+  assert.match(workspace.refreshReason, /实时生成/);
 });

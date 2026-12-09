@@ -1,12 +1,18 @@
 import type { BaseMessage, BaseMessageChunk } from "@langchain/core/messages";
+import type { WritingLanguage } from "@ai-novel/shared/types/novel";
 import type { LLMProvider } from "@ai-novel/shared/types/llm";
+import type { LlmOutputBudgetTrace } from "@ai-novel/shared/types/llmUsage";
 import type { ZodType } from "zod";
 import type { TaskType } from "../../llm/modelRouter";
+import type { LlmTokenUsageSnapshot } from "../../llm/usageTracking";
+import type { StructuredDiagnosticContext } from "../../platform/llm/diagnostics/StructuredDiagnosticStore";
+import type { PromptSlotDef, ResolvedSlots } from "../slots/slotTypes";
 
 export type PromptMode = "structured" | "text";
 export type PromptLanguage = "zh" | "en";
 
 export interface PromptContextBlock {
+  reuseScope?: "book" | "volume" | "request";
   id: string;
   group: string;
   priority: number;
@@ -22,6 +28,7 @@ export interface ContextPolicy {
   maxTokensBudget: number;
   requiredGroups?: string[];
   preferredGroups?: string[];
+  /** For equal optional priority, listed groups are discarded in this order. */
   dropOrder?: string[];
 }
 
@@ -60,11 +67,13 @@ export interface PromptOverrideDraft {
 }
 
 export interface PromptRenderContext {
+  writingLanguage?: WritingLanguage;
   blocks: PromptContextBlock[];
   selectedBlockIds: string[];
   droppedBlockIds: string[];
   summarizedBlockIds: string[];
   estimatedInputTokens: number;
+  slots?: ResolvedSlots;
 }
 
 export interface PromptInvocationMeta {
@@ -118,10 +127,15 @@ export interface PromptRunTrace {
 }
 
 export interface PromptExecutionOptions {
+  writingLanguage?: WritingLanguage;
   provider?: LLMProvider;
   model?: string;
   temperature?: number;
+  reasoningEnabled?: boolean;
   maxTokens?: number;
+  automaticMaxTokens?: number;
+  structuredDiagnosticContext?: StructuredDiagnosticContext;
+  structuredTransportRetryCount?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
   novelId?: string;
@@ -142,6 +156,7 @@ export interface PromptExecutionMeta {
   model?: string;
   latencyMs: number;
   invocation: PromptInvocationMeta;
+  tokenUsage?: LlmTokenUsageSnapshot | null;
 }
 
 export interface PromptRunResult<T> {
@@ -150,15 +165,26 @@ export interface PromptRunResult<T> {
   context: PromptRenderContext;
 }
 
+export interface PromptStreamModelSummary {
+  provider?: LLMProvider;
+  model?: string;
+  maxTokens?: number;
+  budgetTrace?: LlmOutputBudgetTrace | null;
+  modelRoute?: string;
+}
+
 export interface PromptStreamRunResult<T> {
   stream: AsyncIterable<BaseMessageChunk>;
   complete: Promise<PromptRunResult<T>>;
   context: PromptRenderContext;
   invocation: PromptInvocationMeta;
+  resolvedModel?: PromptStreamModelSummary;
 }
 
 export interface PromptRepairPolicy {
   maxAttempts: number;
+  /** Asset-owned instructions supplied only to the structural JSON repair pass. */
+  guidance?: string;
 }
 
 export interface PromptSemanticRetryBuildInput<I, R> {
@@ -174,6 +200,8 @@ export interface PromptSemanticRetryBuildInput<I, R> {
 
 export interface PromptSemanticRetryPolicy<I, R> {
   maxAttempts: number;
+  /** Optional shared allowance for structural repairs and semantic correction. */
+  sharedCorrectionBudget?: number;
   buildMessages?: (input: PromptSemanticRetryBuildInput<I, R>) => BaseMessage[];
 }
 
@@ -188,9 +216,26 @@ export interface PromptPostValidateFailureRecoveryInput<I, R> {
 export type PromptStructuredOutputExampleBuilder<I, R> = (input: I, context: PromptRenderContext) => unknown;
 
 export interface PromptStructuredOutputHint<I, R> {
+  placement?: "stable_prefix" | "tail";
   mode?: "auto" | "off";
+  /** Keep all example fields while omitting indentation in high-volume production calls. */
+  compact?: boolean;
   example?: unknown | PromptStructuredOutputExampleBuilder<I, R>;
   note?: string | ((input: I, context: PromptRenderContext) => string | undefined);
+}
+
+export type PromptManagementEditMode = "readonly" | "slots" | "advanced_template";
+
+export interface PromptManagementCapabilities {
+  productPrompt: boolean;
+  proseGeneration?: boolean;
+  editModes: PromptManagementEditMode[];
+  /** Pre-creation prompts have no novel to attach an override to. */
+  slotScope?: "global";
+  advancedTemplate?: {
+    scope: "novel";
+    requiredContextGroups: string[];
+  };
 }
 
 export interface PromptAsset<I, O, R = O> {
@@ -201,11 +246,16 @@ export interface PromptAsset<I, O, R = O> {
   language: PromptLanguage;
   contextPolicy: ContextPolicy;
   repairPolicy?: PromptRepairPolicy;
+  /** Optional lower repair budget for the configured fallback model. */
+  fallbackRepairPolicy?: PromptRepairPolicy;
   semanticRetryPolicy?: PromptSemanticRetryPolicy<I, R>;
   outputSchema?: ZodType<R>;
   structuredOutputHint?: PromptStructuredOutputHint<I, R>;
+  cacheBoundary?: {messageIndex:number;contentBlockIndex:number|null};
   editableSlots?: PromptEditableSlot[];
+  slots?: PromptSlotDef[];
   contextRequirements?: PromptContextRequirement[];
+  management?: PromptManagementCapabilities;
   render: (input: I, context: PromptRenderContext) => BaseMessage[];
   postValidate?: (output: R, input: I, context: PromptRenderContext) => O;
   postValidateFailureRecovery?: (input: PromptPostValidateFailureRecoveryInput<I, R>) => O;

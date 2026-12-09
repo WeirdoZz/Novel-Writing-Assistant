@@ -1,39 +1,37 @@
+import { i18n as uiI18n, useTranslation as useUiTranslation, toUiText as uiTextValue } from "@/i18n";
 import { useEffect, useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { DirectorContinuationMode } from "@ai-novel/shared/types/novelDirector";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import type { TaskKind, TaskStatus, UnifiedTaskStep } from "@ai-novel/shared/types/task";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { useSearchParams } from "react-router-dom";
 import type { NovelWorkflowMilestone } from "@ai-novel/shared/types/novelWorkflow";
 import { getDirectorTaskSnapshot } from "@/api/novelDirector";
-import { continueNovelWorkflow } from "@/api/novelWorkflow";
-import { archiveTask, cancelTask, getTaskDetail, listTasks, retryTask } from "@/api/tasks";
+import {
+  getTaskDetail,
+  getTaskOverview,
+  listRecoveryCandidates,
+  listTasks,
+} from "@/api/tasks";
 import { queryKeys } from "@/api/queryKeys";
-import DirectorRuntimeProjectionCard from "@/components/autoDirector/DirectorRuntimeProjectionCard";
-import { Badge } from "@/components/ui/badge";
+import { Activity, ListChecks, RefreshCw, ShieldAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { toast } from "@/components/ui/toast";
-import { resolveWorkflowContinuationFeedback } from "@/lib/novelWorkflowContinuation";
-import { useDirectorChapterTitleRepair } from "@/hooks/useDirectorChapterTitleRepair";
-import { syncKnownTaskCaches } from "@/lib/taskQueryCache";
-import { buildTaskNoticeRoute, isChapterTitleDiversitySummary, parseDirectorTaskNotice, resolveChapterTitleWarning } from "@/lib/directorTaskNotice";
-import { canCancelDirectorTask, canContinueChapterBatchAutoExecution, getCandidateSelectionLink, requiresCandidateSelection } from "@/lib/novelWorkflowTaskUi";
+import { WorkspaceHeader, WorkspaceNextAction } from "@/components/workspace";
 import { useLLMStore } from "@/store/llmStore";
 import TaskCenterFilterPanel from "./components/TaskCenterFilterPanel";
-import TaskCenterDetailSummary from "./components/TaskCenterDetailSummary";
+import TaskCenterDetailPanel from "./components/TaskCenterDetailPanel";
 import TaskCenterListPanel from "./components/TaskCenterListPanel";
-import TaskCenterMilestoneHistory from "./components/TaskCenterMilestoneHistory";
 import TaskCenterSummaryCards from "./components/TaskCenterSummaryCards";
 import {
   ACTIVE_STATUSES,
-  ANOMALY_STATUSES,
-  ARCHIVABLE_STATUSES,
-  formatCheckpoint,
-  formatStatus,
   getTaskListPriority,
+  getTaskNoticeSeverity,
+  getTaskNoticeTitle,
+  getTaskQueueSeverity,
+  getTaskQueueTone,
+  isTaskFailureQualityReminder,
+  isTaskMustHandle,
+  isTaskReplanRequired,
   getTimestamp,
   serializeListParams,
-  toStatusVariant,
   type TaskSortMode,
 } from "./taskCenterUtils";
 
@@ -49,8 +47,7 @@ function normalizeTaskSteps(steps: unknown): UnifiedTaskStep[] {
 }
 
 export default function TaskCenterPage() {
-  const navigate = useNavigate();
-  const queryClient = useQueryClient();
+  useUiTranslation("tasks");
   const llm = useLLMStore();
   const [searchParams, setSearchParams] = useSearchParams();
   const [kind, setKind] = useState<TaskKind | "">("");
@@ -63,25 +60,57 @@ export default function TaskCenterPage() {
   const selectedId = searchParams.get("id");
   const listParamsKey = serializeListParams({ kind, status, keyword });
 
-  const listQuery = useQuery({
+  const listQuery = useInfiniteQuery({
     queryKey: queryKeys.tasks.list(listParamsKey),
-    queryFn: () =>
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam }) =>
       listTasks({
+        cursor: pageParam,
         kind: kind || undefined,
         status: status || undefined,
         keyword: keyword.trim() || undefined,
         limit: 80,
       }),
+    getNextPageParam: page => page.data?.nextCursor ?? undefined,
     refetchInterval: (query) => {
-      const rows = query.state.data?.data?.items ?? [];
+      const rows = query.state.data?.pages.flatMap(page => page.data?.items ?? []) ?? [];
       return rows.some((item) => ACTIVE_STATUSES.has(item.status)) ? 4000 : false;
     },
   });
 
-  const allRows = listQuery.data?.data?.items ?? [];
+  const overviewQuery = useQuery({
+    queryKey: queryKeys.tasks.overview,
+    queryFn: getTaskOverview,
+    refetchInterval: (query) => {
+      const overview = query.state.data?.data;
+      if (!overview) return false;
+      return overview.runningCount
+        + overview.queuedCount
+        + overview.waitingApprovalCount
+        + overview.recoveryCandidateCount > 0
+        ? 4000
+        : false;
+    },
+  });
+
+  const recoveryCandidatesQuery = useQuery({
+    queryKey: queryKeys.tasks.recoveryCandidates,
+    queryFn: listRecoveryCandidates,
+    refetchInterval: (query) => (query.state.data?.data?.items.length ?? 0) > 0 ? 4000 : false,
+  });
+
+  const allRows = useMemo(() => {
+    const seen = new Set<string>();
+    return (listQuery.data?.pages.flatMap(page => page.data?.items ?? []) ?? []).filter(task => {
+      const key = `${task.kind}:${task.id}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }, [listQuery.data]);
   const visibleRows = useMemo(
     () =>
-      (onlyAnomaly ? allRows.filter((item) => ANOMALY_STATUSES.has(item.status)) : allRows)
+      (onlyAnomaly ? allRows.filter(isTaskMustHandle) : allRows)
         .map((item, index) => ({ item, index }))
         .sort((left, right) => {
           if (sortMode !== "default") {
@@ -100,7 +129,7 @@ export default function TaskCenterPage() {
               return timeDiff;
             }
           }
-          const priorityDiff = getTaskListPriority(left.item.status) - getTaskListPriority(right.item.status);
+          const priorityDiff = getTaskListPriority(left.item) - getTaskListPriority(right.item);
           if (priorityDiff !== 0) {
             return priorityDiff;
           }
@@ -122,143 +151,30 @@ export default function TaskCenterPage() {
   });
 
   useEffect(() => {
-    if (!selectedKind || !selectedId) {
-      if (visibleRows.length > 0) {
-        const fallback = visibleRows[0];
-        setSearchParams((prev) => {
-          const next = new URLSearchParams(prev);
-          next.set("kind", fallback.kind);
-          next.set("id", fallback.id);
-          return next;
-        });
-      }
-      return;
-    }
-    const exists = visibleRows.some((item) => item.kind === selectedKind && item.id === selectedId);
-    if (!exists && visibleRows.length > 0) {
-      const fallback = visibleRows[0];
-      setSearchParams((prev) => {
-        const next = new URLSearchParams(prev);
-        next.set("kind", fallback.kind);
-        next.set("id", fallback.id);
-        return next;
-      });
-    }
+    if ((selectedKind && selectedId) || !visibleRows.length) return;
+    const first = visibleRows[0];
+    setSearchParams(prev => {
+      const next = new URLSearchParams(prev);
+      next.set("kind", first.kind);
+      next.set("id", first.id);
+      return next;
+    }, { replace: true });
   }, [selectedKind, selectedId, setSearchParams, visibleRows]);
 
-  const runningCount = allRows.filter((item) => item.status === "running").length;
-  const queuedCount = allRows.filter((item) => item.status === "queued").length;
-  const failedCount = allRows.filter((item) => item.status === "failed").length;
-  const completed24hCount = allRows.filter((item) => {
-    if (item.status !== "succeeded") {
-      return false;
-    }
-    const updatedAt = new Date(item.updatedAt).getTime();
-    if (Number.isNaN(updatedAt)) {
-      return false;
-    }
-    return Date.now() - updatedAt <= 24 * 60 * 60 * 1000;
-  }).length;
-
-  const invalidateTaskQueries = async () => {
-    await queryClient.invalidateQueries({ queryKey: ["tasks"] });
-    if (selectedId) {
-      await queryClient.invalidateQueries({ queryKey: queryKeys.tasks.directorRuntime(selectedId) });
-      await queryClient.invalidateQueries({ queryKey: queryKeys.tasks.directorTaskSnapshot(selectedId) });
-    }
-  };
-
-  const retryMutation = useMutation({
-    mutationFn: (payload: {
-      kind: TaskKind;
-      id: string;
-      llmOverride?: {
-        provider?: typeof llm.provider;
-        model?: string;
-        temperature?: number;
-      };
-      resume?: boolean;
-    }) => retryTask(payload.kind, payload.id, {
-      llmOverride: payload.llmOverride,
-      resume: payload.resume,
-    }),
-    onSuccess: async (response, variables) => {
-      const task = response.data;
-      syncKnownTaskCaches(queryClient, task);
-      await invalidateTaskQueries();
-      if (task) {
-        setSearchParams((prev) => {
-          const next = new URLSearchParams(prev);
-          next.set("kind", task.kind);
-          next.set("id", task.id);
-          return next;
-        });
-      }
-      toast.success(
-        variables.llmOverride
-          ? `已切换到 ${variables.llmOverride.provider ?? "当前提供商"} / ${variables.llmOverride.model ?? "当前模型"} 并重试任务`
-          : "任务已重新入队",
-      );
-    },
-  });
-
-  const cancelMutation = useMutation({
-    mutationFn: (payload: { kind: TaskKind; id: string }) => cancelTask(payload.kind, payload.id),
-    onSuccess: async () => {
-      await invalidateTaskQueries();
-      toast.success("任务取消请求已提交");
-    },
-  });
-
-  const continueWorkflowMutation = useMutation({
-    mutationFn: (payload: { taskId: string; mode?: DirectorContinuationMode }) => continueNovelWorkflow(
-      payload.taskId,
-      payload.mode ? { continuationMode: payload.mode } : undefined,
-    ),
-    onSuccess: async (response, variables) => {
-      await invalidateTaskQueries();
-      const command = response.data;
-      const feedback = resolveWorkflowContinuationFeedback(command, {
-        mode: variables.mode,
-      });
-      if (feedback.tone === "error") {
-        toast.error(feedback.message);
-        return;
-      }
-      if (variables.mode === "auto_execute_range") {
-        toast.success(feedback.message);
-        return;
-      }
-      if (selectedTask?.kind && selectedTask.id) {
-        setSearchParams((prev) => {
-          const next = new URLSearchParams(prev);
-          next.set("kind", selectedTask.kind);
-          next.set("id", selectedTask.id);
-          return next;
-        });
-        navigate(selectedTask!.sourceRoute);
-        return;
-      }
-      toast.success(feedback.message);
-    },
-  });
-
-  const archiveMutation = useMutation({
-    mutationFn: (payload: { kind: TaskKind; id: string }) => archiveTask(payload.kind, payload.id),
-    onSuccess: async (_, payload) => {
-      await queryClient.cancelQueries({
-        queryKey: queryKeys.tasks.detail(payload.kind, payload.id),
-      });
-      setSearchParams((prev) => {
-        const next = new URLSearchParams(prev);
-        next.delete("kind");
-        next.delete("id");
-        return next;
-      });
-      await invalidateTaskQueries();
-      toast.success("任务已归档并从任务中心隐藏");
-    },
-  });
+  const taskOverview = overviewQuery.data?.data;
+  const runningCount = taskOverview?.runningCount ?? allRows.filter((item) => item.status === "running").length;
+  const queuedCount = taskOverview?.queuedCount ?? allRows.filter((item) => item.status === "queued").length;
+  const waitingActionCount = taskOverview?.waitingApprovalCount
+    ?? allRows.filter((item) => item.status === "waiting_approval").length;
+  const failedTaskCount = taskOverview?.failedCount
+    ?? allRows.filter((item) => item.status === "failed" && isTaskMustHandle(item)).length;
+  const recoveryCandidateCount = taskOverview?.recoveryCandidateCount
+    ?? recoveryCandidatesQuery.data?.data?.items.length
+    ?? allRows.filter((item) => item.pendingManualRecovery).length;
+  const blockingCount = allRows.filter((item) => getTaskQueueTone(item) === "danger").length;
+  const visibleReplanCount = allRows.filter(isTaskReplanRequired).length;
+  const mustHandleCount = failedTaskCount + recoveryCandidateCount + visibleReplanCount;
+  const qualityReminderCount = allRows.filter((item) => getTaskQueueSeverity(item) === "quality").length;
 
   const selectedTask = detailQuery.data?.data;
   const selectedTaskMeta = useMemo(
@@ -274,40 +190,8 @@ export default function TaskCenterPage() {
     && selectedTask.kind === "novel_workflow"
     && selectedTaskMeta.lane === "auto_director",
   );
-  const isActiveAutoDirectorTask = Boolean(
-    selectedTask
-    && isAutoDirectorTask
-    && ACTIVE_STATUSES.has(selectedTask.status),
-  );
-  const canResumeFront10AutoExecution = Boolean(
-    selectedTask
-    && selectedTask.kind === "novel_workflow"
-    && canContinueChapterBatchAutoExecution(selectedTask),
-  );
-  const needsCandidateSelection = Boolean(
-    selectedTask
-    && selectedTask.kind === "novel_workflow"
-    && requiresCandidateSelection(selectedTask),
-  );
-  const selectedTaskNotice = useMemo(
-    () => parseDirectorTaskNotice(selectedTask ? selectedTaskMeta : null),
-    [selectedTask, selectedTaskMeta],
-  );
-  const selectedTaskNoticeRoute = useMemo(
-    () => (selectedTask ? buildTaskNoticeRoute(selectedTask, selectedTaskNotice) : null),
-    [selectedTask, selectedTaskNotice],
-  );
-  const selectedTaskChapterTitleWarning = useMemo(
-    () => (isAutoDirectorTask ? resolveChapterTitleWarning(selectedTask ?? null) : null),
-    [isAutoDirectorTask, selectedTask],
-  );
-  const chapterTitleRepairMutation = useDirectorChapterTitleRepair();
-  const selectedTaskFailureRepairRoute = selectedTaskChapterTitleWarning?.route ?? null;
-  const selectedTaskHasChapterTitleFailure = Boolean(
-    selectedTask
-    && isChapterTitleDiversitySummary(
-      selectedTask.failureSummary ?? selectedTask.lastError ?? null,
-    ),
+  const selectedTaskHasQualityFailure = Boolean(
+    selectedTask && isTaskFailureQualityReminder(selectedTask),
   );
   const directorRuntimeQuery = useQuery({
     queryKey: queryKeys.tasks.directorTaskSnapshot(selectedId ?? "none"),
@@ -343,43 +227,146 @@ export default function TaskCenterPage() {
   const selectedDirectorRuntimeProjectionForDisplay = staleActionProjection
     ? null
     : selectedDirectorRuntimeProjection;
-  const runtimeHardBlocked = selectedDirectorDashboardView?.mode === "failed"
-    || selectedDirectorDashboardView?.mode === "recovering"
-    || (
-      selectedDirectorDashboardView?.mode !== "running"
-      && selectedDirectorDashboardView?.mode !== "queued"
-      && selectedDirectorRuntimeProjection?.status === "blocked"
-    );
-
-
+  const listErrorMessage = listQuery.error instanceof Error ? listQuery.error.message : listQuery.isError ? uiI18n.t("presentation.couldNotLoadTheTaskListPleaseTryAgain", {ns: "tasks"}) : null;
+  const overviewErrorMessage = overviewQuery.error instanceof Error
+    ? overviewQuery.error.message
+    : overviewQuery.isError ? uiI18n.t("presentation.couldNotLoadTheTaskOverviewPleaseTryAgain", {ns: "tasks"}) : null;
+  const detailErrorMessage = detailQuery.error instanceof Error ? detailQuery.error.message : detailQuery.isError ? uiI18n.t("presentation.couldNotLoadTaskDetailsPleaseTryAgain", {ns: "tasks"})
+    : selectedKind && selectedId && detailQuery.isSuccess && !selectedTask ? uiI18n.t("presentation.recordNotFound", {ns: "tasks"}) : null;
+  const recommendedBlockingTask = allRows.find(isTaskMustHandle) ?? null;
+  const hasMustHandleTask = mustHandleCount > 0 || blockingCount > 0;
+  const recommendedRecoveryCandidate = failedTaskCount === 0
+    ? recoveryCandidatesQuery.data?.data?.items[0] ?? null
+    : null;
+  const recommendedTask = recommendedBlockingTask
+    ?? recommendedRecoveryCandidate
+    ?? (!hasMustHandleTask
+      ? allRows.find((item) => item.status === "waiting_approval")
+        ?? allRows.find((item) => getTaskQueueSeverity(item) === "quality")
+        ?? allRows.find((item) => item.status === "running")
+        ?? allRows[0]
+        ?? null
+      : null);
+  const shouldOpenFailedFilter = hasMustHandleTask && !recommendedBlockingTask && failedTaskCount > 0;
+  const shouldRetryRecoveryLookup = hasMustHandleTask
+    && !recommendedTask
+    && !shouldOpenFailedFilter
+    && !recoveryCandidatesQuery.isLoading;
+  const hasRecommendedAction = Boolean(recommendedTask || shouldOpenFailedFilter || shouldRetryRecoveryLookup);
 
   return (
-    <div className="space-y-4">
-      <TaskCenterSummaryCards
-        runningCount={runningCount}
-        queuedCount={queuedCount}
-        failedCount={failedCount}
-        completed24hCount={completed24hCount}
+    <div className="space-y-5">
+      <WorkspaceHeader
+        icon={ListChecks}
+        context={uiI18n.t("presentation.executionHistoryAndStatus", {ns: "tasks"})}
+        title={uiI18n.t("runHistory", {ns: "tasks"})}
+        description={uiI18n.t("viewStatusErrorsAndSourceLocationsForWritingBook", {ns: "tasks"})}
+        actions={(
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => void Promise.all([overviewQuery.refetch(), recoveryCandidatesQuery.refetch(), listQuery.refetch()])}
+            disabled={overviewQuery.isFetching || recoveryCandidatesQuery.isFetching || listQuery.isFetching}
+          >
+            <RefreshCw className={overviewQuery.isFetching || recoveryCandidatesQuery.isFetching || listQuery.isFetching ? "h-4 w-4 animate-spin" : "h-4 w-4"} aria-hidden="true" />
+            {uiI18n.t("refreshRecords", {ns: "tasks"})}</Button>
+        )}
       />
 
-      <div className="grid gap-4 xl:grid-cols-[260px_minmax(0,1fr)_360px]">
-        <TaskCenterFilterPanel
-          kind={kind}
-          status={status}
-          keyword={keyword}
-          onlyAnomaly={onlyAnomaly}
-          sortMode={sortMode}
-          onKindChange={setKind}
-          onStatusChange={setStatus}
-          onKeywordChange={setKeyword}
-          onOnlyAnomalyChange={setOnlyAnomaly}
-          onSortModeChange={setSortMode}
-        />
+      <WorkspaceNextAction
+        className="rounded-2xl border-transparent px-5 py-3 shadow-none"
+        icon={overviewErrorMessage ? RefreshCw : hasMustHandleTask ? ShieldAlert : Activity}
+        tone={overviewQuery.isLoading ? "info" : overviewErrorMessage ? "danger" : hasMustHandleTask ? "danger" : waitingActionCount > 0 ? "info" : qualityReminderCount > 0 ? "warning" : runningCount + queuedCount > 0 ? "info" : allRows.length > 0 ? "success" : "neutral"}
+        title={overviewQuery.isLoading ? uiI18n.t("loadingOverallTaskStatus", {ns: "tasks"}) : overviewErrorMessage ? uiI18n.t("reloadTaskOverview", {ns: "tasks"}) : hasMustHandleTask ? uiI18n.t("reviewTasksNeedingAttentionFirst", {ns: "tasks"}) : waitingActionCount > 0 ? uiI18n.t("completePendingActions", {ns: "tasks"}) : qualityReminderCount > 0 ? uiI18n.t("reviewQualityReminders", {ns: "tasks"}) : runningCount + queuedCount > 0 ? uiI18n.t("followActiveTasks", {ns: "tasks"}) : allRows.length > 0 ? uiI18n.t("noBlockedTasks", {ns: "tasks"}) : uiI18n.t("taskRecordsWillAppearHere", {ns: "tasks"})}
+        description={overviewQuery.isLoading
+          ? uiI18n.t("collectingRunningWaitingFailedAndRecoverableTasksPleaseWait", {ns: "tasks"})
+          : overviewErrorMessage
+            ? uiI18n.t("blockedTaskStatusCannotBeDeterminedFromThisResult", {ns: "tasks", overviewErrorMessage: uiTextValue((overviewErrorMessage), "template")})
+            : hasMustHandleTask
+              ? recoveryCandidatesQuery.isLoading && !recommendedBlockingTask && failedTaskCount === 0
+                ? uiI18n.t("locatingRecoverableTasksTheirSourceLocationsWillAppearWhen", {ns: "tasks"})
+                : uiI18n.t("aBlockedTaskMayAffectItsSourceWorkflowReview", {ns: "tasks"})
+              : waitingActionCount > 0
+                ? uiI18n.t("someCheckpointsNeedYourInputSuchAsChoosingA", {ns: "tasks"})
+                : qualityReminderCount > 0
+                  ? uiI18n.t("theseRemindersAllowTheNovelWorkflowToContinueSchedule", {ns: "tasks"})
+                  : runningCount + queuedCount > 0
+                    ? uiI18n.t("progressRefreshesAutomaticallyNormalRunningTasksNeedNoManual", {ns: "tasks"})
+                    : allRows.length > 0
+                      ? uiI18n.t("completedRecordsAndQualityRemindersRemainInTheDetails", {ns: "tasks"})
+                      : uiI18n.t("startATaskInTheNovelBookAnalysisKnowledge", {ns: "tasks"})}
+        consequence={overviewErrorMessage
+          ? uiI18n.t("presentation.reloadsTheTaskOverviewWithoutRecoveringRetryingOrCancelling", {ns: "tasks"})
+          : !overviewQuery.isLoading && hasRecommendedAction
+            ? recommendedTask
+              ? uiI18n.t("presentation.selectsTheRecommendedTaskWithoutContinuingRetryingOrCancelling", {ns: "tasks"})
+              : shouldOpenFailedFilter
+                ? uiI18n.t("presentation.filtersFailedTasksWithoutRecoveringRetryingOrCancellingThem", {ns: "tasks"})
+                : uiI18n.t("presentation.reloadsRecoveryCandidatesWithoutStartingRecovery", {ns: "tasks"})
+            : undefined}
+        action={overviewErrorMessage ? (
+          <Button type="button" size="sm" variant="outline" onClick={() => void overviewQuery.refetch()}>{uiI18n.t("reload", {ns: "tasks"})}</Button>
+        ) : !overviewQuery.isLoading && hasRecommendedAction ? (
+          <Button
+            type="button"
+            size="sm"
+            variant={hasMustHandleTask ? "destructive" : "outline"}
+            onClick={() => {
+              if (!recommendedTask) {
+                setKind("");
+                setKeyword("");
+                if (shouldOpenFailedFilter) {
+                  setStatus("failed");
+                  setOnlyAnomaly(false);
+                } else if (shouldRetryRecoveryLookup) {
+                  void recoveryCandidatesQuery.refetch();
+                }
+                return;
+              }
+              setSearchParams((prev) => {
+                const next = new URLSearchParams(prev);
+                next.set("kind", recommendedTask.kind);
+                next.set("id", recommendedTask.id);
+                return next;
+              });
+            }}
+          >
+            {shouldRetryRecoveryLookup ? uiI18n.t("reloadRecoverableTasks", {ns: "tasks"}) : hasMustHandleTask ? uiI18n.t("viewTasksNeedingAttention", {ns: "tasks"}) : uiI18n.t("viewRecommendedTask", {ns: "tasks"})}
+          </Button>
+        ) : undefined}
+      />
 
+      <TaskCenterSummaryCards
+        activeCount={runningCount + queuedCount}
+        waitingActionCount={waitingActionCount}
+        mustHandleCount={mustHandleCount}
+        qualityReminderCount={qualityReminderCount}
+      />
+
+      <TaskCenterFilterPanel
+        kind={kind}
+        status={status}
+        keyword={keyword}
+        onlyAnomaly={onlyAnomaly}
+        sortMode={sortMode}
+        onKindChange={setKind}
+        onStatusChange={setStatus}
+        onKeywordChange={setKeyword}
+        onOnlyAnomalyChange={setOnlyAnomaly}
+        onSortModeChange={setSortMode}
+      />
+
+      <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1.25fr)_minmax(380px,0.75fr)]">
         <TaskCenterListPanel
           tasks={visibleRows}
+          hasMore={listQuery.hasNextPage}
+          loadingMore={listQuery.isFetchingNextPage}
+          onLoadMore={() => void listQuery.fetchNextPage({ cancelRefetch: false })}
           selectedKind={selectedKind}
           selectedId={selectedId}
+          loading={listQuery.isLoading}
+          errorMessage={listErrorMessage}
+          onRetry={() => void listQuery.refetch()}
           onSelectTask={(task) => {
             setSearchParams((prev) => {
               const next = new URLSearchParams(prev);
@@ -390,221 +377,23 @@ export default function TaskCenterPage() {
           }}
         />
 
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">任务详情</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-3 text-sm">
-            {selectedTask ? (
-              <>
-                <TaskCenterDetailSummary
-                  task={selectedTask}
-                  isAutoDirectorTask={isAutoDirectorTask}
-                  currentModelLabel={`${llm.provider} / ${llm.model}`}
-                  dashboardView={selectedDirectorDashboardView}
-                />
-                {selectedTask.noticeCode || selectedTask.noticeSummary ? (
-                  <div className="rounded-md border border-amber-300/50 bg-amber-50/70 p-2 text-amber-900">
-                    <div className="font-medium">
-                      {selectedTaskChapterTitleWarning ? "当前提醒" : (selectedTask.noticeCode ?? "结果提醒")}
-                    </div>
-                    {selectedTask.noticeSummary ? (
-                      <div className="mt-1 text-sm">{selectedTask.noticeSummary}</div>
-                    ) : null}
-                    {selectedTaskChapterTitleWarning || selectedTaskNoticeRoute ? (
-                      <div className="mt-2 flex flex-wrap gap-2">
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => {
-                            if (selectedTaskChapterTitleWarning) {
-                              chapterTitleRepairMutation.startRepair(selectedTask ?? null);
-                              return;
-                            }
-                            if (selectedTaskNoticeRoute) {
-                              navigate(selectedTaskNoticeRoute);
-                            }
-                          }}
-                          disabled={chapterTitleRepairMutation.isPending}
-                        >
-                          {selectedTaskChapterTitleWarning?.label ?? selectedTaskNotice?.action?.label ?? "打开当前卷拆章"}
-                        </Button>
-                      </div>
-                    ) : null}
-                  </div>
-                ) : null}
-                {selectedTask.failureCode || selectedTask.failureSummary ? (
-                  <div className="rounded-md border border-amber-300/50 bg-amber-50/70 p-2 text-amber-900">
-                    <div className="font-medium">
-                      {selectedTaskHasChapterTitleFailure ? "当前提醒" : (selectedTask.failureCode ?? "任务异常")}
-                    </div>
-                    {selectedTask.failureSummary ? (
-                      <div className="mt-1 text-sm">{selectedTask.failureSummary}</div>
-                    ) : null}
-                    {selectedTaskChapterTitleWarning || selectedTaskFailureRepairRoute ? (
-                      <div className="mt-2 flex flex-wrap gap-2">
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => {
-                            if (selectedTaskChapterTitleWarning) {
-                              chapterTitleRepairMutation.startRepair(selectedTask ?? null);
-                              return;
-                            }
-                            if (selectedTaskFailureRepairRoute) {
-                              navigate(selectedTaskFailureRepairRoute);
-                            }
-                          }}
-                          disabled={chapterTitleRepairMutation.isPending}
-                        >
-                          {selectedTaskChapterTitleWarning?.label ?? "快速修复章节标题"}
-                        </Button>
-                      </div>
-                    ) : null}
-                  </div>
-                ) : null}
-                {selectedTask.lastError && !selectedTaskHasChapterTitleFailure ? (
-                  <div className="rounded-md border border-destructive/30 bg-destructive/5 p-2 text-destructive">
-                    {selectedTask.lastError}
-                  </div>
-                ) : null}
-                {selectedTask.kind === "novel_workflow" && selectedTask.checkpointSummary ? (
-                  <div className="rounded-md border bg-muted/20 p-2 text-muted-foreground">
-                    {selectedTask.checkpointSummary}
-                  </div>
-                ) : null}
-                {isAutoDirectorTask ? (
-                  <DirectorRuntimeProjectionCard projection={selectedDirectorRuntimeProjectionForDisplay} />
-                ) : null}
-                {isAutoDirectorTask ? (
-                  <div className="rounded-md border border-primary/20 bg-primary/5 p-3 text-sm text-muted-foreground">
-                    继续导演、恢复任务、切换模型、推进策略和改动影响检查，请回到小说页面右侧的执行详情面板处理。这里保留任务记录、状态摘要以及取消、归档、打开来源页等基础操作。
-                  </div>
-                ) : null}
-                <div className="flex flex-wrap gap-2">
-                  {!isAutoDirectorTask && needsCandidateSelection ? (
-                    <Button
-                      size="sm"
-                      onClick={() => navigate(getCandidateSelectionLink(selectedTask.id))}
-                    >
-                      {selectedTask.resumeAction ?? "继续确认书级方向"}
-                    </Button>
-                  ) : null}
-                  {!isAutoDirectorTask && canResumeFront10AutoExecution ? (
-                    <Button
-                      size="sm"
-                      onClick={() => {
-                        if (selectedTask.status === "failed" || selectedTask.status === "cancelled") {
-                          retryMutation.mutate({
-                            kind: selectedTask.kind,
-                            id: selectedTask.id,
-                            resume: true,
-                          });
-                          return;
-                        }
-                        continueWorkflowMutation.mutate({
-                          taskId: selectedTask.id,
-                          mode: "auto_execute_range",
-                        });
-                      }}
-                      disabled={continueWorkflowMutation.isPending || retryMutation.isPending || runtimeHardBlocked}
-                    >
-                      {selectedTask.resumeAction ?? `继续自动执行${selectedTask.executionScopeLabel ?? "当前章节范围"}`}
-                    </Button>
-                  ) : null}
-                  {!isAutoDirectorTask
-                  && selectedTask.kind === "novel_workflow"
-                  && !needsCandidateSelection
-                  && !canResumeFront10AutoExecution
-                  && (selectedTask.status === "waiting_approval" || selectedTask.status === "queued" || selectedTask.status === "running") ? (
-                    <Button
-                      size="sm"
-                      onClick={() =>
-                        continueWorkflowMutation.mutate({
-                          taskId: selectedTask.id,
-                          mode: selectedTask.status === "waiting_approval" ? "resume" : undefined,
-                        })}
-                      disabled={continueWorkflowMutation.isPending || runtimeHardBlocked}
-                    >
-                      {selectedTask.resumeAction ?? (isActiveAutoDirectorTask ? "查看进度" : "继续")}
-                    </Button>
-                  ) : null}
-                  {(selectedTask.status === "failed" || selectedTask.status === "cancelled") && !isAutoDirectorTask ? (
-                    <>
-                      <Button
-                        size="sm"
-                        variant={isAutoDirectorTask ? "outline" : "default"}
-                        onClick={() =>
-                          retryMutation.mutate({
-                            kind: selectedTask.kind,
-                            id: selectedTask.id,
-                            resume: isAutoDirectorTask ? true : undefined,
-                          })
-                        }
-                        disabled={retryMutation.isPending}
-                      >
-                        {isAutoDirectorTask ? "按任务原模型重试" : "重试"}
-                      </Button>
-                    </>
-                  ) : null}
-                  {(
-                    (selectedTask.kind === "novel_workflow" && canCancelDirectorTask(selectedTask))
-                    || (selectedTask.kind !== "novel_workflow"
-                      && (selectedTask.status === "queued"
-                        || selectedTask.status === "running"
-                        || selectedTask.status === "waiting_approval"))
-                  ) ? (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() =>
-                        cancelMutation.mutate({
-                          kind: selectedTask.kind,
-                          id: selectedTask.id,
-                        })}
-                      disabled={cancelMutation.isPending}
-                      >
-                      取消
-                    </Button>
-                  ) : null}
-                  {ARCHIVABLE_STATUSES.has(selectedTask.status) ? (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() =>
-                        archiveMutation.mutate({
-                          kind: selectedTask.kind,
-                          id: selectedTask.id,
-                        })}
-                      disabled={archiveMutation.isPending}
-                    >
-                      归档
-                    </Button>
-                  ) : null}
-                  <Button asChild size="sm" variant="outline">
-                    <Link to={selectedTask!.sourceRoute}>打开来源页面</Link>
-                  </Button>
-                </div>
-                <div className="space-y-2">
-                  <div className="font-medium">步骤状态</div>
-                  {selectedTaskSteps.length === 0 ? (
-                    <div className="rounded-md border border-dashed p-2 text-muted-foreground">暂无步骤状态。</div>
-                  ) : selectedTaskSteps.map((step) => (
-                    <div key={step.key} className="flex items-center justify-between rounded-md border p-2">
-                      <div>{step.label}</div>
-                      <Badge variant="outline">{step.status}</Badge>
-                    </div>
-                  ))}
-                </div>
-                {selectedTask.kind === "novel_workflow" && Array.isArray(selectedTaskMeta.milestones) && selectedTaskMeta.milestones.length > 0 ? (
-                  <TaskCenterMilestoneHistory milestones={selectedTaskMeta.milestones as NovelWorkflowMilestone[]} />
-                ) : null}
-              </>
-            ) : (
-              <div className="text-muted-foreground">请选择任务查看详情。</div>
-            )}
-          </CardContent>
-        </Card>
+        <TaskCenterDetailPanel
+          task={selectedTask}
+          loading={Boolean(selectedKind && selectedId && detailQuery.isLoading)}
+          errorMessage={detailErrorMessage}
+          onRetryLoad={() => void detailQuery.refetch()}
+          isAutoDirectorTask={isAutoDirectorTask}
+          currentModelLabel={`${llm.provider} / ${llm.model}`}
+          dashboardView={selectedDirectorDashboardView}
+          runtimeProjection={selectedDirectorRuntimeProjectionForDisplay}
+          noticeSeverity={selectedTask ? getTaskNoticeSeverity(selectedTask) : "normal"}
+          noticeTitle={selectedTask ? getTaskNoticeTitle(selectedTask) : uiI18n.t("presentation.taskReminder", {ns: "tasks"})}
+          failureIsQualityReminder={selectedTaskHasQualityFailure}
+          steps={selectedTaskSteps}
+          milestones={selectedTask?.kind === "novel_workflow" && Array.isArray(selectedTaskMeta.milestones)
+            ? selectedTaskMeta.milestones as NovelWorkflowMilestone[]
+            : []}
+        />
       </div>
     </div>
   );

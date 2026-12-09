@@ -1,3 +1,5 @@
+import {characterAliases} from "@ai-novel/shared/characters";
+import type { Prisma } from "@prisma/client";
 import type {
   CanonicalStateSnapshot,
   CanonicalTimelineEventState,
@@ -5,6 +7,7 @@ import type {
 import type { GenerationContextPackage } from "@ai-novel/shared/types/chapterRuntime";
 import { prisma } from "../../../db/prisma";
 import { characterResourceLedgerService } from "../characterResource/CharacterResourceLedgerService";
+import { readChapterCharacterAdjustments } from "../characters/forwardAdjustments/chapterFields";
 
 function compactText(value: string | null | undefined, fallback = ""): string {
   return String(value ?? "").replace(/\s+/g, " ").trim() || fallback;
@@ -80,8 +83,8 @@ export class CanonicalStateService {
     this.now = deps.now ?? (() => new Date());
   }
 
-  async getSnapshot(novelId: string, scope: CanonicalStateScope = {}): Promise<CanonicalStateSnapshot> {
-    const chapterOrder = scope.chapterOrder ?? await this.resolveChapterOrder(novelId, scope.chapterId);
+  async getSnapshot(novelId: string, scope: CanonicalStateScope = {}, db: Prisma.TransactionClient = prisma): Promise<CanonicalStateSnapshot> {
+    const chapterOrder = scope.chapterOrder ?? await this.resolveChapterOrder(novelId, scope.chapterId, db);
     const includeCurrent = scope.includeCurrentChapterState === true;
     const snapshotWhere = typeof chapterOrder === "number"
       ? {
@@ -104,7 +107,7 @@ export class CanonicalStateService {
       timelineRows,
       currentChapter,
     ] = await Promise.all([
-      prisma.novel.findUnique({
+      db.novel.findUnique({
         where: { id: novelId },
         include: {
           genre: { select: { name: true } },
@@ -114,7 +117,7 @@ export class CanonicalStateService {
             orderBy: { createdAt: "asc" },
             select: {
               id: true,
-              name: true,
+              name: true, aliasesJson: true,
               role: true,
               currentGoal: true,
               currentState: true,
@@ -132,7 +135,7 @@ export class CanonicalStateService {
           },
         },
       }),
-      prisma.storyStateSnapshot.findFirst({
+      db.storyStateSnapshot.findFirst({
         where: snapshotWhere,
         orderBy: { createdAt: "desc" },
         include: {
@@ -145,7 +148,7 @@ export class CanonicalStateService {
           },
         },
       }),
-      prisma.characterRelationStage.findMany({
+      db.characterRelationStage.findMany({
         where: { novelId, isCurrent: true },
         include: {
           sourceCharacter: { select: { name: true } },
@@ -153,7 +156,7 @@ export class CanonicalStateService {
         },
         orderBy: [{ updatedAt: "desc" }],
       }),
-      prisma.openConflict.findMany({
+      db.openConflict.findMany({
         where: {
           novelId,
           status: "open",
@@ -175,12 +178,12 @@ export class CanonicalStateService {
         orderBy: [{ updatedAt: "desc" }],
         take: 12,
       }),
-      prisma.payoffLedgerItem.findMany({
+      db.payoffLedgerItem.findMany({
         where: { novelId },
         orderBy: [{ updatedAt: "desc" }, { createdAt: "desc" }],
       }),
-      characterResourceLedgerService.listResources(novelId).catch(() => []),
-      prisma.chapter.findMany({
+      characterResourceLedgerService.listResources(novelId, db),
+      db.chapter.findMany({
         where: {
           novelId,
           ...(typeof chapterOrder === "number"
@@ -198,7 +201,7 @@ export class CanonicalStateService {
         },
       }),
       scope.chapterId
-        ? prisma.chapter.findFirst({
+        ? db.chapter.findFirst({
             where: { id: scope.chapterId, novelId },
             select: { id: true, order: true, title: true, expectation: true },
           })
@@ -230,8 +233,11 @@ export class CanonicalStateService {
       }
     }
 
+    const forwardFields = typeof chapterOrder === "number" && (novel.directorVersion === "v2" || novel.directorVersion === null)
+      ? await readChapterCharacterAdjustments(db, novelId, chapterOrder, includeCurrent) : null;
     const characters = novel.characters.map((character) => {
       const state = snapshotCharacterStates.get(character.id);
+      const adjustment = forwardFields?.get(character.id);
       const relatedStages = relationStages.filter((item) => (
         item.sourceCharacterId === character.id || item.targetCharacterId === character.id
       ));
@@ -240,17 +246,20 @@ export class CanonicalStateService {
       ));
       return {
         characterId: character.id,
-        name: character.name,
+        name: adjustment?.name ?? character.name,
         role: character.role,
-        currentGoal: compactText(state?.currentGoal) || compactText(character.currentGoal) || null,
-        currentState: compactText(state?.summary) || compactText(character.currentState) || null,
+        currentGoal: adjustment?.currentGoal !== undefined
+          ? adjustment.currentGoal : compactText(state?.currentGoal) || compactText(character.currentGoal) || null,
+        currentState: adjustment?.currentState !== undefined
+          ? adjustment.currentState : compactText(state?.summary) || compactText(character.currentState) || null,
+        ...(adjustment ? { forwardAdjustment: adjustment } : {}),
         currentPressure: state?.stressLevel != null ? `stress=${state.stressLevel}` : null,
         currentSecret: compactText(character.secret) || compactText(state?.secretExposure) || null,
         emotion: compactText(state?.emotion) || null,
         knownFacts: parseStringArray(state?.knownFactsJson),
         relationStageLabels: takeUnique(relatedStages.map((item) => item.stageLabel), 4),
         resources: characterResourceLedgerService.buildCharacterSummaries(characterResources),
-        summary: compactText(state?.summary) || null,
+        summary: adjustment?.currentState !== undefined ? adjustment.currentState : compactText(state?.summary) || null,
         lastEventSummary: latestTimelineByCharacter.get(character.id) ?? null,
       };
     });
@@ -329,7 +338,7 @@ export class CanonicalStateService {
         summary: compactText(chapter.chapterSummary?.summary, compactText(chapter.expectation, "无摘要")),
         participants: takeUnique(
           novel.characters
-            .filter((character) => (chapter.chapterSummary?.characterStates ?? "").includes(character.name))
+            .filter((character) => [character.name, ...characterAliases(character)].some(name => (chapter.chapterSummary?.characterStates ?? "").includes(name)))
             .map((character) => character.name),
           5,
         ),
@@ -425,11 +434,11 @@ export class CanonicalStateService {
     };
   }
 
-  private async resolveChapterOrder(novelId: string, chapterId?: string): Promise<number | undefined> {
+  private async resolveChapterOrder(novelId: string, chapterId: string | undefined, db: Prisma.TransactionClient): Promise<number | undefined> {
     if (!chapterId) {
       return undefined;
     }
-    const chapter = await prisma.chapter.findFirst({
+    const chapter = await db.chapter.findFirst({
       where: { id: chapterId, novelId },
       select: { order: true },
     });

@@ -1,12 +1,17 @@
+import UiText from "@/components/i18n/LocalizedText";
+import { getLocale, i18n as uiI18n, useTranslation as useUiTranslation, toUiText as uiTextValue } from "@/i18n";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { StoryModeProfile } from "@ai-novel/shared/types/storyMode";
+import { useSearchParams } from "react-router-dom";
+import type { NovelStoryMode, StoryModeProfile } from "@ai-novel/shared/types/storyMode";
 import {
   createStoryModeChildren,
   createStoryModeTree,
   deleteStoryMode,
+  filterStoryModeTreeForLanguage,
   flattenStoryModeTreeOptions,
   generateStoryModeChild,
+  generateStoryModeExpansion,
   generateStoryModeTree,
   getStoryModeTree,
   updateStoryMode,
@@ -14,7 +19,6 @@ import {
   type StoryModeTreeNode,
 } from "@/api/storyMode";
 import { queryKeys } from "@/api/queryKeys";
-import LLMSelector from "@/components/common/LLMSelector";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -29,7 +33,10 @@ import { Input } from "@/components/ui/input";
 import { toast } from "@/components/ui/toast";
 import { useLLMStore } from "@/store/llmStore";
 import StoryModeProfileFields from "./components/StoryModeProfileFields";
-import StoryModeTreeCard from "./components/StoryModeTreeCard";
+import StoryModeTreeBrowser from "./components/StoryModeTreeBrowser";
+import SelectControl from "@/components/common/SelectControl";
+import StoryModeCreateDialog from "./components/StoryModeCreateDialog";
+import StoryModeExpansionDialog from "./components/StoryModeExpansionDialog";
 
 type StoryModeProfileDraft = StoryModeProfile;
 
@@ -123,6 +130,8 @@ function toDialogState(node?: StoryModeTreeNode | null): StoryModeDialogState {
 }
 
 export default function StoryModeManagementPage() {
+  useUiTranslation("storyModes");
+  const [searchParams] = useSearchParams();
   const llm = useLLMStore();
   const queryClient = useQueryClient();
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
@@ -135,23 +144,36 @@ export default function StoryModeManagementPage() {
   const [activeGeneratedChildIndex, setActiveGeneratedChildIndex] = useState<number | null>(null);
   const [createDraft, setCreateDraft] = useState<StoryModeTreeDraft>(createEmptyDraft());
   const [editState, setEditState] = useState<StoryModeDialogState>(toDialogState());
+  const [expansionDialogOpen, setExpansionDialogOpen] = useState(false);
+  const [expansionParentId, setExpansionParentId] = useState("");
+  const [expansionPrompt, setExpansionPrompt] = useState("");
+  const [expansionCount, setExpansionCount] = useState(3);
+  const [expansionCandidates, setExpansionCandidates] = useState<StoryModeTreeDraft[]>([]);
+  const [selectedExpansionIndexes, setSelectedExpansionIndexes] = useState<number[]>([]);
+  const [showAllLanguages, setShowAllLanguages] = useState(false);
 
   const storyModeTreeQuery = useQuery({
     queryKey: queryKeys.storyModes.all,
     queryFn: getStoryModeTree,
   });
 
-  const storyModeTree = storyModeTreeQuery.data?.data ?? [];
+  const currentLocale = getLocale();
+  const fullStoryModeTree = storyModeTreeQuery.data?.data ?? [];
+  const storyModeTree = useMemo(
+    () => (showAllLanguages ? fullStoryModeTree : filterStoryModeTreeForLanguage(fullStoryModeTree, currentLocale)),
+    [currentLocale, fullStoryModeTree, showAllLanguages],
+  );
   const isCreatingChild = Boolean(defaultParentId);
   const totalStoryModes = useMemo(() => countStoryModes(storyModeTree), [storyModeTree]);
   const editingStoryMode = useMemo(
-    () => (editingStoryModeId ? findStoryModeNode(storyModeTree, editingStoryModeId) : null),
-    [editingStoryModeId, storyModeTree],
+    () => (editingStoryModeId ? findStoryModeNode(fullStoryModeTree, editingStoryModeId) : null),
+    [editingStoryModeId, fullStoryModeTree],
   );
   const parentOptions = useMemo(
     () => flattenStoryModeTreeOptions(storyModeTree).filter((item) => item.level === 0),
     [storyModeTree],
   );
+  const rootOptions = parentOptions;
   const blockedParentIds = useMemo(
     () => editingStoryMode ? new Set([editingStoryMode.id, ...collectDescendantIds(editingStoryMode)]) : new Set<string>(),
     [editingStoryMode],
@@ -255,6 +277,57 @@ export default function StoryModeManagementPage() {
     onSuccess: async () => {
       await invalidate();
       toast.success("推进模式已删除。");
+    },
+  });
+
+  const expansionMutation = useMutation({
+    mutationFn: async () => {
+      const response = await generateStoryModeExpansion({
+        ...(expansionParentId ? { parentId: expansionParentId } : {}),
+        prompt: expansionPrompt.trim() || undefined,
+        count: expansionCount,
+        provider: llm.provider,
+        model: llm.model,
+        temperature: llm.temperature,
+        maxTokens: llm.maxTokens,
+      });
+      return response.data ?? [];
+    },
+    onSuccess: (drafts) => {
+      setExpansionCandidates(drafts.map(cloneDraft));
+      setSelectedExpansionIndexes(drafts.map((_draft, index) => index));
+      toast.success(`AI 已推荐 ${drafts.length} 个新的推进方向。`);
+    },
+  });
+
+  const saveExpansionMutation = useMutation({
+    mutationFn: async () => {
+      const drafts = selectedExpansionIndexes
+        .map((index) => expansionCandidates[index])
+        .filter((draft): draft is StoryModeTreeDraft => Boolean(draft))
+        .map((draft) => ({ ...cloneDraft(draft), children: [], profile: normalizeProfileInput(draft.profile) }));
+      if (drafts.length === 0) throw new Error("请至少选择一个推进模式方向。");
+      if (expansionParentId) {
+        return createStoryModeChildren({ parentId: expansionParentId, drafts });
+      }
+      const created: NovelStoryMode[] = [];
+      for (const draft of drafts) {
+        const response = await createStoryModeTree({
+          name: draft.name,
+          description: draft.description,
+          template: draft.template,
+          profile: draft.profile,
+          parentId: null,
+          children: [],
+        });
+        if (response.data) created.push(response.data);
+      }
+      return { success: true, data: created, message: "推进模式根节点创建成功。" };
+    },
+    onSuccess: async (response) => {
+      await invalidate();
+      toast.success(`已加入 ${response.data?.length ?? selectedExpansionIndexes.length} 个新的推进模式。`);
+      setExpansionDialogOpen(false);
     },
   });
 
@@ -367,7 +440,7 @@ export default function StoryModeManagementPage() {
       return "作为根推进模式创建";
     }
     return parentOptions.find((item) => item.id === defaultParentId)?.path ?? "作为根推进模式创建";
-  }, [defaultParentId, parentOptions]);
+  }, [defaultParentId, parentOptions, uiI18n.resolvedLanguage]);
 
   const editParentOptions = useMemo(
     () => parentOptions.filter((item) => !blockedParentIds.has(item.id)),
@@ -375,207 +448,76 @@ export default function StoryModeManagementPage() {
   );
 
   return (
-    <div className="space-y-4">
-      <Dialog open={createDialogOpen} onOpenChange={setCreateDialogOpen}>
-        <DialogContent className="max-h-[90vh] max-w-5xl overflow-auto">
-          <DialogHeader>
-            <DialogTitle>{isCreatingChild ? "新增推进模式子类" : "新建推进模式"}</DialogTitle>
-            <DialogDescription>
-              {isCreatingChild
-                ? "当前会在指定父类下新增子类。你可以手动填写，也可以先让 AI 基于父类和现有兄弟节点生成多个子类候选，再多选批量保存。"
-                : "先确定挂载位置，再手动填写 profile，或者先让 AI 生成一份两级树草稿。"}
-            </DialogDescription>
-          </DialogHeader>
+    <div className="flex min-h-full flex-1 flex-col">
+      <StoryModeCreateDialog
+        open={createDialogOpen}
+        onOpenChange={setCreateDialogOpen}
+        isCreatingChild={isCreatingChild}
+        selectedParentLabel={selectedParentLabel}
+        generationPrompt={generationPrompt}
+        onGenerationPromptChange={setGenerationPrompt}
+        childDerivationCount={childDerivationCount}
+        onChildDerivationCountChange={setChildDerivationCount}
+        draft={createDraft}
+        onDraftChange={updateCreateDraft}
+        generatedChildCandidates={generatedChildCandidates}
+        selectedGeneratedChildIndexes={selectedGeneratedChildIndexes}
+        activeGeneratedChildIndex={activeGeneratedChildIndex}
+        onApplyGeneratedChild={handleApplyGeneratedChild}
+        onToggleGeneratedChildSelection={handleToggleGeneratedChildSelection}
+        onGenerate={() => generateMutation.mutate()}
+        onReset={() => {
+          setActiveGeneratedChildIndex(null);
+          setCreateDraft(createEmptyDraft());
+        }}
+        isGenerating={generateMutation.isPending}
+        onSaveCurrent={() => createMutation.mutate()}
+        isSavingCurrent={createMutation.isPending}
+        onSaveSelectedChildren={() => createSelectedChildrenMutation.mutate()}
+        isSavingSelectedChildren={createSelectedChildrenMutation.isPending}
+      />
 
-          <div className="space-y-4">
-            <div className="rounded-xl border border-primary/20 bg-primary/5 p-4">
-              <div className="text-sm font-semibold text-foreground">当前挂载位置</div>
-              <div className="mt-1 text-sm text-muted-foreground">{selectedParentLabel}</div>
-            </div>
-
-            <div className="space-y-3 rounded-xl border border-primary/20 bg-primary/5 p-4">
-              <div className="space-y-1">
-                <div className="text-sm font-semibold text-foreground">{isCreatingChild ? "AI 生成子类草稿" : "AI 生成草稿"}</div>
-                <div className="text-xs leading-5 text-muted-foreground">
-                  {isCreatingChild
-                    ? "AI 会基于当前父类和现有兄弟节点输出一个或多个子类节点草稿，不会再生成整棵树。补充方向可以留空。保存前仍然会校验 profile 结构。"
-                    : "AI 会输出一个可直接编辑的推进模式树草稿，保存前仍然会校验 profile 结构。"}
-                </div>
-              </div>
-              <LLMSelector />
-              {isCreatingChild ? (
-                <label className="space-y-2 text-sm">
-                  <span className="font-medium text-foreground">衍生数量</span>
-                  <select
-                    className="w-full rounded-md border bg-background p-2 text-sm"
-                    value={childDerivationCount}
-                    onChange={(event) => setChildDerivationCount(Number(event.target.value))}
-                  >
-                    <option value={1}>1 个</option>
-                    <option value={2}>2 个</option>
-                    <option value={3}>3 个</option>
-                    <option value={4}>4 个</option>
-                    <option value={5}>5 个</option>
-                  </select>
-                </label>
-              ) : null}
-              <textarea
-                rows={4}
-                className="w-full rounded-md border bg-background px-3 py-2 text-sm outline-none transition focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
-                value={generationPrompt}
-                onChange={(event) => setGenerationPrompt(event.target.value)}
-                placeholder={isCreatingChild
-                  ? "可选：补充你想偏向的子类方向。不填则 AI 会直接基于父类和现有兄弟节点衍生。"
-                  : "请输入你希望生成的推进模式树方向。"}
-              />
-              <div className="flex gap-2">
-                <Button
-                  type="button"
-                  onClick={() => generateMutation.mutate()}
-                  disabled={(!generationPrompt.trim() && !isCreatingChild) || generateMutation.isPending}
-                >
-                  {generateMutation.isPending
-                    ? "生成中..."
-                    : isCreatingChild ? "生成子类草稿" : "生成推进模式草稿"}
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() => {
-                    setActiveGeneratedChildIndex(null);
-                    setCreateDraft(createEmptyDraft());
-                  }}
-                >
-                  重置草稿
-                </Button>
-              </div>
-              {isCreatingChild && generatedChildCandidates.length > 0 ? (
-                <div className="space-y-2 rounded-lg border border-border/70 bg-background/60 p-3">
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="text-sm font-medium text-foreground">已生成的子类候选</div>
-                    <div className="text-xs text-muted-foreground">
-                      已选 {selectedGeneratedChildIndexes.length} / {generatedChildCandidates.length}
-                    </div>
-                  </div>
-                  <div className="text-xs leading-5 text-muted-foreground">
-                    勾选后可批量保存；点击候选卡片会切换到下方表单进行单独编辑。
-                  </div>
-                  <div className="grid gap-2">
-                    {generatedChildCandidates.map((candidate, index) => (
-                      <div
-                        key={`${candidate.name}-${index}`}
-                        className={`rounded-lg border bg-background px-3 py-3 transition ${
-                          activeGeneratedChildIndex === index
-                            ? "border-primary/60 bg-primary/5"
-                            : "border-border/70"
-                        }`}
-                      >
-                        <div className="flex items-start gap-3">
-                          <input
-                            type="checkbox"
-                            className="mt-1 h-4 w-4 rounded border-border"
-                            checked={selectedGeneratedChildIndexes.includes(index)}
-                            onChange={() => handleToggleGeneratedChildSelection(index)}
-                          />
-                          <button
-                            type="button"
-                            className="min-w-0 flex-1 text-left"
-                            onClick={() => handleApplyGeneratedChild(candidate, index)}
-                          >
-                            <div className="flex items-center justify-between gap-3">
-                              <div className="text-sm font-medium text-foreground">{candidate.name}</div>
-                              <span className="text-xs text-muted-foreground">
-                                {activeGeneratedChildIndex === index ? "当前编辑" : `候选 ${index + 1}`}
-                              </span>
-                            </div>
-                            <div className="mt-1 text-sm text-muted-foreground">
-                              {candidate.description?.trim() || candidate.profile.coreDrive}
-                            </div>
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-            </div>
-
-            <label className="space-y-2 text-sm">
-              <span className="font-medium text-foreground">名称</span>
-              <Input value={createDraft.name} onChange={(event) => updateCreateDraft((prev) => ({ ...prev, name: event.target.value }))} />
-            </label>
-            <label className="space-y-2 text-sm">
-              <span className="font-medium text-foreground">描述</span>
-              <textarea
-                rows={3}
-                className="w-full rounded-md border bg-background px-3 py-2 text-sm outline-none transition focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
-                value={createDraft.description ?? ""}
-                onChange={(event) => updateCreateDraft((prev) => ({ ...prev, description: event.target.value }))}
-              />
-            </label>
-            <label className="space-y-2 text-sm">
-              <span className="font-medium text-foreground">人工模板补充</span>
-              <textarea
-                rows={3}
-                className="w-full rounded-md border bg-background px-3 py-2 text-sm outline-none transition focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
-                value={createDraft.template ?? ""}
-                onChange={(event) => updateCreateDraft((prev) => ({ ...prev, template: event.target.value }))}
-              />
-            </label>
-
-            <StoryModeProfileFields
-              value={createDraft.profile}
-              onChange={(profile) => updateCreateDraft((prev) => ({ ...prev, profile }))}
-            />
-          </div>
-
-          <DialogFooter className="gap-2">
-            <Button type="button" variant="outline" onClick={() => setCreateDialogOpen(false)}>
-              取消
-            </Button>
-            {isCreatingChild && generatedChildCandidates.length > 0 ? (
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => createSelectedChildrenMutation.mutate()}
-                disabled={createSelectedChildrenMutation.isPending || selectedGeneratedChildIndexes.length === 0}
-              >
-                {createSelectedChildrenMutation.isPending
-                  ? "批量保存中..."
-                  : `批量保存选中子类 (${selectedGeneratedChildIndexes.length})`}
-              </Button>
-            ) : null}
-            <Button
-              type="button"
-              onClick={() => createMutation.mutate()}
-              disabled={createMutation.isPending || createSelectedChildrenMutation.isPending || !createDraft.name.trim()}
-            >
-              {createMutation.isPending ? "保存中..." : isCreatingChild ? "保存当前子类" : "保存推进模式"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <StoryModeExpansionDialog
+        open={expansionDialogOpen}
+        onOpenChange={(open) => {
+          setExpansionDialogOpen(open);
+          if (!open) {
+            setExpansionCandidates([]);
+            setSelectedExpansionIndexes([]);
+          }
+        }}
+        rootOptions={rootOptions}
+        parentId={expansionParentId}
+        onParentIdChange={(id) => { setExpansionParentId(id); setExpansionCandidates([]); setSelectedExpansionIndexes([]); }}
+        prompt={expansionPrompt}
+        onPromptChange={setExpansionPrompt}
+        count={expansionCount}
+        onCountChange={setExpansionCount}
+        candidates={expansionCandidates}
+        selectedIndexes={selectedExpansionIndexes}
+        onToggle={(index) => setSelectedExpansionIndexes((prev) => prev.includes(index) ? prev.filter((item) => item !== index) : [...prev, index].sort((a, b) => a - b))}
+        onGenerate={() => expansionMutation.mutate()}
+        onSave={() => saveExpansionMutation.mutate()}
+        isGenerating={expansionMutation.isPending}
+        isSaving={saveExpansionMutation.isPending}
+      />
 
       <Dialog open={Boolean(editingStoryMode)} onOpenChange={(open) => { if (!open) setEditingStoryModeId(""); }}>
         <DialogContent className="max-h-[90vh] max-w-4xl overflow-auto">
           <DialogHeader>
-            <DialogTitle>编辑推进模式</DialogTitle>
-            <DialogDescription>
-              可以修改名称、描述、模板和 profile。两级树限制仍会保留。
-            </DialogDescription>
+            <DialogTitle>{uiI18n.t("editProgressionMode", {ns: "storyModes"})}</DialogTitle>
+            <DialogDescription>{uiI18n.t("editProgressionModeHint", {ns: "storyModes"})}</DialogDescription>
           </DialogHeader>
 
           {editingStoryMode ? (
             <div className="space-y-4">
-              <div className="rounded-lg border bg-muted/20 p-3 text-sm text-muted-foreground">
-                当前父级：{editingStoryMode.parentId ? (editParentOptions.find((item) => item.id === editingStoryMode.parentId)?.path ?? "未找到") : "根节点"}
-              </div>
+              <div className="rounded-lg border bg-muted/20 p-3 text-sm text-muted-foreground"><UiText namespace="storyModes" messageKey="currentParentSummary" values={{value1: (editingStoryMode.parentId ? (editParentOptions.find((item) => item.id === editingStoryMode.parentId)?.path ?? uiI18n.t("notFound", {ns: "storyModes"})) : uiI18n.t("rootNode", {ns: "storyModes"}))}} /></div>
               <label className="space-y-2 text-sm">
-                <span className="font-medium text-foreground">名称</span>
+                <span className="font-medium text-foreground">{uiI18n.t("name", {ns: "storyModes"})}</span>
                 <Input value={editState.name} onChange={(event) => setEditState((prev) => ({ ...prev, name: event.target.value }))} />
               </label>
               <label className="space-y-2 text-sm">
-                <span className="font-medium text-foreground">描述</span>
+                <span className="font-medium text-foreground">{uiI18n.t("descriptionLabel", {ns: "storyModes"})}</span>
                 <textarea
                   rows={3}
                   className="w-full rounded-md border bg-background px-3 py-2 text-sm outline-none transition focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
@@ -584,7 +526,7 @@ export default function StoryModeManagementPage() {
                 />
               </label>
               <label className="space-y-2 text-sm">
-                <span className="font-medium text-foreground">人工模板补充</span>
+                <span className="font-medium text-foreground">{uiI18n.t("manualTemplateSupplement", {ns: "storyModes"})}</span>
                 <textarea
                   rows={3}
                   className="w-full rounded-md border bg-background px-3 py-2 text-sm outline-none transition focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
@@ -600,60 +542,65 @@ export default function StoryModeManagementPage() {
           ) : null}
 
           <DialogFooter className="gap-2">
-            <Button type="button" variant="outline" onClick={() => setEditingStoryModeId("")}>
-              取消
-            </Button>
+            <Button type="button" variant="outline" onClick={() => setEditingStoryModeId("")}>{uiI18n.t("cancel", {ns: "storyModes"})}</Button>
             <Button type="button" onClick={() => updateMutation.mutate()} disabled={updateMutation.isPending || !editState.name.trim()}>
-              {updateMutation.isPending ? "保存中..." : "保存修改"}
+              {updateMutation.isPending ? uiI18n.t("saving", {ns: "storyModes"}) : uiI18n.t("saveChanges", {ns: "storyModes"})}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
-      <Card>
-        <CardHeader className="flex flex-row items-start justify-between gap-4">
+      <Card className="flex min-h-[32rem] flex-1 flex-col">
+        <CardHeader className="flex shrink-0 flex-row items-start justify-between gap-4">
           <div className="space-y-1">
-            <CardTitle>推进模式库</CardTitle>
-            <CardDescription>
-              这里维护作品的推进模式，例如系统流、无敌流、种田流、治愈日常。它回答的是“这本书靠什么持续推进和兑现”，会作为后续规划和生成的硬约束输入。
-            </CardDescription>
+            <CardTitle>{uiI18n.t("storyModeLibraryTitle", {ns: "storyModes"})}</CardTitle>
+            <CardDescription>{uiI18n.t("storyModeLibraryDescription", {ns: "storyModes"})}</CardDescription>
           </div>
           <div className="flex flex-col items-end gap-2">
-            <div className="text-sm text-muted-foreground">当前推进模式数：{totalStoryModes}</div>
-            <Button type="button" onClick={handleCreateRoot}>
-              新建推进模式树
-            </Button>
+            <div className="text-sm text-muted-foreground"><UiText namespace="storyModes" messageKey="currentStoryModeCount" values={{totalStoryModes: (totalStoryModes)}} /></div>
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" variant="outline" onClick={() => setShowAllLanguages((prev) => !prev)}>
+                {showAllLanguages
+                  ? uiI18n.t("currentLanguageOnly", {ns: "common"})
+                  : uiI18n.t("showAllLanguages", {ns: "common"})}
+              </Button>
+              {storyModeTree.length > 0 ? (
+                <Button type="button" variant="outline" onClick={() => {
+                  setExpansionParentId(rootOptions[0]?.id ?? "");
+                  setExpansionCandidates([]);
+                  setSelectedExpansionIndexes([]);
+                  setExpansionDialogOpen(true);
+                }}>{uiI18n.t("expandAdvanceMode", {ns: "storyModes"})}</Button>
+              ) : null}
+              <Button type="button" onClick={handleCreateRoot}>{uiI18n.t("createStoryModeTree", {ns: "storyModes"})}</Button>
+            </div>
           </div>
         </CardHeader>
-        <CardContent className="space-y-4">
+        <CardContent className="flex min-h-0 flex-1 flex-col space-y-4">
           {storyModeTreeQuery.isLoading ? (
-            <div className="text-sm text-muted-foreground">正在加载推进模式树...</div>
+            <div className="text-sm text-muted-foreground">{uiI18n.t("loadingStoryModeTree", {ns: "storyModes"})}</div>
           ) : null}
 
           {!storyModeTreeQuery.isLoading && storyModeTree.length === 0 ? (
             <div className="rounded-xl border border-dashed p-6 text-center">
-              <div className="text-sm font-medium text-foreground">还没有任何推进模式</div>
-              <div className="mt-1 text-sm text-muted-foreground">
-                可以先手动建一个根推进模式，也可以直接让 AI 生成一份结构化草稿。
-              </div>
+              <div className="text-sm font-medium text-foreground">{uiI18n.t("noStoryModesYet", {ns: "storyModes"})}</div>
+              <div className="mt-1 text-sm text-muted-foreground">{uiI18n.t("createRootOrGenerateDraft", {ns: "storyModes"})}</div>
               <div className="mt-4">
-                <Button type="button" onClick={handleCreateRoot}>
-                  开始创建
-                </Button>
+                <Button type="button" onClick={handleCreateRoot}>{uiI18n.t("startCreating", {ns: "storyModes"})}</Button>
               </div>
             </div>
           ) : null}
 
-          {storyModeTree.map((node) => (
-            <StoryModeTreeCard
-              key={node.id}
-              node={node}
+          {!storyModeTreeQuery.isLoading && storyModeTree.length > 0 ? (
+            <StoryModeTreeBrowser
+              nodes={storyModeTree}
+              initialSelectedId={searchParams.get("selectedId") ?? ""}
               onCreateChild={handleCreateChild}
               onEdit={setEditingStoryModeId}
               onDelete={handleDelete}
               deletingId={deleteMutation.isPending ? deleteMutation.variables : undefined}
             />
-          ))}
+          ) : null}
         </CardContent>
       </Card>
     </div>

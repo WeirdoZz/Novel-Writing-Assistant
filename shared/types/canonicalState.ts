@@ -1,8 +1,9 @@
 import { z } from "zod";
-import { canonicalCharacterResourceSummarySchema } from "./characterResource";
+import { canonicalCharacterResourceSummarySchema } from "./characterResource.js";
 
 export const canonicalStateRiskLevelSchema = z.enum(["low", "medium", "high"]);
 export const stateChangeProposalStatusSchema = z.enum(["validated", "pending_review", "committed", "rejected"]);
+export const contentProvenanceSchema = z.enum(["confirmed", "debt"]);
 export const stateChangeProposalTypeSchema = z.enum([
   "event_record",
   "character_state_update",
@@ -50,6 +51,12 @@ export const canonicalCharacterRuntimeStateSchema = z.object({
   role: z.string(),
   currentGoal: z.string().nullable().optional(),
   currentState: z.string().nullable().optional(),
+  forwardAdjustment: z.object({
+    name: z.string().nullable().optional(),
+    currentGoal: z.string().nullable().optional(),
+    currentState: z.string().nullable().optional(),
+    development: z.string().nullable().optional(),
+  }).optional(),
   currentPressure: z.string().nullable().optional(),
   currentSecret: z.string().nullable().optional(),
   emotion: z.string().nullable().optional(),
@@ -161,6 +168,7 @@ export const stateChangeProposalSchema = z.object({
   payload: z.record(z.string(), z.unknown()),
   evidence: z.array(z.string()).default([]),
   validationNotes: z.array(z.string()).default([]),
+  sourceQuality: contentProvenanceSchema.optional(),
 });
 
 export const stateChangeValidationResultSchema = z.object({
@@ -242,6 +250,7 @@ export type ChapterPayoffDirectiveOperation = z.infer<typeof chapterPayoffDirect
 export type ChapterPayoffDirective = z.infer<typeof chapterPayoffDirectiveSchema>;
 export type CanonicalTimelineEventState = z.infer<typeof canonicalTimelineEventStateSchema>;
 export type CanonicalNarrativeState = z.infer<typeof canonicalNarrativeStateSchema>;
+export type ContentProvenance = z.infer<typeof contentProvenanceSchema>;
 export type StateChangeProposal = z.infer<typeof stateChangeProposalSchema>;
 export type StateChangeValidationResult = z.infer<typeof stateChangeValidationResultSchema>;
 export type StateVersionRecord = z.infer<typeof stateVersionRecordSchema>;

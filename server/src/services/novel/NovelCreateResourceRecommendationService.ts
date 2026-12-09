@@ -1,3 +1,4 @@
+import { normalizeWritingLanguage, type WritingLanguage } from "@ai-novel/shared/types/novel";
 import type {
   AIFreedom,
   EmotionIntensity,
@@ -6,16 +7,25 @@ import type {
   PacePreference,
   ProjectMode,
 } from "@ai-novel/shared/types/novel";
+import { filterAssetTreeByLanguage } from "@ai-novel/shared/types/writingLanguageDefaults";
 import type { LLMProvider } from "@ai-novel/shared/types/llm";
-import type { NovelCreateResourceRecommendation } from "@ai-novel/shared/types/novelResourceRecommendation";
+import type {
+  NovelCreateResourceRecommendation,
+  PowerSystemPreference,
+} from "@ai-novel/shared/types/novelResourceRecommendation";
 import { runStructuredPrompt } from "../../prompting/core/promptRunner";
 import { novelCreateResourceRecommendationPrompt } from "../../prompting/prompts/novel/resourceRecommendation.prompts";
 import { ensureSystemResourceStarterData } from "../bootstrap/SystemResourceBootstrapService";
 import { GenreService, type GenreTreeNode } from "../genre/GenreService";
 import { StoryModeService, type StoryModeTreeNode } from "../storyMode/StoryModeService";
+import { buildStoryModePromptBlock } from "../storyMode/storyModeProfile";
 import { buildBookFramingSummary } from "./bookFraming";
 
 interface RecommendNovelCreateResourcesInput {
+  writingLanguage?: WritingLanguage;
+  marketBriefPrompt?: string;
+  referenceAnalysisPrompt?: string;
+  creativeCarryoverPrompt?: string;
   title?: string;
   description?: string;
   targetAudience?: string;
@@ -33,9 +43,18 @@ interface RecommendNovelCreateResourcesInput {
   styleTone?: string;
   emotionIntensity?: EmotionIntensity;
   aiFreedom?: AIFreedom;
+  powerSystemPreference?: PowerSystemPreference;
   provider?: LLMProvider;
   model?: string;
   temperature?: number;
+}
+
+export interface ResolvedNovelProductionFoundation {
+  genreId: string;
+  primaryStoryModeId: string;
+  secondaryStoryModeId?: string;
+  recommendation: NovelCreateResourceRecommendation;
+  promptBlock: string;
 }
 
 interface FlattenedGenreOption {
@@ -105,7 +124,8 @@ function flattenStoryModeOptions(nodes: StoryModeTreeNode[], path: string[] = []
 
 function buildGenreCatalogText(options: FlattenedGenreOption[]): string {
   return options.map((option, index) => [
-    `${index + 1}. ID=${option.id}`,
+    `候选序号（仅用于定位）：${index + 1}`,
+    `ID（选择后必须原样返回）：${option.id}`,
     `路径：${option.path}`,
     option.description ? `说明：${option.description}` : "",
     option.template ? `使用倾向：${option.template}` : "",
@@ -114,7 +134,8 @@ function buildGenreCatalogText(options: FlattenedGenreOption[]): string {
 
 function buildStoryModeCatalogText(options: FlattenedStoryModeOption[]): string {
   return options.map((option, index) => [
-    `${index + 1}. ID=${option.id}`,
+    `候选序号（仅用于定位）：${index + 1}`,
+    `ID（选择后必须原样返回）：${option.id}`,
     `路径：${option.path}`,
     option.description ? `说明：${option.description}` : "",
     `核心驱动：${option.profile.coreDrive}`,
@@ -157,6 +178,7 @@ function buildUserIntentSummary(
 
   return [
     input.title?.trim() ? `标题：${input.title.trim()}` : "",
+    input.marketBriefPrompt?.trim() ? `开书市场简报：\n${input.marketBriefPrompt.trim()}` : "",
     input.description?.trim() ? `一句话概述：${truncateText(input.description, 260)}` : "",
     input.writingMode ? `创作模式：${input.writingMode}` : "",
     input.projectMode ? `项目模式：${input.projectMode}` : "",
@@ -164,8 +186,15 @@ function buildUserIntentSummary(
     input.pacePreference ? `节奏偏好：${input.pacePreference}` : "",
     input.emotionIntensity ? `情绪浓度：${input.emotionIntensity}` : "",
     input.aiFreedom ? `AI 自由度：${input.aiFreedom}` : "",
+    input.powerSystemPreference ? `战力体系偏好：${input.powerSystemPreference}` : "",
     input.styleTone?.trim() ? `文风关键词：${input.styleTone.trim()}` : "",
     bookFramingSummary ? `书级 framing：\n${bookFramingSummary}` : "",
+    input.creativeCarryoverPrompt?.trim()
+      ? `参考作品创作承接合同（若当前为同题仿写或续写，题材基底与主推进模式必须优先贴合参考作品赛道，不可漂移到无关题材）：\n${truncateText(input.creativeCarryoverPrompt, 1600)}`
+      : "",
+    input.referenceAnalysisPrompt?.trim()
+      ? `参考作品拆书摘录与采用方式：\n${truncateText(input.referenceAnalysisPrompt, 1600)}`
+      : "",
     currentSelectionSummary ? `当前手动选择：\n${currentSelectionSummary}` : "",
   ].filter(Boolean).join("\n");
 }
@@ -175,34 +204,60 @@ export class NovelCreateResourceRecommendationService {
 
   private readonly storyModeService = new StoryModeService();
 
-  async recommend(input: RecommendNovelCreateResourcesInput): Promise<NovelCreateResourceRecommendation> {
+  private async loadOptions(writingLanguage?: WritingLanguage): Promise<{
+    allGenres: FlattenedGenreOption[];
+    allStoryModes: FlattenedStoryModeOption[];
+    genres: FlattenedGenreOption[];
+    storyModes: FlattenedStoryModeOption[];
+  }> {
     await ensureSystemResourceStarterData();
 
     const [genreTree, storyModeTree] = await Promise.all([
       this.genreService.listGenreTree(),
       this.storyModeService.listStoryModeTree(),
     ]);
-
-    const genreOptions = flattenGenreOptions(genreTree);
-    const storyModeOptions = flattenStoryModeOptions(storyModeTree);
-
-    if (genreOptions.length === 0 || storyModeOptions.length === 0) {
+    const allGenres = flattenGenreOptions(genreTree);
+    const allStoryModes = flattenStoryModeOptions(storyModeTree);
+    if (allGenres.length === 0 || allStoryModes.length === 0) {
       throw new Error("系统内置资源尚未就绪，暂时无法推荐题材基底和推进模式。");
     }
+    const targetLanguage = normalizeWritingLanguage(writingLanguage);
+    const filteredGenres = flattenGenreOptions(filterAssetTreeByLanguage(genreTree, targetLanguage, "genre"));
+    const filteredStoryModes = flattenStoryModeOptions(filterAssetTreeByLanguage(storyModeTree, targetLanguage, "storyMode"));
+    return {
+      allGenres,
+      allStoryModes,
+      genres: filteredGenres.length > 0 ? filteredGenres : allGenres,
+      storyModes: filteredStoryModes.length > 0 ? filteredStoryModes : allStoryModes,
+    };
+  }
 
+  private async recommendFromOptions(
+    input: RecommendNovelCreateResourcesInput,
+    options: { genres: FlattenedGenreOption[]; storyModes: FlattenedStoryModeOption[] },
+  ): Promise<NovelCreateResourceRecommendation> {
     const result = await runStructuredPrompt({
       asset: novelCreateResourceRecommendationPrompt,
       promptInput: {
-        userIntentSummary: buildUserIntentSummary(input, {
-          genres: genreOptions,
-          storyModes: storyModeOptions,
-        }),
-        genreCatalogText: buildGenreCatalogText(genreOptions),
-        storyModeCatalogText: buildStoryModeCatalogText(storyModeOptions),
-        allowedGenreIds: genreOptions.map((item) => item.id),
-        allowedStoryModeIds: storyModeOptions.map((item) => item.id),
+        userIntentSummary: buildUserIntentSummary(input, options),
+        powerSystemPreference: input.powerSystemPreference ?? "ai_recommend",
+        genreCatalogText: buildGenreCatalogText(options.genres),
+        storyModeCatalogText: buildStoryModeCatalogText(options.storyModes),
+        allowedGenreIds: options.genres.map((item) => item.id),
+        allowedStoryModeIds: options.storyModes.map((item) => item.id),
+        genreCatalogOptions: options.genres.map((item) => ({
+          id: item.id,
+          name: item.name,
+          path: item.path,
+        })),
+        storyModeCatalogOptions: options.storyModes.map((item) => ({
+          id: item.id,
+          name: item.name,
+          path: item.path,
+        })),
       },
       options: {
+        writingLanguage: input.writingLanguage,
         provider: input.provider,
         model: input.model,
         temperature: Math.min(input.temperature ?? 0.3, 0.5),
@@ -210,10 +265,10 @@ export class NovelCreateResourceRecommendationService {
     });
 
     const parsed = result.output;
-    const genre = genreOptions.find((item) => item.id === parsed.genreId);
-    const primaryStoryMode = storyModeOptions.find((item) => item.id === parsed.primaryStoryModeId);
+    const genre = options.genres.find((item) => item.id === parsed.genreId);
+    const primaryStoryMode = options.storyModes.find((item) => item.id === parsed.primaryStoryModeId);
     const secondaryStoryMode = parsed.secondaryStoryModeId
-      ? storyModeOptions.find((item) => item.id === parsed.secondaryStoryModeId)
+      ? options.storyModes.find((item) => item.id === parsed.secondaryStoryModeId)
       : null;
 
     if (!genre || !primaryStoryMode) {
@@ -242,8 +297,134 @@ export class NovelCreateResourceRecommendationService {
           reason: parsed.secondaryStoryModeReason?.trim() || "用于补充主推进模式的风味与读者奖励。",
         }
         : null,
+      powerSystem: {
+        mode: input.powerSystemPreference && input.powerSystemPreference !== "ai_recommend"
+          ? input.powerSystemPreference
+          : parsed.powerSystemMode,
+        reason: input.powerSystemPreference && input.powerSystemPreference !== "ai_recommend"
+          ? "沿用你确认的战力体系设置。"
+          : parsed.powerSystemReason,
+        source: input.powerSystemPreference && input.powerSystemPreference !== "ai_recommend"
+          ? "user_selected"
+          : "ai_recommended",
+      },
       caution: parsed.caution?.trim() || null,
       recommendedAt: new Date().toISOString(),
+    };
+  }
+
+  async recommend(input: RecommendNovelCreateResourcesInput): Promise<NovelCreateResourceRecommendation> {
+    const options = await this.loadOptions(input.writingLanguage);
+    return this.recommendFromOptions(input, options);
+  }
+
+  async resolveRequired(input: RecommendNovelCreateResourcesInput): Promise<ResolvedNovelProductionFoundation> {
+    const options = await this.loadOptions(input.writingLanguage);
+    const selectedGenre = input.genreId?.trim()
+      ? options.allGenres.find((item) => item.id === input.genreId?.trim())
+      : null;
+    const selectedPrimary = input.primaryStoryModeId?.trim()
+      ? options.allStoryModes.find((item) => item.id === input.primaryStoryModeId?.trim())
+      : null;
+    const selectedSecondary = input.secondaryStoryModeId?.trim()
+      ? options.allStoryModes.find((item) => item.id === input.secondaryStoryModeId?.trim())
+      : null;
+
+    if (input.genreId?.trim() && !selectedGenre) {
+      throw new Error("当前选择的题材基底已不可用，请重新选择或让 AI 推荐。");
+    }
+    if (input.primaryStoryModeId?.trim() && !selectedPrimary) {
+      throw new Error("当前选择的主推进模式已不可用，请重新选择或让 AI 推荐。");
+    }
+    if (input.secondaryStoryModeId?.trim() && !selectedSecondary) {
+      throw new Error("当前选择的副推进模式已不可用，请重新选择。");
+    }
+    if (selectedPrimary && selectedSecondary && selectedPrimary.id === selectedSecondary.id) {
+      throw new Error("主推进模式和副推进模式不能相同。");
+    }
+
+    const powerSystemPreference = input.powerSystemPreference ?? "ai_recommend";
+    const aiRecommendation = selectedGenre && selectedPrimary && selectedSecondary && powerSystemPreference !== "ai_recommend"
+      ? null
+      : await this.recommendFromOptions(input, options);
+    const genre = selectedGenre
+      ?? options.genres.find((item) => item.id === aiRecommendation?.genre.id);
+    const primary = selectedPrimary
+      ?? options.storyModes.find((item) => item.id === aiRecommendation?.primaryStoryMode.id);
+    const secondary = selectedSecondary
+      ?? (!input.secondaryStoryModeId && aiRecommendation?.secondaryStoryMode
+        ? options.storyModes.find((item) => (
+          item.id === aiRecommendation.secondaryStoryMode?.id
+          && item.id !== primary?.id
+        ))
+        : null);
+
+    if (!genre || !primary) {
+      throw new Error("AI 未能确定可用的题材基底和主推进模式，请重试。");
+    }
+    if (secondary?.id === primary.id) {
+      throw new Error("AI 推荐的副推进模式与主推进模式重复，请重试。");
+    }
+
+    const recommendation: NovelCreateResourceRecommendation = {
+      summary: aiRecommendation?.summary
+        ?? `本书将以“${genre.path}”作为题材基底，并按“${primary.path}”持续推进。`,
+      genre: {
+        id: genre.id,
+        name: genre.name,
+        path: genre.path,
+        source: selectedGenre ? "user_selected" : "ai_recommended",
+        reason: aiRecommendation?.genre.id === genre.id
+          ? aiRecommendation.genre.reason
+          : "沿用你确认的题材基底。",
+      },
+      primaryStoryMode: {
+        id: primary.id,
+        name: primary.name,
+        path: primary.path,
+        source: selectedPrimary ? "user_selected" : "ai_recommended",
+        reason: aiRecommendation?.primaryStoryMode.id === primary.id
+          ? aiRecommendation.primaryStoryMode.reason
+          : "沿用你确认的主推进模式。",
+      },
+      secondaryStoryMode: secondary
+        ? {
+          id: secondary.id,
+          name: secondary.name,
+          path: secondary.path,
+          source: selectedSecondary ? "user_selected" : "ai_recommended",
+          reason: aiRecommendation?.secondaryStoryMode?.id === secondary.id
+            ? aiRecommendation.secondaryStoryMode.reason
+            : "沿用你确认的辅助推进模式。",
+        }
+        : null,
+      powerSystem: aiRecommendation?.powerSystem ?? {
+        mode: powerSystemPreference === "ai_recommend" ? "none" : powerSystemPreference,
+        reason: powerSystemPreference === "ai_recommend"
+          ? "当前没有足够信息支持建立战力体系，按不设置处理。"
+          : "沿用你确认的战力体系设置。",
+        source: powerSystemPreference === "ai_recommend" ? "ai_recommended" : "user_selected",
+      },
+      caution: aiRecommendation?.caution ?? null,
+      recommendedAt: new Date().toISOString(),
+    };
+    const storyModeBlock = buildStoryModePromptBlock({
+      primary,
+      secondary: secondary ?? null,
+    });
+    return {
+      genreId: genre.id,
+      primaryStoryModeId: primary.id,
+      secondaryStoryModeId: secondary?.id,
+      recommendation,
+      promptBlock: [
+        `题材基底：${genre.path}`,
+        genre.description ? `题材定位：${genre.description}` : "",
+        genre.template ? `题材使用倾向：${genre.template}` : "",
+        storyModeBlock,
+        `战力体系模式：${recommendation.powerSystem?.mode ?? "none"}`,
+        recommendation.powerSystem?.reason ? `战力体系说明：${recommendation.powerSystem.reason}` : "",
+      ].filter(Boolean).join("\n\n"),
     };
   }
 }

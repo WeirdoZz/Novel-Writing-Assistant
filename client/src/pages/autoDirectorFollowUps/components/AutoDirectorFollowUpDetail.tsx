@@ -1,98 +1,147 @@
+import { presentDirectorLabel } from "@/lib/directorPresentation";
+import UiText from "@/components/i18n/LocalizedText";
+import { formatDateTime, localizeMessage, i18n as uiI18n, useTranslation as useUiTranslation } from "@/i18n";
 import type {
   AutoDirectorAction,
   AutoDirectorFollowUpDetail,
   AutoDirectorFollowUpItem,
 } from "@ai-novel/shared/types/autoDirectorFollowUp";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  TaskQueueActionRow,
+  TaskQueueImpactNotice,
+  TaskQueueSection,
+  TaskQueueStatusBadge,
+} from "@/components/taskQueue";
+import { WorkspaceStateNotice } from "@/components/workspace";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import { AUTO_DIRECTOR_MOBILE_CLASSES } from "@/mobile/autoDirector";
+import {
+  getFollowUpActionConsequence,
+  getFollowUpActionRiskDescription,
+  getFollowUpActionTone,
+  followUpText,
+  getFollowUpLevelLabel,
+  getFollowUpPriorityLabel,
+  getFollowUpSeverity,
+  getFollowUpTone,
+} from "../followUpPresentation";
 
 interface AutoDirectorFollowUpDetailPanelProps {
   detail: AutoDirectorFollowUpDetail | null;
   selectedItem: AutoDirectorFollowUpItem | null;
   loading: boolean;
+  errorMessage?: string | null;
   actionLoading: boolean;
   onExecuteAction: (item: AutoDirectorFollowUpItem, action: AutoDirectorAction) => void | Promise<void>;
   onRefreshValidation: () => void | Promise<void>;
   onSafeFix: () => void | Promise<void>;
+  onRetry: () => void | Promise<void>;
 }
 
 export function AutoDirectorFollowUpDetailPanel({
   detail,
   selectedItem,
   loading,
+  errorMessage,
   actionLoading,
   onExecuteAction,
   onRefreshValidation,
   onSafeFix,
+  onRetry,
 }: AutoDirectorFollowUpDetailPanelProps) {
+  useUiTranslation("autoDirectorFollowUps");
   const deliveryStatusLabels = {
-    delivered: "已送达",
-    pending: "投递中",
-    failed: "投递失败",
+    delivered: followUpText("delivered"),
+    pending: followUpText("delivering"),
+    failed: followUpText("deliveryFailed"),
   } as const;
   const eventTypeLabels = {
-    "auto_director.approval_required": "需要处理",
-    "auto_director.auto_approved": "AI 已自动通过",
-    "auto_director.exception": "任务异常",
-    "auto_director.recovered": "已恢复",
-    "auto_director.completed": "已完成",
-    "auto_director.progress_changed": "进度变化",
+    "auto_director.approval_required": followUpText("needsAction"),
+    "auto_director.auto_approved": followUpText("aiApproved"),
+    "auto_director.exception": followUpText("taskIssue"),
+    "auto_director.recovered": followUpText("recovered"),
+    "auto_director.completed": followUpText("completed"),
+    "auto_director.progress_changed": followUpText("progressChanged"),
   } as const;
+  const tone = selectedItem ? getFollowUpTone(selectedItem) : "neutral";
 
   return (
-    <Card className="min-w-0 overflow-hidden">
-      <CardHeader>
-        <CardTitle className="text-base">跟进详情</CardTitle>
-      </CardHeader>
-      <CardContent className="space-y-4">
+    <TaskQueueSection
+      title={uiI18n.t("followUpDetails", {ns: "autoDirectorFollowUps"})}
+      description={uiI18n.t("followUpDetailsDescription", {ns: "autoDirectorFollowUps"})}
+      className="min-w-0 overflow-hidden"
+    >
+      <div className="space-y-4">
         {loading ? (
-          <div className={`rounded-md border border-dashed p-6 text-sm text-muted-foreground ${AUTO_DIRECTOR_MOBILE_CLASSES.wrapText}`}>正在加载详情...</div>
+          <WorkspaceStateNotice loading title={uiI18n.t("loadingFollowUpDetails", {ns: "autoDirectorFollowUps"})} description={uiI18n.t("syncingFollowUpDetails", {ns: "autoDirectorFollowUps"})} />
         ) : null}
 
-        {!loading && (!detail || !selectedItem) ? (
-          <div className={`rounded-md border border-dashed p-6 text-sm text-muted-foreground ${AUTO_DIRECTOR_MOBILE_CLASSES.wrapText}`}>请选择一个导演跟进项查看详情。</div>
+        {errorMessage ? (
+          <WorkspaceStateNotice
+            tone="danger"
+            title={uiI18n.t("followUpDetailsLoadFailed", {ns: "autoDirectorFollowUps"})}
+            description={errorMessage}
+            action={<Button size="sm" variant="outline" onClick={() => void onRetry()}>{uiI18n.t("reload", {ns: "autoDirectorFollowUps"})}</Button>}
+          />
+        ) : null}
+
+        {!loading && !errorMessage && (!detail || !selectedItem) ? (
+          <WorkspaceStateNotice title={uiI18n.t("selectFollowUpItem", {ns: "autoDirectorFollowUps"})} description={uiI18n.t("selectFollowUpHint", {ns: "autoDirectorFollowUps"})} />
         ) : null}
 
         {detail && selectedItem ? (
           <>
             <div className="space-y-1">
               <div className={`${AUTO_DIRECTOR_MOBILE_CLASSES.wrapText} font-medium`}>{selectedItem.novelTitle}</div>
-              <div className={`${AUTO_DIRECTOR_MOBILE_CLASSES.wrapText} text-sm text-muted-foreground`}>{selectedItem.reasonLabel}</div>
+              <div className={`${AUTO_DIRECTOR_MOBILE_CLASSES.wrapText} text-sm text-muted-foreground`}>{localizeMessage(selectedItem.reasonLabelUiMessage, selectedItem.reasonLabel)}</div>
+              <div className="flex flex-wrap gap-2 pt-2">
+                <TaskQueueStatusBadge label={getFollowUpLevelLabel(selectedItem)} tone={tone} />
+                <TaskQueueStatusBadge label={getFollowUpPriorityLabel(selectedItem.priority, selectedItem.reason)} tone={tone} />
+              </div>
             </div>
 
-            <div className={`space-y-2 text-sm text-muted-foreground ${AUTO_DIRECTOR_MOBILE_CLASSES.wrapText}`}>
-              <div>阻塞原因：{detail.blockingReason ?? "暂无"}</div>
-              <div>下一步建议：{detail.nextStepSuggestion ?? "查看任务详情后再继续。"}</div>
-              <div>检查点摘要：{detail.checkpointSummary ?? "暂无"}</div>
-              <div>当前模型：{detail.currentModel ?? "暂无"}</div>
-              <div>来源页：{detail.originDetailUrl}</div>
+            <TaskQueueImpactNotice
+              severity={getFollowUpSeverity(selectedItem)}
+              title={getFollowUpLevelLabel(selectedItem)}
+              description={detail.blockingReason ?? detail.followUpSummary}
+            />
+
+            {detail.riskNote ? (
+              <WorkspaceStateNotice
+                compact
+                tone={tone === "danger" ? "danger" : tone === "warning" ? "warning" : "info"}
+                title={uiI18n.t("riskDescription", {ns: "autoDirectorFollowUps"})}
+                description={detail.riskNote}
+              />
+            ) : null}
+
+            <div className={`grid gap-2 text-sm text-muted-foreground ${AUTO_DIRECTOR_MOBILE_CLASSES.wrapText}`}>
+              <div><UiText namespace="autoDirectorFollowUps" messageKey="suggestedNextStepSummary" values={{value1: (detail.nextStepSuggestion ?? uiI18n.t("viewTaskDetailsHint", {ns: "autoDirectorFollowUps"}))}} /></div>
+              <div><UiText namespace="autoDirectorFollowUps" messageKey="checkpointSummaryLabel" values={{value1: (detail.checkpointSummary ?? uiI18n.t("none", {ns: "autoDirectorFollowUps"}))}} /></div>
+              <div><UiText namespace="autoDirectorFollowUps" messageKey="currentModelSummary" values={{value1: (detail.currentModel ?? uiI18n.t("none", {ns: "autoDirectorFollowUps"}))}} /></div>
             </div>
 
             {selectedItem.section === "needs_validation" ? (
-              <div className={`space-y-3 rounded-md border border-yellow-300 bg-yellow-50 p-3 text-sm text-yellow-950 ${AUTO_DIRECTOR_MOBILE_CLASSES.wrapText}`}>
+              <div className={`space-y-3 rounded-md border border-warning/25 bg-warning/5 p-3 text-sm text-foreground ${AUTO_DIRECTOR_MOBILE_CLASSES.wrapText}`}>
                 <div className="flex items-start gap-2">
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                   <div>
-                    <div className="font-medium">先校验任务和资产状态</div>
-                    <div className="mt-1 text-xs">
-                      安全修复只处理状态对账，不会清除正文、重写规划、确认候选、切换模型或替你做创作选择。
-                    </div>
+                    <div className="font-medium">{uiI18n.t("validateTaskAssetsFirst", {ns: "autoDirectorFollowUps"})}</div>
+                    <div className="mt-1 text-xs">{uiI18n.t("safeRepairScopeHint", {ns: "autoDirectorFollowUps"})}</div>
                   </div>
                 </div>
                 {(detail.validationSummary?.blockingReasons.length ?? 0) > 0 ? (
                   <div className="space-y-1 text-xs">
                     {detail.validationSummary?.blockingReasons.map((reason) => (
-                      <div key={reason}>阻塞：{reason}</div>
+                      <div key={reason}><UiText namespace="autoDirectorFollowUps" messageKey="blockedReason" values={{reason: (reason)}} /></div>
                     ))}
                   </div>
                 ) : null}
                 {(detail.validationSummary?.warnings.length ?? 0) > 0 ? (
                   <div className="space-y-1 text-xs">
                     {detail.validationSummary?.warnings.map((warning) => (
-                      <div key={warning}>提示：{warning}</div>
+                      <div key={warning}><UiText namespace="autoDirectorFollowUps" messageKey="warningMessage" values={{warning: (warning)}} /></div>
                     ))}
                   </div>
                 ) : null}
@@ -105,50 +154,53 @@ export function AutoDirectorFollowUpDetailPanel({
                     onClick={() => void onRefreshValidation()}
                   >
                     <RefreshCw className="h-4 w-4" aria-hidden="true" />
-                    一键重新校验
-                  </Button>
+                    {uiI18n.t("revalidateNow", {ns: "autoDirectorFollowUps"})}</Button>
                   <Button
                     variant="outline"
                     size="sm"
                     disabled={actionLoading}
-                    className={`${AUTO_DIRECTOR_MOBILE_CLASSES.fullWidthAction} border-yellow-400 bg-yellow-100 text-yellow-950 hover:bg-yellow-200 hover:text-yellow-950`}
-                    title="仅修复校验标记为低风险的状态、检查点、进度、恢复目标、自动执行对账、替代原因、审计和通知记录；不会清除正文、重写资产、重规划、确认候选、切换模型或生成内容。"
+                    className={`${AUTO_DIRECTOR_MOBILE_CLASSES.fullWidthAction} border-warning/40 bg-warning/10 text-warning hover:bg-warning/15 hover:text-warning`}
+                    title={uiI18n.t("safeRepairTooltip", {ns: "autoDirectorFollowUps"})}
                     onClick={() => void onSafeFix()}
                   >
                     <AlertTriangle className="h-4 w-4" aria-hidden="true" />
-                    一键安全修复
-                  </Button>
+                    {uiI18n.t("safeRepairNow", {ns: "autoDirectorFollowUps"})}</Button>
                 </div>
               </div>
             ) : null}
 
             <div className="space-y-2">
-              <div className="text-sm font-medium">可执行动作</div>
-              <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
-                {detail.availableActions.map((action) => (
-                  <Button
-                    key={action.code}
-                    variant={action.kind === "mutation" ? "default" : "outline"}
-                    size="sm"
-                    className={AUTO_DIRECTOR_MOBILE_CLASSES.fullWidthAction}
-                    disabled={actionLoading}
-                    onClick={() => void onExecuteAction(selectedItem, action)}
-                  >
-                    {action.label}
-                  </Button>
-                ))}
-              </div>
+              <div className="text-sm font-medium">{uiI18n.t("availableActions", {ns: "autoDirectorFollowUps"})}</div>
+              {detail.availableActions.map((action) => (
+                <TaskQueueActionRow
+                  key={action.code}
+                  title={presentDirectorLabel(action)}
+                  consequence={followUpText("riskAndEffect", { consequence: getFollowUpActionConsequence(action), risk: getFollowUpActionRiskDescription(action) })}
+                  tone={getFollowUpActionTone(action)}
+                  action={(
+                    <Button
+                      variant={action.kind === "mutation" && action.riskLevel === "low" ? "default" : "outline"}
+                      size="sm"
+                      className={AUTO_DIRECTOR_MOBILE_CLASSES.fullWidthAction}
+                      disabled={actionLoading}
+                      onClick={() => void onExecuteAction(selectedItem, action)}
+                    >
+                      {presentDirectorLabel(action)}
+                    </Button>
+                  )}
+                />
+              ))}
             </div>
 
             <div className="space-y-2">
-              <div className="text-sm font-medium">最近里程碑</div>
+              <div className="text-sm font-medium">{uiI18n.t("recentMilestones", {ns: "autoDirectorFollowUps"})}</div>
               <div className="space-y-2">
                 {detail.milestones.length === 0 ? (
-                  <div className="text-sm text-muted-foreground">暂无里程碑</div>
+                  <div className="text-sm text-muted-foreground">{uiI18n.t("noMilestones", {ns: "autoDirectorFollowUps"})}</div>
                 ) : detail.milestones.map((milestone) => (
                   <div key={`${milestone.at}:${milestone.label}`} className={`rounded-md border p-3 text-sm ${AUTO_DIRECTOR_MOBILE_CLASSES.wrapText}`}>
                     <div className="font-medium">{milestone.label}</div>
-                    <div className="text-xs text-muted-foreground">{new Date(milestone.at).toLocaleString()}</div>
+                    <div className="text-xs text-muted-foreground">{formatDateTime(milestone.at)}</div>
                     {milestone.summary ? (
                       <div className="mt-1 text-xs text-muted-foreground">{milestone.summary}</div>
                     ) : null}
@@ -158,29 +210,28 @@ export function AutoDirectorFollowUpDetailPanel({
             </div>
 
             <div className="space-y-2">
-              <div className="text-sm font-medium">通道触达</div>
+              <div className="text-sm font-medium">{uiI18n.t("channelDeliveries", {ns: "autoDirectorFollowUps"})}</div>
               <div className="space-y-2">
                 {(detail.channelDeliveries?.length ?? 0) === 0 ? (
-                  <div className="text-sm text-muted-foreground">暂无通道投递记录</div>
+                  <div className="text-sm text-muted-foreground">{uiI18n.t("noChannelDeliveries", {ns: "autoDirectorFollowUps"})}</div>
                 ) : detail.channelDeliveries?.map((delivery) => (
                   <div key={`${delivery.channelType}:${delivery.eventType}`} className={`rounded-md border p-3 text-sm ${AUTO_DIRECTOR_MOBILE_CLASSES.wrapText}`}>
                     <div className="flex flex-wrap items-center gap-2">
-                      <Badge variant={delivery.status === "delivered" ? "secondary" : (delivery.status === "failed" ? "destructive" : "outline")}>
-                        {delivery.channelType === "dingtalk" ? "钉钉" : "企微"}
-                      </Badge>
-                      <Badge variant="outline">{deliveryStatusLabels[delivery.status]}</Badge>
+                      <TaskQueueStatusBadge label={delivery.channelType === "dingtalk" ? uiI18n.t("dingtalk", {ns: "autoDirectorFollowUps"}) : delivery.channelType === "feishu" ? uiI18n.t("feishu", {ns: "autoDirectorFollowUps"}) : uiI18n.t("wecom", {ns: "autoDirectorFollowUps"})} tone="neutral" />
+                      <TaskQueueStatusBadge
+                        label={deliveryStatusLabels[delivery.status]}
+                        tone={delivery.status === "delivered" ? "success" : delivery.status === "failed" ? "danger" : "info"}
+                      />
                       <span className="text-xs text-muted-foreground">{eventTypeLabels[delivery.eventType]}</span>
                     </div>
-                    <div className="mt-2 text-xs text-muted-foreground">
-                      目标：{delivery.target ?? "未记录"} | 响应码：{delivery.responseStatus ?? "未记录"} | 时间：{delivery.deliveredAt ? new Date(delivery.deliveredAt).toLocaleString() : "未送达"}
-                    </div>
+                    <div className="mt-2 text-xs text-muted-foreground"><UiText namespace="autoDirectorFollowUps" messageKey="deliveryResultSummary" values={{value1: (delivery.target ?? uiI18n.t("notRecorded", {ns: "autoDirectorFollowUps"})), value2: (delivery.responseStatus ?? uiI18n.t("notRecorded", {ns: "autoDirectorFollowUps"})), value3: (delivery.deliveredAt ? formatDateTime(delivery.deliveredAt) : uiI18n.t("notDelivered", {ns: "autoDirectorFollowUps"}))}} /></div>
                   </div>
                 ))}
               </div>
             </div>
           </>
         ) : null}
-      </CardContent>
-    </Card>
+      </div>
+    </TaskQueueSection>
   );
 }

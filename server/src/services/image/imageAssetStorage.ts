@@ -5,6 +5,7 @@ import type { S3Client } from "@aws-sdk/client-s3";
 import { imageStorageConfig, isS3ImageStorageEnabled } from "../../config/imageStorage";
 import { AppError } from "../../middleware/errorHandler";
 import { resolveGeneratedImagesRoot } from "../../runtime/appPaths";
+import { modelFetch } from "../settings/modelProxy";
 import {
   deleteImageObject,
   normalizeStorageKey,
@@ -22,9 +23,10 @@ interface ParsedAssetMetadata {
 
 interface PersistGeneratedImageInput {
   taskId: string;
-  sceneType: "character" | "novel_cover";
+  sceneType: "character" | "novel_cover" | "book_analysis_character";
   baseCharacterId?: string | null;
   novelId?: string | null;
+  bookAnalysisCharacterId?: string | null;
   sortOrder: number;
   url: string;
   mimeType?: string | null;
@@ -104,7 +106,7 @@ async function readImageBuffer(input: {
     };
   }
 
-  const fetchImpl = input.fetchImpl ?? fetch;
+  const fetchImpl = input.fetchImpl ?? modelFetch;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 30_000);
 
@@ -130,10 +132,14 @@ function buildStorageSegments(input: PersistGeneratedImageInput, extension: stri
   localPath: string;
 } {
   const storageRoot = input.storageRoot ?? resolveGeneratedImagesRoot();
-  const ownerSegment = sanitizeSegment(input.baseCharacterId ?? input.novelId ?? input.taskId);
+  const ownerSegment = sanitizeSegment(input.baseCharacterId ?? input.novelId ?? input.bookAnalysisCharacterId ?? input.taskId);
   const taskSegment = sanitizeSegment(input.taskId);
   const fileName = `image-${String(input.sortOrder + 1).padStart(2, "0")}.${extension}`;
-  const sceneDirectory = input.sceneType === "novel_cover" ? "novel-covers" : "characters";
+  const sceneDirectory = input.sceneType === "novel_cover"
+    ? "novel-covers"
+    : input.sceneType === "book_analysis_character"
+      ? "book-analysis-characters"
+      : "characters";
   const localPath = path.join(storageRoot, sceneDirectory, ownerSegment, taskSegment, fileName);
   return {
     relativePath: path.relative(storageRoot, localPath).split(path.sep).join("/"),

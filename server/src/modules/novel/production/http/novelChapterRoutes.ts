@@ -12,12 +12,16 @@ interface RegisterNovelChapterRoutesInput {
     | "createChapter"
     | "updateChapter"
     | "deleteChapter"
+    | "setChapterProvenance"
     | "ensureChapterExecutionContract"
+    | "listChapterSnapshots"
+    | "getChapterSnapshot"
   >;
   idParamsSchema: z.ZodType<{ id: string }>;
   chapterParamsSchema: z.ZodType<{ id: string; chapterId: string }>;
   chapterSchema: z.ZodTypeAny;
   updateChapterSchema: z.ZodTypeAny;
+  chapterProvenanceSchema: z.ZodTypeAny;
   chapterExecutionContractSchema: z.ZodTypeAny;
 }
 
@@ -29,6 +33,7 @@ export function registerNovelChapterRoutes(input: RegisterNovelChapterRoutesInpu
     chapterParamsSchema,
     chapterSchema,
     updateChapterSchema,
+    chapterProvenanceSchema,
     chapterExecutionContractSchema,
   } = input;
 
@@ -98,6 +103,58 @@ export function registerNovelChapterRoutes(input: RegisterNovelChapterRoutesInpu
       next(error);
     }
   });
+
+  router.patch(
+    "/:id/chapters/:chapterId/provenance",
+    validate({ params: chapterParamsSchema, body: chapterProvenanceSchema }),
+    async (req, res, next) => {
+      try {
+        const { id, chapterId } = req.params as z.infer<typeof chapterParamsSchema>;
+        const data = await novelService.setChapterProvenance(id, chapterId, req.body as any);
+        res.status(200).json({
+          success: true,
+          data,
+          message: "Chapter provenance updated.",
+        } satisfies ApiResponse<typeof data>);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.get(
+    "/:id/chapters/:chapterId/snapshots",
+    validate({ params: chapterParamsSchema }),
+    async (req, res, next) => {
+      try {
+        const { id, chapterId } = req.params as z.infer<typeof chapterParamsSchema>;
+        const data = await novelService.listChapterSnapshots(id, chapterId);
+        res.status(200).json({ success: true, data, message: "Chapter snapshots loaded." } satisfies ApiResponse<typeof data>);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.get(
+    "/:id/chapters/:chapterId/snapshots/:snapshotId",
+    validate({
+      params: z.object({
+        id: z.string().trim().min(1),
+        chapterId: z.string().trim().min(1),
+        snapshotId: z.string().trim().min(1),
+      }),
+    }),
+    async (req, res, next) => {
+      try {
+        const { id, chapterId, snapshotId } = req.params as z.infer<typeof chapterParamsSchema> & { snapshotId: string };
+        const data = await novelService.getChapterSnapshot(id, chapterId, snapshotId);
+        res.status(200).json({ success: true, data, message: "Chapter snapshot loaded." } satisfies ApiResponse<typeof data>);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
 
   router.get(
     "/:id/chapters/:chapterId/traces",

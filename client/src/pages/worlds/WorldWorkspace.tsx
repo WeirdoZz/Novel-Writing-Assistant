@@ -1,11 +1,15 @@
+import UiText from "@/components/i18n/LocalizedText";
+import { i18n as uiI18n, useTranslation as useUiTranslation, toUiText as uiTextValue } from "@/i18n";
 import { useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ArrowLeft, Globe2, Trash2 } from "lucide-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import LLMSelector from "@/components/common/LLMSelector";
 import {
+  type WorldStructurePayload,
   answerWorldDeepeningQuestions,
   backfillWorldStructure,
   deleteWorld,
@@ -35,6 +39,7 @@ import {
 } from "@/api/world";
 import { queryKeys } from "@/api/queryKeys";
 import { toast } from "@/components/ui/toast";
+import {readWorldAnswerIntegration} from "@ai-novel/shared/types/world";
 import { useLLMStore } from "@/store/llmStore";
 import { useSSE } from "@/hooks/useSSE";
 import { featureFlags } from "@/config/featureFlags";
@@ -44,7 +49,7 @@ import {
 import WorldAssetsTab from "./components/workspace/WorldAssetsTab";
 import WorldAxiomsCard from "./components/workspace/WorldAxiomsCard";
 import WorldConsistencyTab from "./components/workspace/WorldConsistencyTab";
-import WorldDeepeningTab from "./components/workspace/WorldDeepeningTab";
+import WorldDeepeningTab, {collectWorldAnswerDrafts} from "./components/workspace/WorldDeepeningTab";
 import WorldHandbookEditor from "./components/workspace/WorldHandbookEditor";
 import WorldLayersTab from "./components/workspace/WorldLayersTab";
 import WorldOverviewTab from "./components/workspace/WorldOverviewTab";
@@ -57,8 +62,15 @@ import {
 } from "./components/workspace/worldWorkspaceShared";
 
 export default function WorldWorkspace() {
-  const navigate = useNavigate();
+  useUiTranslation("worlds");
   const { id = "" } = useParams();
+  return <WorldWorkspaceContent key={id} id={id} />;
+}
+
+function WorldWorkspaceContent({ id }: { id: string }) {
+  useUiTranslation("worlds");
+  const navigate = useNavigate();
+  const [handbookDraft, setHandbookDraft] = useState<Pick<WorldStructurePayload, "structure" | "bindingSupport"> | null>(null);
   const llm = useLLMStore();
   const queryClient = useQueryClient();
 
@@ -129,7 +141,7 @@ export default function WorldWorkspace() {
   );
   const selectedLayerMeta = useMemo(
     () => LAYERS.find((item) => item.key === selectedLayer) ?? LAYERS[0],
-    [selectedLayer],
+    [selectedLayer, uiI18n.resolvedLanguage],
   );
   const layerStates = useMemo(() => parseLayerStates(world?.layerStates), [world?.layerStates]);
   const isInitialLayerGeneration = useMemo(
@@ -138,8 +150,8 @@ export default function WorldWorkspace() {
   );
   const visibleDeepeningQuestions = useMemo(() => {
     const list = world?.deepeningQA ?? [];
-    const actionable = list.filter((question) => question.status !== "integrated");
-    return (actionable.length > 0 ? actionable : list).slice(0, 3);
+    const actionable = list.filter((question) => question.status !== "integrated" || !readWorldAnswerIntegration(question.integratedSummary));
+    return [...actionable.slice(0, 3), ...list.filter(question => !actionable.includes(question)).slice(0, 3)];
   }, [world?.deepeningQA]);
 
   const invalidateWorld = async () => {
@@ -194,17 +206,22 @@ export default function WorldWorkspace() {
     },
   });
   const deepeningAnswerMutation = useMutation({
-    mutationFn: () =>
+    mutationFn: (submitted: Record<string, string>) =>
       answerWorldDeepeningQuestions(
         id,
-        Object.entries(answerDrafts)
+        Object.entries(submitted)
           .filter(([, answer]) => answer.trim())
           .map(([questionId, answer]) => ({ questionId, answer })),
+        {provider: llm.provider, model: llm.model},
       ),
-    onSuccess: async () => {
-      setAnswerDrafts({});
+    onSuccess: async (response, submitted) => {
+      setAnswerDrafts(current => Object.fromEntries(Object.entries(current).filter(([key, value]) => value !== submitted[key])));
+      queryClient.setQueryData(queryKeys.worlds.detail(id), (current: typeof worldDetailQuery.data) => current?.data
+        ? {...current, data: {...current.data, deepeningQA: response.data ?? current.data.deepeningQA}} : current);
+      toast.success(uiI18n.t("presentation.answersWereIntegratedIntoTheWorldHandbookViewThem", {ns: "worlds"}));
       await invalidateWorld();
     },
+    onError: (error) => toast.error(error instanceof Error ? error.message : uiI18n.t("presentation.integrationDidNotFinishYourAnswersWereRetainedTry", {ns: "worlds"})),
   });
   const consistencyMutation = useMutation({
     mutationFn: () => checkWorldConsistency(id, { provider: llm.provider, model: llm.model }),
@@ -272,11 +289,11 @@ export default function WorldWorkspace() {
     mutationFn: (worldId: string) => deleteWorld(worldId),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: queryKeys.worlds.all });
-      toast.success("世界样本已删除。");
+      toast.success(uiI18n.t("presentation.worldSampleDeleted", {ns: "worlds"}));
       navigate("/worlds", { replace: true });
     },
     onError: (error) => {
-      toast.error(error instanceof Error ? error.message : "删除世界样本失败。");
+      toast.error(error instanceof Error ? error.message : uiI18n.t("presentation.unableToDeleteWorldSample", {ns: "worlds"}));
     },
   });
 
@@ -293,7 +310,7 @@ export default function WorldWorkspace() {
     if (!id || !world) {
       return;
     }
-    const confirmed = window.confirm(`确认删除世界样本「${world.name}」？此操作不可恢复。`);
+    const confirmed = window.confirm(uiI18n.t("presentation.confirmDeleteWorldSample",{ns:"worlds",name:world.name}));
     if (!confirmed) {
       return;
     }
@@ -301,23 +318,48 @@ export default function WorldWorkspace() {
   };
 
   return (
-    <div className="space-y-4">
-      <Card>
-        <CardHeader className="flex flex-row items-center justify-between">
-          <CardTitle>世界工作台：{world?.name ?? "加载中..."} {world?.version ? `(v${world.version})` : ""}</CardTitle>
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            <LLMSelector />
-            <Button
-              variant="destructive"
-              size="sm"
-              onClick={handleDelete}
-              disabled={!id || !world || deleteWorldMutation.isPending}
-            >
-              {deleteWorldMutation.isPending ? "删除中..." : "删除世界样本"}
-            </Button>
+    <div className="space-y-6">
+      <header className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+        <div className="flex min-w-0 items-start gap-3">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="mt-0.5 shrink-0 rounded-full"
+            onClick={() => navigate("/worlds")}
+            aria-label={uiI18n.t("backToWorldSampleLibrary", {ns: "worlds"})}
+          >
+            <ArrowLeft className="h-4 w-4" />
+          </Button>
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-primary/[0.07] text-primary">
+            <Globe2 className="h-5 w-5" aria-hidden="true" />
           </div>
-        </CardHeader>
-      </Card>
+          <div className="min-w-0">
+            <div className="text-xs text-muted-foreground">{uiI18n.t("worldSampleWorldHandbook", {ns: "worlds"})}</div>
+            <h1 className="mt-1 truncate text-2xl font-semibold tracking-tight">{world?.name ?? uiI18n.t("loadingWorldSample", {ns: "worlds"})}</h1>
+            {world?.version ? <div className="mt-1 text-xs text-muted-foreground"><UiText namespace="worlds" messageKey="versionV2" values={{version: (world.version)}} /></div> : null}
+          </div>
+        </div>
+        <div className="flex flex-wrap items-start justify-end gap-2">
+          <details className="group rounded-2xl bg-muted/25 px-4 py-2">
+            <summary className="cursor-pointer list-none text-sm font-medium marker:hidden">{uiI18n.t("writingModel", {ns: "worlds"})}</summary>
+            <div className="mt-3 w-[420px] max-w-[70vw]">
+              <LLMSelector />
+            </div>
+          </details>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="rounded-full text-muted-foreground hover:text-destructive"
+            onClick={handleDelete}
+            disabled={!id || !world || deleteWorldMutation.isPending}
+          >
+            <Trash2 className="h-4 w-4" />
+            {deleteWorldMutation.isPending ? uiI18n.t("deletingStatus", {ns: "worlds"}) : uiI18n.t("deleteSample", {ns: "worlds"})}
+          </Button>
+        </div>
+      </header>
 
       <Tabs
         value={activeTab}
@@ -327,22 +369,22 @@ export default function WorldWorkspace() {
             setAdvancedStructureOpen(false);
           }
         }}
-        className="space-y-4"
+        className="space-y-5"
       >
-        <TabsList className="flex flex-wrap">
-          <TabsTrigger value="structure">整理世界手册</TabsTrigger>
-          <TabsTrigger value="overview">查看手册{featureFlags.worldVisEnabled ? "/可视化" : ""}</TabsTrigger>
-          <TabsTrigger value="layers">分层草稿</TabsTrigger>
-          <TabsTrigger value="deepening">补齐手册</TabsTrigger>
-          <TabsTrigger value="consistency">手册体检</TabsTrigger>
-          <TabsTrigger value="assets">资料与版本</TabsTrigger>
+        <TabsList className="h-11 w-full justify-start gap-1 overflow-x-auto rounded-full bg-muted/30 p-1">
+          <TabsTrigger value="structure" className="rounded-full px-5">{uiI18n.t("handbookEditing", {ns: "worlds"})}</TabsTrigger>
+          <TabsTrigger value="overview" className="rounded-full px-5">{uiI18n.t("readingAndGraphs", {ns: "worlds"})}</TabsTrigger>
+          <TabsTrigger value="layers" className="rounded-full px-5">{uiI18n.t("aiLayers", {ns: "worlds"})}</TabsTrigger>
+          <TabsTrigger value="deepening" className="rounded-full px-5">{uiI18n.t("completeSettings", {ns: "worlds"})}</TabsTrigger>
+          <TabsTrigger value="consistency" className="rounded-full px-5">{uiI18n.t("consistency", {ns: "worlds"})}</TabsTrigger>
+          <TabsTrigger value="assets" className="rounded-full px-5">{uiI18n.t("materialAndVersions", {ns: "worlds"})}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="overview">
           <WorldOverviewTab
             summary={overviewQuery.data?.data?.summary}
             sections={overviewQuery.data?.data?.sections ?? []}
-            structure={structureQuery.data?.data?.structure}
+            structure={handbookDraft?.structure ?? structureQuery.data?.data?.structure}
             visualization={visualizationQuery.data?.data}
             onOpenStructure={() => setActiveTab("structure")}
             onOpenLayers={() => setActiveTab("layers")}
@@ -353,11 +395,17 @@ export default function WorldWorkspace() {
           {!advancedStructureOpen ? (
             <WorldHandbookEditor
               initialPayload={structureQuery.data?.data}
+              draft={handbookDraft}
+              setDraft={setHandbookDraft}
               savePending={saveStructureMutation.isPending}
               backfillPending={backfillStructureMutation.isPending}
               generatePending={generateStructureMutation.isPending}
               onSave={async (structure, bindingSupport) => {
-                await saveStructureMutation.mutateAsync({ structure, bindingSupport });
+                const response = await saveStructureMutation.mutateAsync({ structure, bindingSupport });
+                if (response.data) queryClient.setQueryData<typeof structureQuery.data>(queryKeys.worlds.structure(id), {
+                  ...response, data: { worldId: id, hasStructuredData: true, structure: response.data.structure, bindingSupport: response.data.bindingSupport },
+                });
+                setHandbookDraft(current => current?.structure === structure && current.bindingSupport === bindingSupport ? null : current);
                 await invalidateWorld();
               }}
               onBackfill={async () => {
@@ -386,16 +434,12 @@ export default function WorldWorkspace() {
             />
           ) : (
             <>
-              <Card>
+              <Card className="rounded-3xl border-border/35 shadow-none">
                 <CardHeader className="flex flex-row items-center justify-between gap-3">
-                  <CardTitle>高级字段维护</CardTitle>
-                  <Button variant="outline" size="sm" onClick={() => setAdvancedStructureOpen(false)}>
-                    返回整理手册
-                  </Button>
+                  <CardTitle className="text-lg">{uiI18n.t("advancedFields", {ns: "worlds"})}</CardTitle>
+                  <Button variant="ghost" size="sm" className="rounded-full" onClick={() => setAdvancedStructureOpen(false)}>{uiI18n.t("backToHandbookEditing", {ns: "worlds"})}</Button>
                 </CardHeader>
-                <CardContent className="text-sm text-muted-foreground">
-                  这里用于处理势力关系、地点控制权、结构导入等细节。普通整理优先回到世界手册。
-                </CardContent>
+                <CardContent className="text-sm text-muted-foreground">{uiI18n.t("manageOrganizationRelationshipsLocationControlAndStructureImportsHere", {ns: "worlds"})}</CardContent>
               </Card>
               {id ? (
                 <WorldAxiomsCard
@@ -489,7 +533,7 @@ export default function WorldWorkspace() {
             generatePending={deepeningQuestionMutation.isPending}
             submitPending={deepeningAnswerMutation.isPending}
             onGenerate={() => deepeningQuestionMutation.mutate()}
-            onSubmit={() => deepeningAnswerMutation.mutate()}
+            onSubmit={() => deepeningAnswerMutation.mutate(collectWorldAnswerDrafts(visibleDeepeningQuestions, answerDrafts))}
           />
         </TabsContent>
 

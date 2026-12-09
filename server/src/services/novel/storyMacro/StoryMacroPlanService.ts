@@ -53,6 +53,7 @@ interface LLMOptions {
   provider?: LLMProvider;
   model?: string;
   temperature?: number;
+  workflowTaskId?: string;
 }
 
 export class StoryMacroPlanService {
@@ -179,6 +180,7 @@ export class StoryMacroPlanService {
   }
 
   private async invokeDecompositionModel(
+    novelId: string,
     storyInput: string,
     projectContext: string,
     options: LLMOptions,
@@ -194,9 +196,14 @@ export class StoryMacroPlanService {
         projectContext,
       }),
       options: {
+        novelId,
         provider: options.provider,
         model: options.model,
         temperature: options.temperature ?? 0.3,
+        taskId: options.workflowTaskId,
+        stage: "story_macro",
+        itemKey: "story_macro",
+        entrypoint: "auto_director",
       },
     });
     return {
@@ -210,6 +217,7 @@ export class StoryMacroPlanService {
   }
 
   private async invokeSingleFieldRegeneration(
+    novelId: string,
     field: StoryMacroField,
     storyInput: string,
     plan: StoryMacroEditablePlan,
@@ -240,6 +248,7 @@ export class StoryMacroPlanService {
           .map(([key]) => key),
       }),
       options: {
+        novelId,
         provider: options.provider,
         model: options.model,
         temperature: options.temperature ?? 0.3,
@@ -285,6 +294,7 @@ export class StoryMacroPlanService {
       worldContext,
     );
     const generated = await this.invokeDecompositionModel(
+      novelId,
       normalizedInput,
       projectContext,
       options,
@@ -318,6 +328,7 @@ export class StoryMacroPlanService {
     const worldContext = await this.getWorldProjectContext(novelId, plan.storyInput ?? undefined, options);
     const editablePlan = toEditablePlan(plan);
     const nextFieldValue = await this.invokeSingleFieldRegeneration(
+      novelId,
       field,
       plan.storyInput,
       editablePlan,

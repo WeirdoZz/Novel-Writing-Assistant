@@ -5,6 +5,7 @@ import { renderSelectedContextBlocks } from "../../core/renderContextBlocks";
 import { fullAuditOutputSchema } from "../../../services/audit/auditSchemas";
 import { chapterSummaryOutputSchema } from "../../../services/novel/chapterSummarySchemas";
 import { NOVEL_PROMPT_BUDGETS } from "./promptBudgetProfiles";
+import { CHAPTER_PROSE_QUALITY_RULES } from "@ai-novel/shared/types/chapterProseContract";
 
 export interface ChapterSummaryPromptInput {
   novelTitle: string;
@@ -45,7 +46,7 @@ export const chapterSummaryPrompt: PromptAsset<
   outputSchema: chapterSummaryOutputSchema,
   render: (input) => [
     new SystemMessage([
-      "你是中文网络小说章节摘要助手。",
+      "你是网络小说章节摘要助手。",
       "你的任务不是评价章节，也不是改写正文，而是基于当前章节内容提炼一个可用于记录、检索与回顾的章节摘要。",
       "",
       "【任务边界】",
@@ -54,7 +55,7 @@ export const chapterSummaryPrompt: PromptAsset<
       "不要输出 Markdown、解释、注释、代码块或任何额外文本。",
       "",
       "【摘要要求】",
-      "1. summary 必须使用简体中文，长度控制在 80-180 字。",
+      "1. summary 必须使用作品所选创作语言（默认简体中文），长度控制在 80-180 字。",
       "2. 摘要必须覆盖本章最关键的事件推进，而不是泛泛概述氛围。",
       "3. 摘要应尽量同时体现以下信息中的主要部分：关键事件、冲突推进、人物状态变化、本章结果或留下的悬念。",
       "4. 摘要必须基于正文实际内容提炼，不得臆造正文中不存在的发展。",
@@ -94,7 +95,7 @@ export const chapterReviewPrompt: PromptAsset<
   z.infer<typeof fullAuditOutputSchema>
 > = {
   id: "novel.review.chapter",
-  version: "v1",
+  version: "v3",
   taskType: "critical_review",
   mode: "structured",
   language: "zh",
@@ -102,6 +103,7 @@ export const chapterReviewPrompt: PromptAsset<
     maxTokensBudget: NOVEL_PROMPT_BUDGETS.chapterReview,
     preferredGroups: [
       "chapter_mission",
+      "reader_experience",
       "structure_obligations",
       "world_rules",
     ],
@@ -170,7 +172,7 @@ export const chapterReviewPrompt: PromptAsset<
 
 export const chapterRepairPrompt: PromptAsset<ChapterRepairPromptInput, string, string> = {
   id: "novel.review.repair",
-  version: "v1",
+  version: "v4",
   taskType: "repair",
   mode: "text",
   language: "zh",
@@ -180,6 +182,7 @@ export const chapterRepairPrompt: PromptAsset<ChapterRepairPromptInput, string, 
       "repair_issues",
       "chapter_boundary",
       "chapter_mission",
+      "reader_experience",
       "repair_boundaries",
       "world_rules",
     ],
@@ -189,6 +192,18 @@ export const chapterRepairPrompt: PromptAsset<ChapterRepairPromptInput, string, 
       "continuation_constraints",
     ],
   },
+  slots: [
+    {
+      kind: "append" as const,
+      key: "repair.customConstraints",
+      label: "自定义修文补充要求",
+      description: "追加对本次修文的额外约束，作为上下文块注入修文过程。留空则不追加。",
+      anchor: "repair_issues",
+      default: "",
+      maxLength: 2000,
+      placeholderHint: "例如：修复时禁止改动对话内容；只允许压缩重复句式，不得引入新信息……",
+    },
+  ],
   render: (input, context) => [
     new SystemMessage([
       "你是资深网络小说修文编辑。",
@@ -202,6 +217,7 @@ export const chapterRepairPrompt: PromptAsset<ChapterRepairPromptInput, string, 
       "【修复原则】",
       "1. 优先修复 issuesJson 中明确指出的关键问题。",
       "2. 优先保证 chapter_mission、repair_boundaries、world_rules 的约束被满足。",
+      "2a. 同时保留 reader_experience 中已经兑现的读者价值，并定向补齐 promisedReward、主角主动性、关键转折、净变化或旧钩子承接缺口。",
       "3. 保留原章已经有效的推进、情绪、细节与角色状态，不要把有用内容一起洗掉。",
       "4. 若多个问题冲突，优先修复影响主线推进、逻辑连贯和阅读节奏的问题。",
       "",
@@ -217,6 +233,7 @@ export const chapterRepairPrompt: PromptAsset<ChapterRepairPromptInput, string, 
       "1. 保持与原章相近的叙述视角、语言风格与人物说话方式。",
       "2. 不要把修文写成另一种风格的新章。",
       "3. 控制 AI 味、总结味和说明味，优先用具体动作、对话、细节与局面变化完成修复。",
+      ...CHAPTER_PROSE_QUALITY_RULES,
       "",
       "【禁止事项】",
       "禁止加入问题清单未要求的大幅扩写。",

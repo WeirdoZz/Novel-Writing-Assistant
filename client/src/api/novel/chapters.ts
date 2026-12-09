@@ -6,6 +6,8 @@ import type {
 import type {
   ChapterEditorAiRevisionRequest,
   ChapterEditorAiRevisionResponse,
+  ChapterEditorCursorContinuationRequest,
+  ChapterEditorCursorContinuationResponse,
   Chapter,
   ChapterEditorWorkspaceResponse,
   ChapterEditorRewritePreviewRequest,
@@ -49,6 +51,8 @@ export async function updateNovelChapter(
   id: string,
   chapterId: string,
   payload: Partial<{
+    expectedUpdatedAt: string;
+    expectedContent: string | null;
     title: string;
     order: number;
     content: string;
@@ -74,6 +78,15 @@ export async function updateNovelChapter(
 
 export async function deleteNovelChapter(id: string, chapterId: string) {
   const { data } = await apiClient.delete<ApiResponse<null>>(`/novels/${id}/chapters/${chapterId}`);
+  return data;
+}
+
+export async function setNovelChapterProvenance(
+  id: string,
+  chapterId: string,
+  payload: { locked: boolean; expectedUpdatedAt?: string },
+) {
+  const { data } = await apiClient.patch<ApiResponse<Chapter>>(`/novels/${id}/chapters/${chapterId}/provenance`, payload);
   return data;
 }
 
@@ -123,6 +136,26 @@ export async function previewChapterAiRevision(
   return data;
 }
 
+export async function previewChapterCursorContinuation(
+  novelId: string,
+  chapterId: string,
+  payload: ChapterEditorCursorContinuationRequest,
+) {
+  const { data } = await apiClient.post<ApiResponse<ChapterEditorCursorContinuationResponse>>(
+    `/novels/${novelId}/chapters/${chapterId}/editor/continue-preview`,
+    payload,
+  );
+  return data;
+}
+
+export async function resolveChapterAuditIssue(novelId: string, issueId: string) {
+  const { data } = await apiClient.post<ApiResponse<unknown>>(
+    `/novels/${novelId}/audit-issues/${issueId}/resolve`,
+    {},
+  );
+  return data;
+}
+
 export async function generateChapterExecutionContract(
   novelId: string,
   chapterId: string,
@@ -136,5 +169,30 @@ export async function generateChapterExecutionContract(
     `/novels/${novelId}/chapters/${chapterId}/execution-contract`,
     payload,
   );
+  return data;
+}
+
+export async function getNovelHumanStyleFeedback(novelId: string) {
+  const { data } = await apiClient.get<
+    ApiResponse<import("@ai-novel/shared/types/styleEngine").NovelHumanStyleFeedbackSummary>
+  >(`/novels/${novelId}/human-style-feedback`);
+  return data;
+}
+
+export async function recordNovelHumanStyleFeedback(
+  novelId: string,
+  chapterId: string,
+  payload: import("@ai-novel/shared/types/styleEngine").NovelHumanStyleFeedbackRequest,
+) {
+  const { data } = await apiClient.post<
+    ApiResponse<import("@ai-novel/shared/types/styleEngine").NovelHumanStyleFeedbackResponse>
+  >(`/novels/${novelId}/chapters/${chapterId}/human-style-feedback`, payload);
+  return data;
+}
+
+export async function removeNovelHumanStyleFeedback(novelId: string, aiPattern: string) {
+  const { data } = await apiClient.delete<
+    ApiResponse<import("@ai-novel/shared/types/styleEngine").NovelHumanStyleFeedbackSummary>
+  >(`/novels/${novelId}/human-style-feedback`, { data: { aiPattern } });
   return data;
 }

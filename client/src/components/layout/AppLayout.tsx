@@ -1,12 +1,12 @@
-import { Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { matchPath, Outlet, useLocation } from "react-router-dom";
 import AppRouteFallback from "./AppRouteFallback";
-import DesktopModelSetupGate from "./DesktopModelSetupGate";
 import LLMSelectionBootstrap from "./LLMSelectionBootstrap";
 import Navbar from "./Navbar";
 import NovelWorkspaceRail from "./NovelWorkspaceRail";
 import Sidebar from "./Sidebar";
-import MobileSiteShell from "./mobile/MobileSiteShell";
+
+import AutoDirectorPauseNotificationWatcher from "@/components/autoDirector/AutoDirectorPauseNotificationWatcher";
 import { TaskRecoveryProvider } from "./TaskRecoveryContext";
 import TaskRecoveryDialog from "./TaskRecoveryDialog";
 import { useIsMobileViewport } from "./mobile/useIsMobileViewport";
@@ -14,17 +14,33 @@ import {
   AUTO_DIRECTOR_MOBILE_CLASSES,
   shouldUseAutoDirectorMobileFullWidthContent,
 } from "@/mobile/autoDirector";
+import { CreationSetupProvider } from "@/components/onboarding/CreationSetupContext";
+import { useDemoSession } from "./demo/DemoRuntime";
+
+const MobileTerminal = lazy(() => import("@/mobile/terminal").then(module => ({ default: module.MobileTerminal })));
 
 const SIDEBAR_COLLAPSED_STORAGE_KEY = "ai-novel.sidebar.collapsed";
 const WORKSPACE_RAIL_COLLAPSED_STORAGE_KEY = "ai-novel.workspace-rail.collapsed";
-const DEFAULT_APP_MAIN_CLASS_NAME = "h-[calc(100vh-4rem)] min-w-0 flex-1 overflow-y-auto p-6";
+const DEFAULT_APP_MAIN_CLASS_NAME = "flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto p-6";
+const DIRECTOR_APP_MAIN_CLASS_NAME = "h-full min-h-0 min-w-0 flex-1 overflow-hidden p-6";
 
 export default function AppLayout() {
+  const demoSession = useDemoSession();
   const location = useLocation();
+  const isManuscriptWorkspace = Boolean(matchPath("/novels/:id/revision", location.pathname) || location.pathname === "/novels/import-manuscript");
+  const isDirectorNovel = Boolean(matchPath("/lab/director/:novelId", location.pathname));
+  const isDirectorWorkbench = Boolean(
+    isDirectorNovel
+    || matchPath("/novels/:id/ai-usage", location.pathname),
+  );
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [isWorkspaceRailCollapsed, setIsWorkspaceRailCollapsed] = useState(false);
   const [workspaceNavMode, setWorkspaceNavMode] = useState<"workspace" | "project">("project");
   const isMobileViewport = useIsMobileViewport();
+  const isNovelPreview = Boolean(matchPath("/novels/:id/preview", location.pathname));
+  // The chapter editor is a focused writing surface: the workspace rail
+  // (novel nav + director progress) stays hidden while it is open.
+  const isChapterEditor = Boolean(matchPath("/novels/:id/chapters/:chapterId", location.pathname));
 
   const workspaceRoute = useMemo(() => {
     const editMatch = matchPath("/novels/:id/edit", location.pathname);
@@ -45,8 +61,8 @@ export default function AppLayout() {
   }, [location.pathname]);
 
   const isNovelWorkspace = Boolean(workspaceRoute?.novelId);
-  const useMobileNovelWorkspaceLayout = isMobileViewport && isNovelWorkspace;
-  const useMobileSiteLayout = isMobileViewport && !isNovelWorkspace;
+
+
   const useMobileFullWidthContent = useMemo(
     () => shouldUseAutoDirectorMobileFullWidthContent(location.pathname),
     [location.pathname],
@@ -71,46 +87,44 @@ export default function AppLayout() {
     setWorkspaceNavMode(isNovelWorkspace ? "workspace" : "project");
   }, [isNovelWorkspace, location.pathname]);
 
-  if (useMobileNovelWorkspaceLayout) {
-    return (
-      <TaskRecoveryProvider>
-        <div className="min-h-screen bg-background">
-          <LLMSelectionBootstrap />
-          <DesktopModelSetupGate />
-          <Suspense fallback={<AppRouteFallback />}>
-            <Outlet />
-          </Suspense>
-          <TaskRecoveryDialog />
-        </div>
-      </TaskRecoveryProvider>
-    );
+  if (isMobileViewport) {
+    return <TaskRecoveryProvider>
+      <AutoDirectorPauseNotificationWatcher />
+      <Suspense fallback={<AppRouteFallback />}><MobileTerminal /></Suspense>
+      <TaskRecoveryDialog />
+    </TaskRecoveryProvider>;
   }
 
-  if (useMobileSiteLayout) {
+  if (isNovelPreview) {
     return (
-      <TaskRecoveryProvider>
-        <MobileSiteShell>
-          <LLMSelectionBootstrap />
-          <DesktopModelSetupGate />
-          <Suspense fallback={<AppRouteFallback />}>
-            <Outlet />
-          </Suspense>
-          <TaskRecoveryDialog />
-        </MobileSiteShell>
-      </TaskRecoveryProvider>
+      <CreationSetupProvider>
+        <TaskRecoveryProvider>
+          <div className={demoSession ? "h-full overflow-hidden bg-background text-foreground" : "h-[100dvh] overflow-hidden bg-background text-foreground"}>
+            <AutoDirectorPauseNotificationWatcher />
+            <LLMSelectionBootstrap />
+            <Suspense fallback={<AppRouteFallback />}>
+              <Outlet />
+            </Suspense>
+            <TaskRecoveryDialog />
+          </div>
+        </TaskRecoveryProvider>
+      </CreationSetupProvider>
     );
   }
 
   return (
+    <CreationSetupProvider>
     <TaskRecoveryProvider>
-      <div className="min-h-screen bg-background">
+      <div className={demoSession ? "flex h-full flex-col overflow-hidden bg-background" : "flex h-[100dvh] flex-col overflow-hidden bg-background"}>
+        <AutoDirectorPauseNotificationWatcher />
         <LLMSelectionBootstrap />
         <Navbar
+          showGlobalMenu={isDirectorWorkbench}
           workspaceNavMode={isNovelWorkspace ? workspaceNavMode : undefined}
           onWorkspaceNavModeChange={isNovelWorkspace ? setWorkspaceNavMode : undefined}
         />
-        <div className="flex min-h-[calc(100vh-4rem)]">
-          <div className={useMobileFullWidthContent ? "hidden md:block" : "shrink-0"}>
+        <div className="flex min-h-0 flex-1">
+          {!isDirectorWorkbench && !isChapterEditor && !isManuscriptWorkspace ? <div className={useMobileFullWidthContent ? "hidden md:block" : "shrink-0"}>
             {isNovelWorkspace && workspaceNavMode === "workspace" && workspaceRoute ? (
               <NovelWorkspaceRail
                 novelId={workspaceRoute.novelId}
@@ -125,16 +139,23 @@ export default function AppLayout() {
                 onToggle={() => setIsSidebarCollapsed((current) => !current)}
               />
             )}
-          </div>
-          <main className={useMobileFullWidthContent ? AUTO_DIRECTOR_MOBILE_CLASSES.appMain : DEFAULT_APP_MAIN_CLASS_NAME}>
-            <DesktopModelSetupGate />
-            <Suspense fallback={<AppRouteFallback />}>
-              <Outlet />
-            </Suspense>
+          </div> : null}
+          <main className={(isDirectorNovel || isManuscriptWorkspace) ? DIRECTOR_APP_MAIN_CLASS_NAME : useMobileFullWidthContent ? AUTO_DIRECTOR_MOBILE_CLASSES.appMain : DEFAULT_APP_MAIN_CLASS_NAME}>
+            <div
+              key={location.pathname}
+              className={(isDirectorNovel || isManuscriptWorkspace)
+                ? "app-page-enter h-full min-h-0 min-w-0 flex-1"
+                : "app-page-enter flex min-h-full min-w-0 flex-1 flex-col"}
+            >
+              <Suspense fallback={<AppRouteFallback />}>
+                <Outlet />
+              </Suspense>
+            </div>
           </main>
         </div>
         <TaskRecoveryDialog />
       </div>
     </TaskRecoveryProvider>
+    </CreationSetupProvider>
   );
 }

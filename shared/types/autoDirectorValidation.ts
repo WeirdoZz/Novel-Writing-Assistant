@@ -1,12 +1,12 @@
 import type {
   AutoDirectorMutationActionCode,
-} from "./autoDirectorFollowUp";
+} from "./autoDirectorFollowUp.js";
 import type {
   DirectorTakeoverEntryStep,
   DirectorTakeoverRequest,
-} from "./novelDirector";
-import type { NovelWorkflowCheckpoint } from "./novelWorkflow";
-import type { TaskStatus } from "./task";
+} from "./novelDirector.js";
+import type { NovelWorkflowCheckpoint } from "./novelWorkflow.js";
+import type { TaskStatus } from "./task.js";
 
 export type AutoDirectorValidationSource =
   | "takeover"
@@ -17,7 +17,8 @@ export type AutoDirectorValidationSource =
   | "channel_callback"
   | "web"
   | "dingtalk"
-  | "wecom";
+  | "wecom"
+  | "feishu";
 
 export type AutoDirectorAffectedScope =
   | {
@@ -93,7 +94,7 @@ export interface AutoDirectorActionValidationTaskSnapshot {
   checkpointType?: NovelWorkflowCheckpoint | string | null;
   pendingManualRecovery?: boolean | null;
   novelId?: string | null;
-  seedPayload?: {
+  directorTaskData?: {
     autoExecution?: {
       enabled?: boolean;
       scopeLabel?: string | null;
@@ -132,9 +133,10 @@ export interface AutoDirectorFollowUpSectionInput {
 export const AUTO_DIRECTOR_TAKEOVER_ENTRY_ORDER: Record<DirectorTakeoverEntryStep, number> = {
   basic: 1,
   story_macro: 2,
-  character: 3,
-  outline: 4,
-  structured: 5,
-  chapter: 6,
-  pipeline: 7,
+  world: 3,
+  character: 4,
+  outline: 5,
+  structured: 6,
+  chapter: 7,
+  pipeline: 8,
 };

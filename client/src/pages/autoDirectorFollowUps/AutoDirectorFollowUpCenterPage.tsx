@@ -1,3 +1,6 @@
+import { presentDirectorLabel } from "@/lib/directorPresentation";
+import UiText from "@/components/i18n/LocalizedText";
+import { localizeMessage, presentUiFeedback, i18n as uiI18n, useTranslation as useUiTranslation, toUiText as uiTextValue } from "@/i18n";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
@@ -26,14 +29,24 @@ import {
   revalidateAutoDirectorFollowUpDetail,
 } from "@/api/autoDirectorFollowUps";
 import { queryKeys } from "@/api/queryKeys";
+import { getCurrentDirectorTask } from "@/api/novelDirector";
+import { stripLegacyTaskUrlParams } from "@/lib/legacyTaskUrlParams";
+import { getTaskSourceHref } from "@/lib/novelRoutes";
 import { AutoDirectorFollowUpBatchBar } from "./components/AutoDirectorFollowUpBatchBar";
 import { AutoDirectorFollowUpDetailPanel } from "./components/AutoDirectorFollowUpDetail";
 import { AutoDirectorFollowUpListPanel } from "./components/AutoDirectorFollowUpList";
 import { AutoDirectorFollowUpOverviewCards } from "./components/AutoDirectorFollowUpOverview";
-import { reconcileSelectedTaskIds } from "./selectionState";
+import { reconcileSelectedTaskIds, resolveFollowUpSelectedTaskId, type FollowUpTaskOverride } from "./selectionState";
+import { followUpText, resolveFollowUpOverviewPresentation } from "./followUpPresentation";
 import { toast } from "@/components/ui/toast";
+import { Button } from "@/components/ui/button";
+import {
+  WorkspaceHeader,
+  WorkspaceNextAction,
+} from "@/components/workspace";
 import { resolveInternalNavigationTarget } from "@/lib/internalNavigation";
 import { AUTO_DIRECTOR_MOBILE_CLASSES } from "@/mobile/autoDirector";
+import { Activity, RefreshCw, ShieldAlert } from "lucide-react";
 
 const TASK_STATUSES: readonly TaskStatus[] = [
   "queued",
@@ -92,12 +105,7 @@ function shouldConfirmAction(action: AutoDirectorAction): boolean {
   if (!action.requiresConfirm) {
     return false;
   }
-  return window.confirm(`确认执行“${action.label}”？`);
-}
-
-function formatActionFeedbackMessage(message: string, fallback: string): string {
-  const trimmed = message.trim();
-  return trimmed || fallback;
+  return window.confirm(followUpText("confirmAction", { label: presentDirectorLabel(action) }));
 }
 
 function parseEnumParam<T extends string>(value: string | null, candidates: readonly T[]): T | "" {
@@ -109,12 +117,19 @@ function parseEnumParam<T extends string>(value: string | null, candidates: read
 }
 
 export default function AutoDirectorFollowUpCenterPage() {
+  useUiTranslation("autoDirectorFollowUps");
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const [selectedDirectorTaskIds, setSelectedDirectorTaskIds] = useState<string[]>([]);
 
-  const selectedDirectorTaskId = searchParams.get("directorTaskId")?.trim() || searchParams.get("taskId")?.trim() || "";
+  const selectedNovelId = searchParams.get("novelId")?.trim() || "";
+  const currentDirectorQuery = useQuery({
+    queryKey: ["novels", "director-current", selectedNovelId],
+    queryFn: () => getCurrentDirectorTask(selectedNovelId),
+    enabled: Boolean(selectedNovelId),
+    retry: false,
+  });
   const section = parseEnumParam(searchParams.get("section"), AUTO_DIRECTOR_FOLLOW_UP_SECTIONS);
   const reason = parseEnumParam(searchParams.get("reason"), AUTO_DIRECTOR_FOLLOW_UP_REASONS);
   const status = parseEnumParam(searchParams.get("status"), TASK_STATUSES);
@@ -131,6 +146,8 @@ export default function AutoDirectorFollowUpCenterPage() {
     page,
     pageSize,
   });
+  const selectionContextKey = JSON.stringify([selectedNovelId, paramsKey]);
+  const [selectedTaskOverride, setSelectedTaskOverride] = useState<FollowUpTaskOverride | null>(null);
 
   const overviewQuery = useQuery({
     queryKey: queryKeys.autoDirectorFollowUps.overview,
@@ -159,6 +176,12 @@ export default function AutoDirectorFollowUpCenterPage() {
   });
 
   const items = listQuery.data?.data?.items ?? [];
+  const selectedDirectorTaskId = resolveFollowUpSelectedTaskId({
+    override: selectedTaskOverride,
+    contextKey: selectionContextKey,
+    items,
+    fallbackTaskId: selectedNovelId ? currentDirectorQuery.data?.data?.id ?? "" : items[0]?.directorTaskId ?? "",
+  });
 
   const detailQuery = useQuery({
     queryKey: queryKeys.autoDirectorFollowUps.detail(selectedDirectorTaskId || "none"),
@@ -168,37 +191,28 @@ export default function AutoDirectorFollowUpCenterPage() {
   });
 
   useEffect(() => {
-    const legacyTaskId = searchParams.get("taskId")?.trim() || "";
-    if (legacyTaskId) {
-      setSearchParams((prev) => {
-        const next = new URLSearchParams(prev);
-        next.set("directorTaskId", selectedDirectorTaskId || legacyTaskId);
-        next.delete("taskId");
-        return next;
-      }, { replace: true });
-      return;
+    const cleaned = stripLegacyTaskUrlParams(searchParams);
+    if (cleaned.toString() !== searchParams.toString()) {
+      setSearchParams(cleaned, { replace: true });
     }
-    if (selectedDirectorTaskId) {
-      const exists = items.some((item) => item.directorTaskId === selectedDirectorTaskId);
-      if (exists || items.length === 0) {
-        return;
-      }
-    }
-    if (items.length === 0) {
-      return;
-    }
-    const fallback = items[0];
-    setSearchParams((prev) => {
-      const next = new URLSearchParams(prev);
-      next.set("directorTaskId", fallback.directorTaskId);
-      next.delete("taskId");
-      return next;
-    }, { replace: true });
-  }, [items, searchParams, selectedDirectorTaskId, setSearchParams]);
+  }, [searchParams, setSearchParams]);
 
   useEffect(() => {
     setSelectedDirectorTaskIds((current) => reconcileSelectedTaskIds(current, items));
   }, [items]);
+
+  useEffect(() => {
+    setSelectedTaskOverride((current) => current?.contextKey === selectionContextKey ? current : null);
+  }, [selectionContextKey]);
+
+  useEffect(() => {
+    if (!listQuery.isSuccess) {
+      return;
+    }
+    setSelectedTaskOverride((current) => current?.contextKey === selectionContextKey
+      && !items.some((item) => item.directorTaskId === current.taskId)
+      ? null : current);
+  }, [items, listQuery.isSuccess, selectionContextKey]);
 
   const selectedItems = useMemo(
     () => items.filter((item) => selectedDirectorTaskIds.includes(item.directorTaskId)),
@@ -229,6 +243,7 @@ export default function AutoDirectorFollowUpCenterPage() {
       queryClient.invalidateQueries({ queryKey: queryKeys.autoDirectorFollowUps.overview }),
       queryClient.invalidateQueries({ queryKey: queryKeys.autoDirectorFollowUps.list(paramsKey) }),
       queryClient.invalidateQueries({ queryKey: queryKeys.tasks.overview }),
+      queryClient.invalidateQueries({ queryKey: ["novels", "director-current", selectedNovelId] }),
       queryClient.invalidateQueries({ queryKey: ["auto-director-follow-ups"] }),
     ]);
     if (selectedDirectorTaskId) {
@@ -246,22 +261,22 @@ export default function AutoDirectorFollowUpCenterPage() {
     }),
     onSuccess: async (response) => {
       await invalidateFollowUps();
-      toast.success(formatActionFeedbackMessage(response.message ?? "", "操作已提交"));
+      toast.success(localizeMessage(response.uiMessage, response.message?.trim() || followUpText("submitted")));
     },
   });
 
   const batchMutation = useMutation({
     mutationFn: (input: {
       actionCode: Extract<AutoDirectorMutationActionCode, "continue_auto_execution" | "retry_with_task_model">;
-      taskIds: string[];
+      directorTaskIds: string[];
     }) => executeAutoDirectorFollowUpBatchAction({
       actionCode: input.actionCode,
-      taskIds: input.taskIds,
+      taskIds: input.directorTaskIds,
       batchRequestKey: buildBatchRequestKey(input.actionCode),
     }),
     onSuccess: async (response) => {
       await invalidateFollowUps();
-      toast.success(formatActionFeedbackMessage(response.message ?? "", "批量操作已提交"));
+      toast.success(localizeMessage(response.uiMessage, response.message?.trim() || followUpText("batchSubmitted")));
       setSelectedDirectorTaskIds([]);
     },
   });
@@ -273,26 +288,21 @@ export default function AutoDirectorFollowUpCenterPage() {
         queryKeys.autoDirectorFollowUps.detail(directorTaskId),
         response,
       );
-      toast.success("校验结果已刷新。");
+      toast.success(followUpText("validated"));
     },
   });
 
   const handleSelectTask = (directorTaskId: string) => {
-    setSearchParams((prev) => {
-      const next = new URLSearchParams(prev);
-      next.set("directorTaskId", directorTaskId);
-      next.delete("taskId");
-      return next;
-    });
+    setSelectedTaskOverride({ taskId: directorTaskId, contextKey: selectionContextKey });
   };
 
   const handleSectionChange = (nextSection: AutoDirectorFollowUpSection | "") => {
+    setSelectedTaskOverride(null);
     setSearchParams((prev) => {
-      const next = new URLSearchParams(prev);
+      const next = stripLegacyTaskUrlParams(prev);
       if (!nextSection) {
         next.delete("section");
-        next.delete("directorTaskId");
-        next.delete("taskId");
+        next.delete("novelId");
         next.delete("supportsBatch");
         next.set("page", "1");
         return next;
@@ -302,8 +312,7 @@ export default function AutoDirectorFollowUpCenterPage() {
       } else {
         next.set("section", nextSection);
       }
-      next.delete("directorTaskId");
-      next.delete("taskId");
+      next.delete("novelId");
       next.delete("supportsBatch");
       next.set("page", "1");
       return next;
@@ -337,7 +346,7 @@ export default function AutoDirectorFollowUpCenterPage() {
     if (action.kind === "navigation") {
       const internalTarget = resolveInternalNavigationTarget(action.targetUrl);
       if (internalTarget) {
-        navigate(internalTarget);
+        navigate(getTaskSourceHref(internalTarget));
         return;
       }
       const externalTarget = action.targetUrl?.trim();
@@ -362,7 +371,7 @@ export default function AutoDirectorFollowUpCenterPage() {
     }
     await batchMutation.mutateAsync({
       actionCode: batchActionCode,
-      taskIds: selectedItems.map((item) => item.directorTaskId),
+      directorTaskIds: selectedItems.map((item) => item.directorTaskId),
     });
   };
 
@@ -383,10 +392,89 @@ export default function AutoDirectorFollowUpCenterPage() {
     });
   };
 
+  const overview = overviewQuery.data?.data ?? null;
+  const {
+    criticalCount,
+    pendingActionCount,
+    progressCount,
+    replanCount,
+    recommendedSection,
+  } = resolveFollowUpOverviewPresentation(overview);
+  const overviewErrorMessage = overviewQuery.error instanceof Error
+    ? presentUiFeedback(overviewQuery.error)
+    : overviewQuery.isError ? followUpText("overviewError") : null;
+  const listErrorMessage = listQuery.error instanceof Error
+    ? presentUiFeedback(listQuery.error)
+    : listQuery.isError ? followUpText("listError") : null;
+  const detailErrorMessage = detailQuery.error instanceof Error
+    ? presentUiFeedback(detailQuery.error)
+    : detailQuery.isError ? followUpText("detailError") : null;
+
   return (
     <div className={AUTO_DIRECTOR_MOBILE_CLASSES.followUpPageRoot}>
+      <WorkspaceHeader
+        icon={ShieldAlert}
+        context={followUpText("director")}
+        title={uiI18n.t("directorFollowUpCenter", {ns: "autoDirectorFollowUps"})}
+        description={uiI18n.t("followUpCenterDescription", {ns: "autoDirectorFollowUps"})}
+        meta={(
+          <>
+            <span><UiText namespace="autoDirectorFollowUps" messageKey="blockedCount" values={{criticalCount: (criticalCount)}} /></span>
+            <span><UiText namespace="autoDirectorFollowUps" messageKey="pendingActionCount" values={{pendingActionCount: (pendingActionCount)}} /></span>
+            <span><UiText namespace="autoDirectorFollowUps" messageKey="autoProgressCount" values={{progressCount: (progressCount)}} /></span>
+          </>
+        )}
+        actions={(
+          <Button
+            type="button"
+            variant="outline"
+            disabled={overviewQuery.isFetching || listQuery.isFetching}
+            onClick={() => void Promise.all([overviewQuery.refetch(), listQuery.refetch()])}
+          >
+            <RefreshCw className={overviewQuery.isFetching || listQuery.isFetching ? "h-4 w-4 animate-spin" : "h-4 w-4"} aria-hidden="true" />
+            {uiI18n.t("refreshFollowUps", {ns: "autoDirectorFollowUps"})}</Button>
+        )}
+      />
+
+      {overviewQuery.isLoading ? (
+        <WorkspaceNextAction
+          icon={Activity}
+          tone="info"
+          title={uiI18n.t("loadingDirectorFollowUps", {ns: "autoDirectorFollowUps"})}
+          description={uiI18n.t("loadingFollowUpsDescription", {ns: "autoDirectorFollowUps"})}
+        />
+      ) : overviewErrorMessage ? (
+        <WorkspaceNextAction
+          icon={RefreshCw}
+          tone="danger"
+          title={uiI18n.t("reloadDirectorFollowUps", {ns: "autoDirectorFollowUps"})}
+          description={overviewErrorMessage}
+          consequence={followUpText("reloadHint")}
+          action={<Button size="sm" variant="outline" onClick={() => void overviewQuery.refetch()}>{uiI18n.t("reload", {ns: "autoDirectorFollowUps"})}</Button>}
+        />
+      ) : (
+        <WorkspaceNextAction
+          icon={criticalCount > 0 ? ShieldAlert : Activity}
+          tone={criticalCount > 0 ? "danger" : pendingActionCount > 0 ? "info" : progressCount > 0 ? "info" : "success"}
+          title={replanCount > 0 ? uiI18n.t("handleReplanFirst", {ns: "autoDirectorFollowUps"}) : criticalCount > 0 ? uiI18n.t("handleBlockedFirst", {ns: "autoDirectorFollowUps"}) : pendingActionCount > 0 ? uiI18n.t("confirmPendingNodes", {ns: "autoDirectorFollowUps"}) : progressCount > 0 ? uiI18n.t("directorInProgress", {ns: "autoDirectorFollowUps"}) : uiI18n.t("noFollowUpsNeeded", {ns: "autoDirectorFollowUps"})}
+          description={criticalCount > 0
+            ? replanCount > 0
+              ? uiI18n.t("replanImpactHint", {ns: "autoDirectorFollowUps"})
+              : uiI18n.t("checkValidationHint", {ns: "autoDirectorFollowUps"})
+            : pendingActionCount > 0
+              ? uiI18n.t("pendingActionHint", {ns: "autoDirectorFollowUps"})
+              : progressCount > 0
+                ? uiI18n.t("autoProgressHint", {ns: "autoDirectorFollowUps"})
+                : uiI18n.t("futureFollowUpHint", {ns: "autoDirectorFollowUps"})}
+          consequence={recommendedSection ? followUpText("switchHint") : undefined}
+          action={recommendedSection ? (
+            <Button size="sm" variant={criticalCount > 0 ? "destructive" : "outline"} onClick={() => handleSectionChange(recommendedSection)}>{uiI18n.t("viewRecommendedSection", {ns: "autoDirectorFollowUps"})}</Button>
+          ) : undefined}
+        />
+      )}
+
       <AutoDirectorFollowUpOverviewCards
-        overview={overviewQuery.data?.data ?? null}
+        overview={overview}
         list={listQuery.data?.data ?? null}
         activeSection={section}
         onSectionChange={handleSectionChange}
@@ -404,10 +492,12 @@ export default function AutoDirectorFollowUpCenterPage() {
           selectedTaskId={selectedDirectorTaskId}
           selectedTaskIds={selectedDirectorTaskIds}
           loading={listQuery.isLoading}
+          errorMessage={listErrorMessage}
           actionLoading={actionMutation.isPending || batchMutation.isPending}
           onSelectTask={handleSelectTask}
           onFilterChange={handleFilterChange}
           onToggleSelected={handleToggleSelected}
+          onRetry={() => void listQuery.refetch()}
           onPageChange={(nextPage: number) => {
             setSearchParams((prev) => {
               const next = new URLSearchParams(prev);
@@ -421,10 +511,12 @@ export default function AutoDirectorFollowUpCenterPage() {
           detail={detailQuery.data?.data ?? null}
           selectedItem={items.find((item) => item.directorTaskId === selectedDirectorTaskId) ?? null}
           loading={detailQuery.isLoading || revalidationMutation.isPending}
+          errorMessage={detailErrorMessage}
           actionLoading={actionMutation.isPending || revalidationMutation.isPending}
           onExecuteAction={handleExecuteAction}
           onRefreshValidation={handleRefreshValidation}
           onSafeFix={handleSafeFix}
+          onRetry={() => void detailQuery.refetch()}
         />
       </div>
 

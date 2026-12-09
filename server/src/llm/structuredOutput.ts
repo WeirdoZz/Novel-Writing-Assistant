@@ -1,30 +1,41 @@
+import type { StructuredFailureReason, StructuredResponseEvidence } from "@ai-novel/shared/types/structuredDiagnostics";
 import { toJSONSchema, type ZodType } from "zod";
 import type { LLMProvider } from "@ai-novel/shared/types/llm";
 import type { ModelRouteRequestProtocol } from "@ai-novel/shared/types/novel";
-import { isBuiltInProvider } from "./providers";
+import { resolveCapability, storedCapability, type StructuredMode } from "./compatibility";
+import { getProviderDefaultBaseUrl, isBuiltInProvider } from "./providers";
+import { isDeepSeekThinkingModeProvider, isGlmThinkingModeProvider } from "./reasoning";
+import { describeProviderDefaultTruncation } from "../platform/llm/diagnostics/structuredEvidence";
 
 export type StructuredExecutionMode = "plain" | "structured";
-export type StructuredOutputStrategy = "json_schema" | "json_object" | "prompt_json";
+export type StructuredOutputStrategy = "json_schema" | "json_object" | "tool_calling" | "prompt_json";
 export type StructuredOutputErrorCategory =
   | "unsupported_native_json"
   | "thinking_pollution"
   | "incomplete_json"
   | "malformed_json"
   | "schema_mismatch"
+  | "empty_response"
+  | "reasoning_budget_exhausted"
+  | "output_budget_exhausted"
+  | "model_unavailable"
   | "transport_error";
 
 export interface StructuredOutputProfile {
+  structuredModes?: StructuredMode[];
+  failedModes?: StructuredMode[];
   nativeJsonSchema: boolean;
   nativeJsonObject: boolean;
   requiresNonThinkingForStructured: boolean;
   supportsReasoningToggle: boolean;
-  omitMaxTokensForNativeStructured: boolean;
   preferredStructuredStrategy: StructuredOutputStrategy;
-  safeStructuredMaxTokens?: number;
   family: string;
 }
 
 export interface StructuredOutputDiagnostics {
+  response?: StructuredResponseEvidence;
+  target?: { provider: LLMProvider; model: string };
+  attemptId?: string | null;
   strategy: StructuredOutputStrategy;
   profile: StructuredOutputProfile;
   reasoningForcedOff: boolean;
@@ -130,14 +141,12 @@ function buildProfile(input: Partial<StructuredOutputProfile> & { family: string
     nativeJsonObject: input.nativeJsonObject ?? false,
     requiresNonThinkingForStructured: input.requiresNonThinkingForStructured ?? false,
     supportsReasoningToggle: input.supportsReasoningToggle ?? false,
-    omitMaxTokensForNativeStructured: input.omitMaxTokensForNativeStructured ?? false,
     preferredStructuredStrategy: input.preferredStructuredStrategy ?? "prompt_json",
-    safeStructuredMaxTokens: input.safeStructuredMaxTokens,
     family: input.family,
   };
 }
 
-export function resolveStructuredOutputProfile(input: {
+function resolveBuiltinStructuredOutputProfile(input: {
   provider: LLMProvider;
   model?: string;
   baseURL?: string;
@@ -148,21 +157,26 @@ export function resolveStructuredOutputProfile(input: {
   const model = normalizeText(input.model);
   const host = extractHost(input.baseURL);
   const customProvider = !isBuiltInProvider(input.provider);
+  // A provider label or model name does not prove that a custom gateway supports
+  // its upstream vendor's response_format extensions. Trust only the vendor's
+  // direct endpoint (or its default endpoint when no override is supplied).
+  const usesOfficialEndpoint = (providerName: LLMProvider, hostPattern: RegExp) => (
+    hostPattern.test(host) || (input.provider === providerName && !host)
+  );
   const qwenFamily = isQwenFamily(model);
   const qwenMixedThinkingModel = isQwenMixedThinkingModel(model);
   const qwenThinkingOnlyModel = isQwenThinkingOnlyModel(model);
   const qwenNativeStructuredModel = supportsDashScopeQwenNativeStructuredOutput(model);
-  const isDashScopeQwen = input.provider === "qwen" || DASHSCOPE_HOST_PATTERN.test(host);
+  const isDashScopeQwen = usesOfficialEndpoint("qwen", DASHSCOPE_HOST_PATTERN);
   const isModelScopeQwen = MODELSCOPE_HOST_PATTERN.test(host) || provider.includes("modelscope");
 
   if (input.requestProtocol === "anthropic") {
     return buildProfile({
       family: "anthropic",
       preferredStructuredStrategy: "prompt_json",
-      safeStructuredMaxTokens: 8192,
     });
   }
-  if (input.provider === "gemini" || GEMINI_HOST_PATTERN.test(host)) {
+  if (usesOfficialEndpoint("gemini", GEMINI_HOST_PATTERN)) {
     return buildProfile({
       family: "gemini",
       nativeJsonSchema: true,
@@ -170,14 +184,21 @@ export function resolveStructuredOutputProfile(input: {
       preferredStructuredStrategy: "json_schema",
     });
   }
-  if (input.provider === "glm" || GLM_HOST_PATTERN.test(host) || model.startsWith("glm-")) {
+  if (usesOfficialEndpoint("glm", GLM_HOST_PATTERN)) {
+    const supportsReasoningToggle = isGlmThinkingModeProvider(
+      input.provider,
+      input.baseURL,
+      input.model,
+    );
     return buildProfile({
       family: "glm",
       nativeJsonObject: true,
       preferredStructuredStrategy: "json_object",
+      requiresNonThinkingForStructured: supportsReasoningToggle,
+      supportsReasoningToggle,
     });
   }
-  if (input.provider === "kimi" || MOONSHOT_HOST_PATTERN.test(host) || model.startsWith("kimi-")) {
+  if (usesOfficialEndpoint("kimi", MOONSHOT_HOST_PATTERN)) {
     const supportsJsonObject = !model.includes("thinking");
     return buildProfile({
       family: "kimi",
@@ -185,36 +206,40 @@ export function resolveStructuredOutputProfile(input: {
       preferredStructuredStrategy: supportsJsonObject ? "json_object" : "prompt_json",
     });
   }
-  if (input.provider === "deepseek" || DEEPSEEK_HOST_PATTERN.test(host) || model.startsWith("deepseek-")) {
+  if (usesOfficialEndpoint("deepseek", DEEPSEEK_HOST_PATTERN)) {
+    const supportsReasoningToggle = isDeepSeekThinkingModeProvider(
+      input.provider,
+      input.baseURL,
+      input.model,
+    );
     return buildProfile({
       family: "deepseek",
       nativeJsonObject: true,
       preferredStructuredStrategy: "json_object",
+      requiresNonThinkingForStructured: supportsReasoningToggle,
+      supportsReasoningToggle,
     });
   }
-  if (input.provider === "grok" || GROK_HOST_PATTERN.test(host) || model.startsWith("grok-")) {
+  if (usesOfficialEndpoint("grok", GROK_HOST_PATTERN)) {
     return buildProfile({
       family: "grok",
       nativeJsonObject: true,
       preferredStructuredStrategy: "json_object",
     });
   }
-  if (input.provider === "minimax" || MINIMAX_HOST_PATTERN.test(host) || model.startsWith("minimax-m2")) {
+  if (usesOfficialEndpoint("minimax", MINIMAX_HOST_PATTERN)) {
     return buildProfile({
       family: "minimax",
       preferredStructuredStrategy: "prompt_json",
-      safeStructuredMaxTokens: 8192,
     });
   }
-  if (isDashScopeQwen || (input.provider === "qwen" && qwenFamily)) {
+  if (isDashScopeQwen) {
     return buildProfile({
       family: "dashscope_qwen",
       nativeJsonObject: qwenNativeStructuredModel,
       preferredStructuredStrategy: qwenNativeStructuredModel ? "json_object" : "prompt_json",
       requiresNonThinkingForStructured: qwenMixedThinkingModel,
       supportsReasoningToggle: qwenMixedThinkingModel,
-      omitMaxTokensForNativeStructured: qwenNativeStructuredModel,
-      safeStructuredMaxTokens: qwenNativeStructuredModel ? undefined : 8192,
     });
   }
   if (isModelScopeQwen && qwenFamily) {
@@ -223,17 +248,15 @@ export function resolveStructuredOutputProfile(input: {
       preferredStructuredStrategy: "prompt_json",
       requiresNonThinkingForStructured: qwenMixedThinkingModel && !qwenThinkingOnlyModel,
       supportsReasoningToggle: qwenMixedThinkingModel && !qwenThinkingOnlyModel,
-      safeStructuredMaxTokens: 8192,
     });
   }
   if (qwenFamily) {
     return buildProfile({
       family: "custom_openai_compatible_qwen",
       preferredStructuredStrategy: "prompt_json",
-      safeStructuredMaxTokens: 8192,
     });
   }
-  if (input.provider === "openai" || OPENAI_HOST_PATTERN.test(host)) {
+  if (usesOfficialEndpoint("openai", OPENAI_HOST_PATTERN)) {
     return buildProfile({
       family: "openai",
       nativeJsonSchema: true,
@@ -245,35 +268,63 @@ export function resolveStructuredOutputProfile(input: {
     return buildProfile({
       family: "anthropic",
       preferredStructuredStrategy: "prompt_json",
-      safeStructuredMaxTokens: 8192,
     });
   }
   if (input.provider === "siliconflow") {
     return buildProfile({
       family: "siliconflow",
       preferredStructuredStrategy: "prompt_json",
-      safeStructuredMaxTokens: 8192,
     });
   }
   if (input.provider === "ollama") {
     return buildProfile({
       family: "ollama",
       preferredStructuredStrategy: "prompt_json",
-      safeStructuredMaxTokens: 8192,
     });
   }
   if (customProvider) {
     return buildProfile({
       family: qwenFamily ? "custom_openai_compatible_qwen" : "custom_openai_compatible",
       preferredStructuredStrategy: "prompt_json",
-      safeStructuredMaxTokens: 8192,
     });
   }
   return buildProfile({
     family: "default",
     preferredStructuredStrategy: "prompt_json",
-    safeStructuredMaxTokens: 8192,
   });
+}
+
+export function resolveStructuredOutputProfile(input: Parameters<typeof resolveBuiltinStructuredOutputProfile>[0]): StructuredOutputProfile {
+  const builtin = resolveBuiltinStructuredOutputProfile(input);
+  const capability = resolveCapability(input);
+  const stored = storedCapability(input);
+  const customEndpoint = !isBuiltInProvider(input.provider)
+    || Boolean(input.baseURL && extractHost(input.baseURL) !== extractHost(getProviderDefaultBaseUrl(input.provider)));
+  const modes = stored?.structuredModes ?? (capability.family === "spark" ? ["prompt_only" as const] : [
+    ...(builtin.nativeJsonSchema ? ["json_schema" as const] : []),
+    ...(builtin.nativeJsonObject ? ["json_object" as const] : []),
+    ...(builtin.nativeJsonSchema || builtin.nativeJsonObject ? ["tool_calling" as const] : []),
+    "prompt_only" as const,
+  ]);
+  const available = modes.filter((mode) => !capability.failedModes.includes(mode));
+  return { ...builtin, structuredModes: modes, failedModes: capability.failedModes,
+    nativeJsonSchema: available.includes("json_schema"), nativeJsonObject: available.includes("json_object"),
+    preferredStructuredStrategy: available[0] === "prompt_only" || !available[0] ? "prompt_json" : available[0],
+    supportsReasoningToggle: capability.thinkingToggle.supported,
+    // Unknown gateways must not inherit request-level thinking-on defaults.
+    // A saved probe or override remains authoritative about usable controls.
+    requiresNonThinkingForStructured: stored ? capability.thinkingToggle.supported : customEndpoint || builtin.requiresNonThinkingForStructured,
+  };
+}
+
+export function structuredStrategySequence<T>(profile: StructuredOutputProfile, schema: ZodType<T>): StructuredOutputStrategy[] {
+  if (schemaAllowsTopLevelArray(schema)) return ["prompt_json"];
+  const modes = profile.structuredModes ?? [
+    ...(profile.nativeJsonSchema ? ["json_schema" as const] : []),
+    ...(profile.nativeJsonObject ? ["json_object" as const] : []),
+    "prompt_only" as const,
+  ];
+  return [...new Set([...modes.filter((mode) => !profile.failedModes?.includes(mode)).map((mode) => mode === "prompt_only" ? "prompt_json" as const : mode), "prompt_json" as const])];
 }
 
 export function schemaAllowsTopLevelArray<T>(schema: ZodType<T>): boolean {
@@ -288,6 +339,7 @@ export function selectStructuredOutputStrategy<T>(
   profile: StructuredOutputProfile,
   schema: ZodType<T>,
 ): StructuredOutputStrategy {
+  if (profile.structuredModes) return structuredStrategySequence(profile, schema)[0];
   if (schemaAllowsTopLevelArray(schema)) {
     return "prompt_json";
   }
@@ -322,11 +374,27 @@ export function buildStructuredResponseFormat<T>(input: {
       json_schema: {
         name: sanitizeSchemaName(input.label),
         strict: true,
-        schema: toJSONSchema(input.schema),
+        schema: toJSONSchema(input.schema, { unrepresentable: "any" }),
       },
     };
   }
   return undefined;
+}
+
+/** The preflight and physical invocation must describe the same protocol payload. */
+export function buildStructuredCallOptions<T>(input: {
+  strategy: StructuredOutputStrategy;
+  schema: ZodType<T>;
+  label: string;
+}): Record<string, unknown> {
+  const responseFormat = buildStructuredResponseFormat(input);
+  if (responseFormat) return { response_format: responseFormat };
+  if (input.strategy === "tool_calling") return {
+    tools: [{ type: "function", function: { name: "structured_output", description: "Return the requested structured result",
+      parameters: toJSONSchema(input.schema, { unrepresentable: "any" }) } }],
+    tool_choice: { type: "function", function: { name: "structured_output" } },
+  };
+  return {};
 }
 
 export function classifyStructuredOutputFailure(input: {
@@ -342,6 +410,10 @@ export function classifyStructuredOutputFailure(input: {
   const lowerMessage = message.toLowerCase();
   const trimmedRawContent = rawContent.trim().toLowerCase();
   const haystack = `${message}\n${rawContent}`.toLowerCase();
+  if ((input.error && typeof input.error === "object" && "status" in input.error && input.error.status === 402)
+    || /余额不足|额度不足|quota\s+exhausted|insufficient\s+(?:balance|credits)|payment required/.test(haystack)) {
+    return "model_unavailable";
+  }
 
   if (
     haystack.includes("response_format")
@@ -418,6 +490,10 @@ export function extractStructuredOutputErrorCategory(message?: string | null): S
     "incomplete_json",
     "malformed_json",
     "schema_mismatch",
+    "empty_response",
+    "reasoning_budget_exhausted",
+    "output_budget_exhausted",
+    "model_unavailable",
     "transport_error",
   ].includes(category) ? category : null;
 }
@@ -427,15 +503,58 @@ export class StructuredOutputError extends Error {
 
   readonly diagnostics: StructuredOutputDiagnostics;
 
+  readonly retryWithNextStrategy: boolean;
+
   constructor(input: {
     message: string;
     category: StructuredOutputErrorCategory;
     diagnostics: StructuredOutputDiagnostics;
+    retryWithNextStrategy?: boolean;
+    cause?: unknown;
   }) {
-    super(`[STRUCTURED_OUTPUT:${input.category}] ${input.message}`);
+    super(`[STRUCTURED_OUTPUT:${input.category}] ${input.message}`, { cause: input.cause });
     this.name = "StructuredOutputError";
     this.category = input.category;
     this.diagnostics = input.diagnostics;
+    this.retryWithNextStrategy = input.retryWithNextStrategy ?? false;
+  }
+}
+
+export function describeStructuredResponseFailure(reason: StructuredFailureReason | "model_unavailable", response?: StructuredResponseEvidence): {
+  category: StructuredOutputErrorCategory;
+  message: string;
+} {
+  const providerMessage = describeProviderDefaultTruncation(response);
+  if (providerMessage && (reason === "reasoning_budget_exhausted" || reason === "output_budget_exhausted")) {
+    return { category: reason, message: providerMessage };
+  }
+  switch (reason) {
+    case "empty_response":
+      return {
+        category: "empty_response",
+        message: "模型返回了空内容，没有收到可用正文。请重试；若持续出现，请检查渠道兼容性、思考设置或更换模型。",
+      };
+    case "reasoning_budget_exhausted":
+      return {
+        category: "reasoning_budget_exhausted",
+        message: "模型只返回了思考内容，输出 Token 已在生成正文前耗尽。请关闭深度思考或提高输出 Token 上限后重试。",
+      };
+    case "output_budget_exhausted":
+      return {
+        category: "output_budget_exhausted",
+        message: "模型输出达到 Token 上限后被截断（finish_reason=length/max_tokens），结果不完整。请提高输出 Token 上限后重试。",
+      };
+    case "model_unavailable":
+      return {
+        category: "model_unavailable",
+        message: "模型余额或可用额度不足。请检查账户额度，或更换可用的模型渠道后重试。",
+      };
+    case "blocked":
+      return { category: "transport_error", message: "模型拒绝或过滤了本次请求，请调整创作要求或核对模型服务提示。" };
+    case "cancelled":
+      return { category: "transport_error", message: "本次模型请求已取消。" };
+    default:
+      return { category: "transport_error", message: "模型未返回完整可用的结构化结果。" };
   }
 }
 

@@ -4,12 +4,17 @@
 interface ImportMetaEnv {
   readonly VITE_API_BASE_URL?: string;
   readonly VITE_API_TIMEOUT_MS?: string;
+  readonly VITE_APP_VERSION?: string;
   readonly VITE_WORLD_WIZARD_ENABLED?: string;
   readonly VITE_WORLD_VIS_ENABLED?: string;
+  readonly VITE_MANUSCRIPT_REVISION_ENABLED?: string;
+  readonly VITE_OUTLINE_FEEDBACK_ENABLED?: string;
+  readonly VITE_CREATION_STUDIO_ENABLED?: string;
 }
 
 interface Window {
   __AI_NOVEL_RUNTIME__?: {
+    accessToken?: string;
     mode?: "web" | "desktop";
     apiBaseUrl?: string;
     apiTimeoutMs?: number | string;
@@ -17,8 +22,12 @@ interface Window {
     appVersion?: string;
     isPortable?: boolean;
     updateChannel?: string;
+    uiLocale?: "zh-CN" | "en";
   };
   __AI_NOVEL_DESKTOP__?: {
+    getDismissedOnboardingTips?: () => Promise<string[]>;
+    dismissOnboardingTip?: (storageKey: string) => Promise<string[]>;
+    setUiLocale?: (locale: "zh-CN" | "en") => Promise<boolean>;
     getBootstrapSnapshot?: () => Promise<{
       state: "launching" | "starting-server" | "loading-ui" | "ready" | "error";
       stage: string;
@@ -86,6 +95,7 @@ interface Window {
     quitAndInstall?: () => Promise<unknown>;
     openLogsDirectory?: () => Promise<unknown>;
     copyLogPath?: () => Promise<string | undefined>;
+    bundleLogs?: () => Promise<string | null>;
     restartApp?: () => Promise<unknown>;
     importLegacyDatabase?: (options?: { preferSuggested?: boolean }) => Promise<{
       scheduled: boolean;

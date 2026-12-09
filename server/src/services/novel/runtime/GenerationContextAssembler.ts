@@ -1,9 +1,19 @@
+import { characterAliases } from "@ai-novel/shared/characters";
 import type { GenerationContextPackage } from "@ai-novel/shared/types/chapterRuntime";
+import {
+  formatCreativeCarryoverForChapterWriting,
+  getCarryoverSourceProperNouns,
+  parseAdoptedAdaptationCarryoverContract,
+} from "@ai-novel/shared/types/creativeCarryoverContract";
+import { buildDirectorCompletionProfile } from "@ai-novel/shared/types/directorCompletion";
+import { buildCompressionLog } from "../../../prompting/core/contextBudget";
 import { prisma } from "../../../db/prisma";
+import { AppError } from "../../../middleware/errorHandler";
 import { ragServices } from "../../rag";
 import { plannerService } from "../../planner/PlannerService";
 import { buildChapterRagQuery } from "../NovelReferenceService";
 import { NovelContinuationService } from "../NovelContinuationService";
+import { referenceStyleBindingService } from "../director/reference";
 import { parseJsonStringArray } from "../novelP0Utils";
 import { StyleBindingService } from "../../styleEngine/StyleBindingService";
 import { WorldContextGateway } from "../worldContext/WorldContextGateway";
@@ -20,16 +30,18 @@ import { contextAssemblyService } from "../production/ContextAssemblyService";
 import type { ChapterRuntimeRequestInput } from "./chapterRuntimeSchema";
 import {
   buildPreviousChaptersSummary,
-  parseJsonStringArraySafe,
 } from "./runtimeContextBlocks";
+import { buildStoryModePromptBlock, normalizeStoryModeOutput } from "../../storyMode/storyModeProfile";
 import { mapRowToPlan } from "../storyMacro/storyMacroPlanPersistence";
 import {
   buildBookContractContext,
+  buildNarrativeProgressHint,
   buildChapterRepairContextFromPackage,
   buildChapterReviewContext,
   buildChapterWriteContext,
   buildMacroConstraintContext,
   buildVolumeWindowContext,
+  getAllContextBlocks,
   getRuntimePromptBudgetProfiles,
 } from "../../../prompting/prompts/novel/chapterLayeredContext";
 import { novelFactService } from "../fact/NovelFactService";
@@ -38,206 +50,44 @@ import {
   buildRuntimeCharacterHardFactsList,
   parseCharacterProhibitionsJson,
 } from "../characters/characterHardFacts";
-import { NovelVolumeService } from "../volume/NovelVolumeService";
-import { ChapterPlanJITService } from "../planning/ChapterPlanJITService";
+import {
+  buildBlockingPendingReviewProposalWhere,
+  loadPendingCharacterHardFactReviews,
+} from "./context/pendingReviewContext";
+import { buildSyntheticCharacterResourceIssues } from "./context/syntheticCharacterResourceIssues";
+import {
+  buildRuntimeVolumeWindowSeed,
+  resolveActiveMilestonePayoffs,
+} from "./context/bookAndVolumeRewardContext";
+import {
+  extractChapterOpening,
+  extractChapterTail,
+  runtimeChapterSelect,
+} from "./context/chapterSourceText";
+import { buildRollingExpressionEchoHint } from "./context/rollingExpressionEchoes";
+import { resolveChapterResourceCharacterIds } from "./context/chapterParticipantSelection";
+import { evaluateChapterContextProviderContracts } from "./context/chapterContextProviderContracts";
+import { characterLocationService } from "../characters/locations";
+import { readActiveManuscriptChapters } from "../../../modules/novel/manuscript/application/ManuscriptIsolation";
+import { readConfirmedPageChapter, assertPageContractSynchronized } from "../volume/pageContract";
+import { mapRuntimePlan as mapPlan } from "./chapterContract";
+
+export { buildBlockingPendingReviewProposalWhere } from "./context/pendingReviewContext";
+export { resolveChapterResourceCharacterIds } from "./context/chapterParticipantSelection";
 
 const OPENING_COMPARE_LIMIT = 3;
 const OPENING_SLICE_LENGTH = 220;
-
-const runtimeChapterSelect = {
-  id: true,
-  title: true,
-  order: true,
-  content: true,
-  expectation: true,
-  targetWordCount: true,
-  conflictLevel: true,
-  revealLevel: true,
-  mustAvoid: true,
-  taskSheet: true,
-  sceneCards: true,
-  hook: true,
-} as const;
-
-export function buildBlockingPendingReviewProposalWhere(novelId: string, chapterId: string) {
-  return {
-    novelId,
-    status: "pending_review" as const,
-    OR: [
-      { chapterId },
-      { chapterId: null },
-    ],
-  };
-}
-
-function extractOpening(content: string, maxLength = OPENING_SLICE_LENGTH): string {
-  return content.replace(/\s+/g, " ").trim().slice(0, maxLength);
-}
-
-function extractChapterTail(content: string | null | undefined, maxLength = 520): string {
-  const normalized = (content ?? "").replace(/\s+/g, " ").trim();
-  if (!normalized) {
-    return "";
-  }
-  return normalized.slice(Math.max(0, normalized.length - maxLength));
-}
-
-function buildSyntheticCharacterResourceIssues(
-  context: GenerationContextPackage["characterResourceContext"],
-  input: {
-    novelId: string;
-    chapterId: string;
-  },
-): GenerationContextPackage["openAuditIssues"] {
-  if (!context) {
-    return [];
-  }
-  const now = new Date().toISOString();
-  const blockedIssues = context.blockedItems.slice(0, 4).map((item) => ({
-    id: `character-resource:${item.id}:blocked`,
-    reportId: `character-resource:${input.novelId}:${input.chapterId}`,
-    auditType: "continuity" as const,
-    severity: item.status === "destroyed" || item.status === "lost" ? "high" as const : "medium" as const,
-    code: "character_resource_unavailable",
-    description: `${item.name} 当前为 ${item.status}，本章不能直接当作可用资源使用。`,
-    evidence: item.evidence[0]?.summary ?? item.summary,
-    fixSuggestion: `优先做局部修复：补出重新获得、替代资源或不能使用的行动限制，避免无铺垫复用 ${item.name}。`,
-    status: "open" as const,
-    createdAt: now,
-    updatedAt: now,
-  }));
-  const reviewIssues = context.pendingReviewItems.slice(0, 3).map((item) => ({
-    id: `character-resource:${item.id}:pending-review`,
-    reportId: `character-resource:${input.novelId}:${input.chapterId}`,
-    auditType: "continuity" as const,
-    severity: "medium" as const,
-    code: "character_resource_pending_review",
-    description: `${item.name} 的持有、可见性或消耗状态需要确认，确认前不要写成不可逆事实。`,
-    evidence: item.evidence[0]?.summary ?? item.summary,
-    fixSuggestion: `将 ${item.name} 的使用写成可回收的小修补，或先在任务中心确认资源变更。`,
-    status: "open" as const,
-    createdAt: now,
-    updatedAt: now,
-  }));
-  const signalIssues = context.riskSignals
-    .filter((signal) => signal.severity === "high" || signal.severity === "critical")
-    .slice(0, 3)
-    .map((signal, index) => ({
-      id: `character-resource:signal:${index}:${signal.code}`,
-      reportId: `character-resource:${input.novelId}:${input.chapterId}`,
-      auditType: "continuity" as const,
-      severity: signal.severity,
-      code: signal.code || "character_resource_risk",
-      description: signal.summary,
-      evidence: signal.summary,
-      fixSuggestion: "优先采用 patch_first：只修补当前章节的资源归属、消耗或知情关系，不重写整段剧情。",
-      status: "open" as const,
-      createdAt: now,
-      updatedAt: now,
-    }));
-  return [...blockedIssues, ...reviewIssues, ...signalIssues];
-}
-
-function mapPlan(plan: Awaited<ReturnType<typeof plannerService.getChapterPlan>>): GenerationContextPackage["plan"] {
-  if (!plan) {
-    return null;
-  }
-  return {
-    id: plan.id,
-    chapterId: plan.chapterId ?? null,
-    planRole: plan.planRole ?? null,
-    phaseLabel: plan.phaseLabel ?? null,
-    title: plan.title,
-    objective: plan.objective,
-    participants: parseJsonStringArray(plan.participantsJson),
-    reveals: parseJsonStringArray(plan.revealsJson),
-    riskNotes: parseJsonStringArray(plan.riskNotesJson),
-    mustAdvance: parseJsonStringArray(plan.mustAdvanceJson),
-    mustPreserve: parseJsonStringArray(plan.mustPreserveJson),
-    sourceIssueIds: parseJsonStringArray(plan.sourceIssueIdsJson),
-    replannedFromPlanId: plan.replannedFromPlanId ?? null,
-    hookTarget: plan.hookTarget ?? null,
-    rawPlanJson: plan.rawPlanJson ?? null,
-    scenes: plan.scenes.map((scene: (typeof plan.scenes)[number]) => ({
-      id: scene.id,
-      sortOrder: scene.sortOrder,
-      title: scene.title,
-      objective: scene.objective ?? null,
-      conflict: scene.conflict ?? null,
-      reveal: scene.reveal ?? null,
-      emotionBeat: scene.emotionBeat ?? null,
-    })),
-    createdAt: plan.createdAt.toISOString(),
-    updatedAt: plan.updatedAt.toISOString(),
-  };
-}
-
-function findVolumeWindowSeed(
-  volumeRows: Array<{
-    id: string;
-    sortOrder: number;
-    title: string;
-    summary: string | null;
-    mainPromise: string | null;
-    openPayoffsJson: string | null;
-    chapters: Array<{ chapterOrder: number }>;
-  }>,
-  chapterOrder: number,
-) {
-  const currentIndex = volumeRows.findIndex((volume) => (
-    volume.chapters.some((chapter) => chapter.chapterOrder === chapterOrder)
-  ));
-  if (currentIndex < 0) {
-    return {
-      currentVolume: null,
-      previousVolume: null,
-      nextVolume: null,
-      softFutureSummary: "",
-    };
-  }
-
-  const currentVolume = volumeRows[currentIndex];
-  const previousVolume = currentIndex > 0 ? volumeRows[currentIndex - 1] : null;
-  const nextVolume = currentIndex < volumeRows.length - 1 ? volumeRows[currentIndex + 1] : null;
-  const futureVolumes = volumeRows.slice(currentIndex + 1, currentIndex + 4);
-  return {
-    currentVolume: {
-      id: currentVolume.id,
-      sortOrder: currentVolume.sortOrder,
-      title: currentVolume.title,
-      summary: currentVolume.summary,
-      mainPromise: currentVolume.mainPromise,
-      openPayoffs: parseJsonStringArraySafe(currentVolume.openPayoffsJson),
-    },
-    previousVolume: previousVolume
-      ? { title: previousVolume.title, summary: previousVolume.summary }
-      : null,
-    nextVolume: nextVolume
-      ? { title: nextVolume.title, summary: nextVolume.summary }
-      : null,
-    softFutureSummary: futureVolumes.length > 0
-      ? futureVolumes
-        .map((volume) => `Volume ${volume.sortOrder} ${volume.title}: ${volume.mainPromise ?? volume.summary ?? "pending"}`)
-        .join("\n")
-      : "",
-  };
-}
 
 export class GenerationContextAssembler {
   private readonly continuationService = new NovelContinuationService();
   private readonly worldContextGateway = new WorldContextGateway();
   private readonly styleBindingService = new StyleBindingService();
-  private readonly volumeService = new NovelVolumeService();
-  private readonly chapterPlanJITService = new ChapterPlanJITService({
-    ensureChapterExecutionContract: (novelId, chapterId, options) => (
-      this.volumeService.ensureChapterExecutionContract(novelId, chapterId, options)
-    ),
-  });
 
   async assemble(
     novelId: string,
     chapterId: string,
     request: ChapterRuntimeRequestInput,
+    options: { reviewSavedProse?: boolean } = {},
   ): Promise<{
     novel: { id: string; title: string };
     chapter: {
@@ -257,7 +107,7 @@ export class GenerationContextAssembler {
     contextPackage: GenerationContextPackage;
   }> {
     // Phase 2：novel 稳定层从缓存获取，避免每章重复全量查询
-    let [novel, chapter] = await Promise.all([
+    const [novel, chapter] = await Promise.all([
       batchContextCache.getNovelRow(novelId),
       prisma.chapter.findFirst({
         where: { id: chapterId, novelId },
@@ -268,32 +118,40 @@ export class GenerationContextAssembler {
     if (!novel || !chapter) {
       throw new Error("Novel or chapter not found.");
     }
+    const activeManuscriptChapters = await readActiveManuscriptChapters(prisma as never, novelId);
+    const manuscriptChapter = activeManuscriptChapters?.find(item => item.id === chapterId);
+    if (activeManuscriptChapters && !manuscriptChapter) throw new AppError("本章已停用，请从原稿修订工作区恢复后再操作。", 409);
+    const effectiveOrder = manuscriptChapter?.order ?? chapter.order;
+    const confirmedChapterContract = await readConfirmedPageChapter(prisma, novelId, chapterId);
+    // A changed outline can guide review of saved prose while the original execution receipt still protects its task and scenes.
+    const executionPlan = options.reviewSavedProse && chapter.content?.trim() ? undefined : confirmedChapterContract;
+    await assertPageContractSynchronized(prisma, novelId, chapterId, executionPlan, chapter);
 
-    // 懒规划 JIT：全书 autopilot 路径在 ensureChapterPlan 之前确保 task sheet 就绪。
-    // JIT 生成时会注入已发生事实（factLedger），解决 task sheet 与实际前文脱节问题。
-    if (request.controlPolicy?.advanceMode === "full_book_autopilot") {
-      await this.chapterPlanJITService.ensureExecutionReady(novelId, chapterId);
-    }
-    const ensuredPlan = await plannerService.ensureChapterPlan(novelId, chapterId, request);
-    const refreshedChapter = await prisma.chapter.findFirst({
-      where: { id: chapterId, novelId },
-      select: runtimeChapterSelect,
+    // Context assembly is a read boundary. Planning and contract writes must
+    // finish in ChapterExecutionPreparationService before this method runs.
+    const ensuredPlan = await plannerService.getChapterPlan(novelId, chapterId);
+    const resourceCharacterIds = resolveChapterResourceCharacterIds({
+      plan: ensuredPlan,
+      characters: novel.characters,
     });
-    if (!refreshedChapter) {
-      throw new Error("Novel or chapter not found.");
-    }
-    chapter = refreshedChapter;
     const pendingReviewProposalCountPromise = prisma.stateChangeProposal.count({
       where: buildBlockingPendingReviewProposalWhere(novelId, chapterId),
     });
+    const pendingCharacterHardFactReviewsPromise = loadPendingCharacterHardFactReviews(novelId, chapterId);
+    const referenceStyleReady = novel.writingMode !== "continuation" && novel.referenceBookAnalysisId
+      ? referenceStyleBindingService.tryBindExistingReadyProfile(novelId)
+      : Promise.resolve();
     const [
       worldContextBlock,
       pendingReviewProposalCount,
+      pendingCharacterHardFactReviews,
       openAuditIssues,
       summaries,
       recentChapters,
       decisions,
       characterDynamics,
+      characterMindRows,
+      characterDialogueRows,
       continuationPack,
       styleContext,
       payoffLedger,
@@ -301,6 +159,7 @@ export class GenerationContextAssembler {
     ] = await Promise.all([
       this.worldContextGateway.getWorldContextBlock(novelId, { purpose: "chapter" }),
       pendingReviewProposalCountPromise,
+      pendingCharacterHardFactReviewsPromise,
       prisma.auditIssue.findMany({
         where: {
           status: "open",
@@ -313,7 +172,7 @@ export class GenerationContextAssembler {
         },
         orderBy: [{ createdAt: "desc" }],
       }),
-      prisma.chapterSummary.findMany({
+      activeManuscriptChapters ? Promise.resolve([]) : prisma.chapterSummary.findMany({
         where: {
           novelId,
           chapter: { order: { lt: chapter.order } },
@@ -322,7 +181,9 @@ export class GenerationContextAssembler {
         orderBy: { chapter: { order: "desc" } },
         take: 3,
       }),
-      prisma.chapter.findMany({
+      activeManuscriptChapters
+        ? Promise.resolve(activeManuscriptChapters.filter(item => item.order < effectiveOrder && item.content != null).slice(-1).map(item => ({order: item.order, title: item.title, content: item.content})).reverse())
+        : prisma.chapter.findMany({
         where: {
           novelId,
           order: { lt: chapter.order },
@@ -343,18 +204,56 @@ export class GenerationContextAssembler {
       characterDynamicsQueryService.getOverview(novelId, {
         chapterOrder: chapter.order,
       }).catch(() => null),
+      prisma.characterMindSnapshot.findMany({
+        where: { novelId, isCurrent: true },
+        select: {
+          characterId: true, currentInterpretation: true, privateIntent: true, activePlan: true,
+          emotionalStance: true, actionTendency: true, decisionTrigger: true, beliefsJson: true,
+          misbeliefsJson: true, evidenceJson: true, confidence: true, sourceChapterId: true,
+          sourceChapter: { select: { order: true } },
+        },
+        orderBy: { updatedAt: "desc" },
+      }),
+      prisma.characterDialogueInfluence.findMany({
+        where: {
+          novelId,
+          // 对话影响只为章节计划中真实参与的角色装配；缺少参与者时宁可不注入。
+          characterId: { in: resourceCharacterIds },
+          status: "active",
+          targetStartChapterOrder: { lte: chapter.order },
+          targetEndChapterOrder: { gte: chapter.order },
+        },
+        select: {
+          id: true,
+          characterId: true,
+          summary: true,
+          behaviorGuidance: true,
+          emotionalGuidance: true,
+          relationTension: true,
+          targetStartChapterOrder: true,
+          targetEndChapterOrder: true,
+        },
+        orderBy: [{ activatedAt: "desc" }, { updatedAt: "desc" }],
+        take: 12,
+      }).catch(() => []),
       this.continuationService.buildChapterContextPack(novelId),
-      this.styleBindingService.resolveForGeneration({
+      referenceStyleReady.then(() => this.styleBindingService.resolveForGeneration({
         novelId,
         chapterId,
         taskStyleProfileId: request.taskStyleProfileId,
-      }),
+      })),
       payoffLedgerSyncService.getPayoffLedger(novelId, {
         chapterOrder: chapter.order,
       }),
       characterResourceLedgerService.buildContext(novelId, {
+        chapterId,
         chapterOrder: chapter.order,
-      }).catch(() => null),
+        includePreviousPending: novel.directorVersion === "v2",
+        ...(resourceCharacterIds.length > 0 ? { characterIds: resourceCharacterIds } : {}),
+      }).catch((error) => {
+        if (novel.directorVersion === "v2") throw error;
+        return null;
+      }),
     ]);
 
     const resolvedStateDrivenContext = await contextAssemblyService.build({
@@ -376,7 +275,7 @@ export class GenerationContextAssembler {
     const previousChaptersSummary = buildPreviousChaptersSummary(request.previousChaptersSummary, summaries);
     const mappedOpenConflicts = buildRuntimeOpenConflictsFromCanonical(canonicalState);
     const storyMacroPlan = novel.storyMacroPlan ? mapRowToPlan(novel.storyMacroPlan) : null;
-    const volumeWindow = buildVolumeWindowContext(findVolumeWindowSeed(
+    const volumeWindow = buildVolumeWindowContext(buildRuntimeVolumeWindowSeed(
       novel.volumePlans.map((volume) => ({
         id: volume.id,
         sortOrder: volume.sortOrder,
@@ -384,6 +283,7 @@ export class GenerationContextAssembler {
         summary: volume.summary,
         mainPromise: volume.mainPromise,
         openPayoffsJson: volume.openPayoffsJson,
+        sourceVersion: volume.sourceVersion,
         chapters: volume.chapters,
       })),
       chapter.order,
@@ -418,32 +318,70 @@ export class GenerationContextAssembler {
       hardConstraints: canonicalState.bookContract.hardConstraints.length > 0
         ? canonicalState.bookContract.hardConstraints
         : storyMacroPlan?.constraints ?? [],
+      readingPromise: novel.bookContract?.readingPromise,
+      protagonistFantasy: novel.bookContract?.protagonistFantasy,
+      coreSellingPoint: novel.bookContract?.coreSellingPoint,
+      chapter3Payoff: novel.bookContract?.chapter3Payoff,
+      chapter10Payoff: novel.bookContract?.chapter10Payoff,
+      chapter30Payoff: novel.bookContract?.chapter30Payoff,
+      escalationLadder: novel.bookContract?.escalationLadder,
+      relationshipMainline: novel.bookContract?.relationshipMainline,
+      activeMilestonePayoffs: resolveActiveMilestonePayoffs({
+        chapterOrder: chapter.order,
+        chapter3Payoff: novel.bookContract?.chapter3Payoff,
+        chapter10Payoff: novel.bookContract?.chapter10Payoff,
+        chapter30Payoff: novel.bookContract?.chapter30Payoff,
+      }),
+      ...(() => {
+        const completion = buildDirectorCompletionProfile(novel.estimatedChapterCount ?? 80);
+        return {
+          completionMode: completion.mode,
+          promiseScope: completion.promiseScope,
+          targetChapterCount: completion.targetChapterCount,
+          endingRequiredBy: completion.endingRequiredBy,
+        };
+      })(),
     });
     const macroConstraints = buildMacroConstraintContext(storyMacroPlan);
+    const productionFoundationPrompt = [
+      novel.genre?.name ? `题材基底：${novel.genre.name}` : "",
+      novel.genre?.description ? `题材定位：${novel.genre.description}` : "",
+      novel.genre?.template ? `题材使用倾向：${novel.genre.template}` : "",
+      buildStoryModePromptBlock({
+        primary: novel.primaryStoryMode ? normalizeStoryModeOutput(novel.primaryStoryMode) : null,
+        secondary: novel.secondaryStoryMode ? normalizeStoryModeOutput(novel.secondaryStoryMode) : null,
+      }),
+    ].filter(Boolean).join("\n\n");
     const mappedPlan = mapPlan(ensuredPlan);
     const mappedStateSnapshot = buildRuntimeStateSnapshotFromCanonical(canonicalState);
     const canonicalCharacterMap = new Map(
       canonicalState.characters.map((item) => [item.characterId, item]),
     );
+    const characterLocations = novel.directorVersion === "v2"
+      ? await characterLocationService.readBeforeChapter({novelId, chapterOrder: chapter.order, characters: novel.characters}) : null;
     const mappedCharacterRoster = novel.characters.map((item) => {
       const canonicalCharacter = canonicalCharacterMap.get(item.id);
+      const adjustment = canonicalCharacter?.forwardAdjustment;
       return {
         id: item.id,
-        name: item.name,
+        name: canonicalCharacter?.name ?? item.name,
+        aliases: [...new Set([item.name, ...characterAliases(item)])].filter(name => name !== (canonicalCharacter?.name ?? item.name)),
         role: item.role,
         personality: item.personality ?? null,
         background: item.background ?? null,
-        development: item.development ?? null,
+        development: adjustment?.development !== undefined ? adjustment.development : item.development ?? null,
+        ...(adjustment?.development !== undefined ? { authorAdjustedDevelopment: adjustment.development } : {}),
         identityLabel: item.identityLabel ?? null,
         factionLabel: item.factionLabel ?? null,
         stanceLabel: item.stanceLabel ?? null,
         powerLevel: item.powerLevel ?? null,
         realm: item.realm ?? null,
-        currentLocation: item.currentLocation ?? null,
+        currentLocation: characterLocations?.get(item.id)?.currentLocation ?? item.currentLocation ?? null,
+        ...(characterLocations?.has(item.id) ? {locationState: characterLocations.get(item.id)} : {}),
         availability: item.availability ?? null,
         prohibitions: parseCharacterProhibitionsJson(item.prohibitionsJson),
-        currentState: canonicalCharacter?.currentState ?? item.currentState ?? null,
-        currentGoal: canonicalCharacter?.currentGoal ?? item.currentGoal ?? null,
+        currentState: adjustment?.currentState !== undefined ? adjustment.currentState : canonicalCharacter?.currentState ?? item.currentState ?? null,
+        currentGoal: adjustment?.currentGoal !== undefined ? adjustment.currentGoal : canonicalCharacter?.currentGoal ?? item.currentGoal ?? null,
         appearance: item.appearance ?? null,
         physique: item.physique ?? null,
         attireStyle: item.attireStyle ?? null,
@@ -452,7 +390,45 @@ export class GenerationContextAssembler {
         presenceImpression: item.presenceImpression ?? null,
       };
     });
-    const mappedCharacterHardFacts = buildRuntimeCharacterHardFactsList(mappedCharacterRoster);
+    const mappedCharacterHardFacts = buildRuntimeCharacterHardFactsList(
+      mappedCharacterRoster,
+      pendingCharacterHardFactReviews,
+    );
+    const parseMindItems = (raw: string) => {
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.map((item) => String(item).trim()).filter(Boolean).slice(0, 4) : [];
+      } catch {
+        return [];
+      }
+    };
+    const characterMindStates = characterMindRows.filter(item => (
+      !canonicalCharacterMap.get(item.characterId)?.forwardAdjustment
+      || (item.sourceChapter && item.sourceChapter.order < chapter.order)
+    )).map((item) => ({
+      characterId: item.characterId,
+      currentInterpretation: item.currentInterpretation,
+      privateIntent: item.privateIntent,
+      activePlan: item.activePlan,
+      emotionalStance: item.emotionalStance,
+      actionTendency: item.actionTendency,
+      decisionTrigger: item.decisionTrigger,
+      beliefs: parseMindItems(item.beliefsJson),
+      misbeliefs: parseMindItems(item.misbeliefsJson),
+      evidence: parseMindItems(item.evidenceJson),
+      confidence: item.confidence,
+      sourceChapterId: item.sourceChapterId,
+    }));
+    const characterDialogueGuidances = characterDialogueRows.map((item) => ({
+      influenceId: item.id,
+      characterId: item.characterId,
+      summary: item.summary,
+      behaviorGuidance: item.behaviorGuidance,
+      emotionalGuidance: item.emotionalGuidance,
+      relationTension: item.relationTension,
+      targetStartChapterOrder: item.targetStartChapterOrder,
+      targetEndChapterOrder: item.targetEndChapterOrder,
+    }));
     const mappedCreativeDecisions = decisions.map((item) => ({
       id: item.id,
       chapterId: item.chapterId ?? null,
@@ -507,10 +483,19 @@ export class GenerationContextAssembler {
 
     const storyWorldSlice = worldContextBlock?.rawSlice ?? null;
     const openingHint = await this.buildOpeningConstraintHint(novelId, chapter.order);
+    const adaptationCarryover = novel.writingMode === "continuation" ? null
+      : parseAdoptedAdaptationCarryoverContract(novel.creativeCarryoverContractJson);
+    const ownedNames = adaptationCarryover
+      ? [novel.title, ...mappedCharacterRoster.flatMap(({ name, aliases }) => [name, ...aliases])]
+      : [];
+    const adaptationForbiddenSourceProperNouns = getCarryoverSourceProperNouns(
+      adaptationCarryover?.adaptationFocus?.forbiddenSourceProperNouns, ownedNames,
+    );
 
     // Phase 2 缺陷6：合并 baseContextPackage 与 contextPackage 为单一构建。
     // 先用占位值构建 chapterWriteContext，再后置填充派生字段，消除字段手抄两遍。
     const sharedFields = {
+      confirmedChapterContract,
       chapter: {
         id: chapter.id,
         title: chapter.title,
@@ -527,6 +512,10 @@ export class GenerationContextAssembler {
         supportingContextText: "",
       },
       plan: mappedPlan,
+      narrativeProgressHint: buildNarrativeProgressHint(
+        chapter.order,
+        novel.estimatedChapterCount,
+      ),
       canonicalState,
       nextAction: resolvedStateDrivenContext.nextAction,
       chapterStateGoal: resolvedStateDrivenContext.chapterStateGoal,
@@ -535,16 +524,33 @@ export class GenerationContextAssembler {
       stateSnapshot: mappedStateSnapshot,
       openConflicts: mappedOpenConflicts,
       storyWorldSlice,
-      characterDynamics,
+      characterDynamics: characterDynamics && {
+        ...characterDynamics,
+        characters: characterDynamics.characters.map(item => {
+          const adjustment = canonicalCharacterMap.get(item.characterId)?.forwardAdjustment;
+          return {
+            ...item,
+            name: canonicalCharacterMap.get(item.characterId)?.name ?? item.name,
+            currentState: adjustment?.currentState !== undefined ? adjustment.currentState : item.currentState,
+            currentGoal: adjustment?.currentGoal !== undefined ? adjustment.currentGoal : item.currentGoal,
+          };
+        }),
+      },
+      characterMindStates,
+      characterDialogueGuidances,
       characterRoster: mappedCharacterRoster,
       characterHardFacts: mappedCharacterHardFacts,
       creativeDecisions: mappedCreativeDecisions,
       openAuditIssues: mappedOpenAuditIssues,
       previousChaptersSummary,
       previousChapterTail,
+      previousChapterContent: recentChapters[0]?.content ?? null,
       openingHint,
       continuation: runtimeContinuation,
       styleContext,
+      postGenerationStyleReviewEnabled: novel.postGenerationStyleReviewEnabled ?? true,
+      ...(adaptationForbiddenSourceProperNouns.length > 0 ? { adaptationForbiddenSourceProperNouns } : {}),
+      styleSignalPolicy: request.styleSignalPolicy,
       bookContract,
       macroConstraints,
       volumeWindow,
@@ -582,8 +588,12 @@ export class GenerationContextAssembler {
     // buildChapterWriteContext 仅需稳定字段，用 sharedFields + 占位派生字段构建
     const chapterWriteContext = buildChapterWriteContext({
       bookContract,
+      productionFoundationPrompt,
       macroConstraints,
       volumeWindow,
+      adaptationCarryoverGuidance: adaptationCarryover
+        ? formatCreativeCarryoverForChapterWriting(adaptationCarryover, chapter.order, ownedNames)
+        : null,
       contextPackage: {
         ...sharedFields,
         ragContext: "",
@@ -601,7 +611,11 @@ export class GenerationContextAssembler {
         beforeChapterOrder: chapter.order,
       });
       if (factEntries.length > 0) {
-        chapterWriteContext.completedMilestones = factEntries.map((entry) => entry.text);
+        // Milestones and state changes arrive as separate category lists. The
+        // prompt's recent window must follow chapter chronology across both.
+        chapterWriteContext.completedMilestones = [...factEntries]
+          .sort((left, right) => left.chapterOrder - right.chapterOrder)
+          .map((entry) => entry.text);
       }
     } catch (error) {
       console.warn("[context-assembler] fact ledger read failed, completedMilestones will be empty", {
@@ -642,9 +656,14 @@ export class GenerationContextAssembler {
     });
     let ragText = "";
     try {
+      const adjustedCharacterIds = canonicalState.characters.filter(item => item.forwardAdjustment).map(item => item.characterId).sort();
+      const visibleChapters = adjustedCharacterIds.length ? await prisma.chapter.findMany({
+        where: { novelId, order: { lte: chapter.order } }, select: { id: true }, orderBy: { order: "asc" },
+      }) : null;
       ragText = await ragServices.hybridRetrievalService.buildContextBlock(ragQuery, {
         novelId,
         currentChapterOrder: chapter.order,
+        ...(visibleChapters ? { chapterCharacterScope: { adjustedCharacterIds, visibleChapterIds: visibleChapters.map(item => item.id) } } : {}),
       });
     } catch {
       ragText = "";
@@ -659,6 +678,16 @@ export class GenerationContextAssembler {
       chapterReviewContext,
       chapterRepairContext,
     };
+    contextPackage.contextGatingDecisions = evaluateChapterContextProviderContracts({
+      stage: "write",
+      chapterOrder: chapter.order,
+      contextPackage,
+    });
+    const compressionLog = buildCompressionLog(
+      contextPackage.chapterWriteContext ? getAllContextBlocks(contextPackage) : [],
+      2600,
+    );
+    console.debug("[ctx-budget]", compressionLog);
 
     return {
       novel: { id: novel.id, title: novel.title },
@@ -681,7 +710,10 @@ export class GenerationContextAssembler {
   }
 
   private async buildOpeningConstraintHint(novelId: string, chapterOrder: number): Promise<string> {
-    const recentChapters = await prisma.chapter.findMany({
+    const active = await readActiveManuscriptChapters(prisma as never, novelId);
+    const recentChapters = active
+      ? active.filter(chapter => chapter.order < chapterOrder && chapter.content != null).slice(-OPENING_COMPARE_LIMIT).reverse()
+      : await prisma.chapter.findMany({
       where: {
         novelId,
         order: { lt: chapterOrder },
@@ -696,7 +728,7 @@ export class GenerationContextAssembler {
       .map((item) => ({
         order: item.order,
         title: item.title,
-        opening: extractOpening(item.content ?? ""),
+        opening: extractChapterOpening(item.content ?? "", OPENING_SLICE_LENGTH),
       }))
       .filter((item) => item.opening.length > 0);
 
@@ -704,9 +736,11 @@ export class GenerationContextAssembler {
       return "Recent openings: none.";
     }
 
+    const expressionEchoHint = buildRollingExpressionEchoHint(recentChapters);
     return [
-      "Recent openings (do not reuse the same opening structure or sentence starter):",
-      ...openingList.map((item) => `- Chapter ${item.order} ${item.title}: ${item.opening}`),
+      "近期章节开头与表达惯性（避免复用相同起手结构、句首或收尾余韵）：",
+      ...openingList.map((item) => `- 第 ${item.order} 章《${item.title}》开头：${item.opening}`),
+      ...(expressionEchoHint ? ["", expressionEchoHint] : []),
     ].join("\n");
   }
 }

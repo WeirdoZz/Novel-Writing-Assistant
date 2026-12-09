@@ -1,3 +1,4 @@
+import { DirectorTaskStateWriter } from "./state";
 import type { CharacterCastOption, VolumePlanDocument } from "@ai-novel/shared/types/novel";
 import type { DirectorConfirmRequest } from "@ai-novel/shared/types/novelDirector";
 import {
@@ -20,10 +21,7 @@ import type { NovelVolumeService } from "../volume/NovelVolumeService";
 import type { NovelWorkflowService } from "../workflow/NovelWorkflowService";
 import { recordAutoDirectorAutoApprovalFromTask } from "../../task/autoDirectorFollowUps/autoDirectorAutoApprovalAudit";
 import { normalizeDirectorMemoryScope } from "./runtime/autoDirectorMemorySafety";
-import {
-  buildWorkflowSeedPayload,
-  normalizeDirectorRunMode,
-} from "./runtime/novelDirectorHelpers";
+import { buildWorkflowSeedPayload, normalizeDirectorRunMode } from "./runtime/novelDirectorHelpers";
 import {
   type DirectorCharacterSetupPhaseResult,
   runDirectorCharacterSetupPhase,
@@ -48,6 +46,7 @@ import {
 } from "./workflowStepRuntime/WorkflowStepModule";
 import type { DirectorPipelinePhase } from "./recovery/novelDirectorRecovery";
 import { WorldContextGateway } from "../worldContext/WorldContextGateway";
+import type { NovelWorkflowStage } from "@ai-novel/shared/types/novelWorkflow";
 
 export interface DirectorPipelineRunInput {
   taskId: string;
@@ -127,6 +126,10 @@ export class NovelDirectorPipelineRuntime {
             approveCurrentGate: approval.approveCurrentGate,
             approveAutoExecutionScope: approval.approveAutoExecutionScope,
           });
+          if (this.isStageReview(input)) {
+            await this.pauseForStepReview(input, storyMacroModule);
+            return;
+          }
         }
         continue;
       }
@@ -142,11 +145,18 @@ export class NovelDirectorPipelineRuntime {
             approveCurrentGate: bookContractApproval.approveCurrentGate,
             approveAutoExecutionScope: bookContractApproval.approveAutoExecutionScope,
           });
+          if (this.isStageReview(input)) {
+            await this.pauseForStepReview(input, bookContractModule);
+            return;
+          }
         }
         continue;
       }
 
       if (phase === "world_setup") {
+        if (input.input.worldSetupMode === "skip") {
+          continue;
+        }
         const module = getDirectorPlanningStepModule("world_setup");
         if (!(await this.isModuleFactCompleted(module, input))) {
           await this.deps.runtimeOrchestrator.runStepModule({
@@ -157,6 +167,10 @@ export class NovelDirectorPipelineRuntime {
             approveCurrentGate: approval.approveCurrentGate,
             approveAutoExecutionScope: approval.approveAutoExecutionScope,
           });
+          if (this.isStageReview(input)) {
+            await this.pauseForStepReview(input, module);
+            return;
+          }
         }
         continue;
       }
@@ -175,6 +189,10 @@ export class NovelDirectorPipelineRuntime {
           approveAutoExecutionScope: approval.approveAutoExecutionScope,
         });
         if (isDirectorCharacterSetupPauseResult(result)) {
+          return;
+        }
+        if (this.isStageReview(input)) {
+          await this.pauseForStepReview(input, module);
           return;
         }
         continue;
@@ -197,6 +215,10 @@ export class NovelDirectorPipelineRuntime {
         if (paused === null) {
           return;
         }
+        if (this.isStageReview(input)) {
+          await this.pauseForStepReview(input, module);
+          return;
+        }
         continue;
       }
 
@@ -204,7 +226,9 @@ export class NovelDirectorPipelineRuntime {
       if (!currentWorkspace) {
         return;
       }
-      await this.runStructuredOutlineNode(input, currentWorkspace);
+      if (await this.runStructuredOutlineNode(input, currentWorkspace)) {
+        return;
+      }
       const executionContractSyncModule = getDirectorExecutionContractSyncStepModule();
       const structuredApproval = this.resolveRuntimeApproval(input, "structured_outline_ready");
       if (!(await this.isModuleFactCompleted(executionContractSyncModule, input))) {
@@ -216,6 +240,10 @@ export class NovelDirectorPipelineRuntime {
           approveCurrentGate: structuredApproval.approveCurrentGate,
           approveAutoExecutionScope: structuredApproval.approveAutoExecutionScope,
         });
+        if (this.isStageReview(input)) {
+          await this.pauseForStepReview(input, executionContractSyncModule);
+          return;
+        }
       }
       await this.maybeRunAutoApprovedChapters(input);
       return;
@@ -225,11 +253,14 @@ export class NovelDirectorPipelineRuntime {
   async runStructuredOutlineNode(
     input: DirectorPipelineRunInput,
     workspace: VolumePlanDocument,
-  ): Promise<void> {
+  ): Promise<boolean> {
     await this.assertOutlineStartAllowed(input, workspace);
     const approval = this.resolveRuntimeApproval(input, "structured_outline_ready");
     for (const module of getDirectorStructuredOutlineStepModules()) {
       if (module.id === "chapter.execution_contract.sync") {
+        continue;
+      }
+      if (this.isStageReview(input) && await this.isModuleFactCompleted(module, input)) {
         continue;
       }
       await this.deps.runtimeOrchestrator.runStepModule({
@@ -240,6 +271,75 @@ export class NovelDirectorPipelineRuntime {
         approveCurrentGate: approval.approveCurrentGate,
         approveAutoExecutionScope: approval.approveAutoExecutionScope,
       });
+      if (this.isStageReview(input)) {
+        await this.pauseForStepReview(input, module, workspace.volumes[0]?.id ?? null);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private isStageReview(input: Pick<DirectorPipelineRunInput, "input">): boolean {
+    return normalizeDirectorRunMode(input.input.runMode) === "stage_review";
+  }
+
+  private async pauseForStepReview(
+    input: DirectorPipelineRunInput,
+    module: WorkflowStepModuleDescriptor,
+    targetId: string | null = input.novelId,
+  ): Promise<void> {
+    const stage = this.resolveWorkflowStage(module);
+    const progress = module.defaultWaitingState?.progress ?? 0.5;
+    const stateWriter = new DirectorTaskStateWriter(this.deps.workflowService);
+    const directorTaskData = this.deps.buildDirectorSeedPayload(input.input, input.novelId, {
+      directorSession: {
+        runMode: "stage_review",
+        phase: stage === "structured_outline"
+          ? "structured_outline"
+          : stage === "character_setup"
+            ? "character_setup"
+            : stage === "world_setup"
+              ? "world_setup"
+            : stage === "volume_strategy"
+              ? "volume_strategy"
+              : "story_macro",
+        isBackgroundRunning: false,
+      },
+      stepReview: {
+        stepId: module.id,
+        nodeKey: module.nodeKey,
+        label: module.label,
+        targetType: module.targetType,
+        targetId,
+        completedAt: new Date().toISOString(),
+      },
+    });
+    await stateWriter.updateDirectorRunStateFromTaskData(input.taskId, directorTaskData);
+    await stateWriter.markWaitingCheckpoint(input.taskId, {
+      stage,
+      itemKey: module.defaultWaitingState?.itemKey ?? module.id,
+      itemLabel: `${module.label}已完成，请检查后继续`,
+      progress,
+      checkpointType: "step_review_required",
+      checkpointSummary: `${module.label}已生成。你可以检查、AI 完善或重新生成当前步骤，确认后再继续下一步。`,
+    });
+  }
+
+  private resolveWorkflowStage(module: WorkflowStepModuleDescriptor): NovelWorkflowStage {
+    const stage = module.defaultWaitingState?.stage ?? module.stage;
+    switch (stage) {
+      case "story_macro":
+      case "world_setup":
+      case "character_setup":
+      case "volume_strategy":
+      case "structured_outline":
+      case "chapter_execution":
+      case "quality_repair":
+      case "project_setup":
+      case "auto_director":
+        return stage;
+      default:
+        return "auto_director";
     }
   }
 
@@ -361,9 +461,21 @@ export class NovelDirectorPipelineRuntime {
         normalizeDirectorAutoApprovalConfig(input.input.autoApproval),
         approvalPointCode as DirectorAutoApprovalPointCode,
       );
+    const isPreparationHandoffGate = runMode === "auto_to_ready"
+      && Boolean(approvalPointCode);
     return {
-      approveCurrentGate: Boolean(input.approveCurrentGate || isFullBookAutopilot || isAuthorizedAutoToExecutionGate),
-      approveAutoExecutionScope: Boolean(input.approveAutoExecutionScope || isFullBookAutopilot || isAuthorizedAutoToExecutionGate),
+      approveCurrentGate: Boolean(
+        input.approveCurrentGate
+        || isFullBookAutopilot
+        || isAuthorizedAutoToExecutionGate
+        || isPreparationHandoffGate
+      ),
+      approveAutoExecutionScope: Boolean(
+        input.approveAutoExecutionScope
+        || isFullBookAutopilot
+        || isAuthorizedAutoToExecutionGate
+        || isPreparationHandoffGate
+      ),
     };
   }
 
@@ -381,7 +493,7 @@ export class NovelDirectorPipelineRuntime {
       },
       callbacks: {
         markDirectorTaskRunning: (runningTaskId, stage, itemKey, itemLabel, progress, options) => (
-          this.deps.runtimeOrchestrator.markTaskRunning(runningTaskId, stage, itemKey, itemLabel, progress, {
+          this.deps.runtimeOrchestrator.markRunning(runningTaskId, stage, itemKey, itemLabel, progress, {
             ...options,
             novelId,
           })
@@ -405,7 +517,7 @@ export class NovelDirectorPipelineRuntime {
       },
       callbacks: {
         markDirectorTaskRunning: (runningTaskId, stage, itemKey, itemLabel, progress, options) => (
-          this.deps.runtimeOrchestrator.markTaskRunning(runningTaskId, stage, itemKey, itemLabel, progress, {
+          this.deps.runtimeOrchestrator.markRunning(runningTaskId, stage, itemKey, itemLabel, progress, {
             ...options,
             novelId,
           })
@@ -451,6 +563,11 @@ export class NovelDirectorPipelineRuntime {
         model?: string;
         temperature?: number;
         storyInput?: string;
+        novelId?: string;
+        taskId?: string;
+        stage?: string;
+        itemKey?: string;
+        entrypoint?: string;
       }) => {
         const reusableOption = await this.findReusableDirectorCharacterCastOption(targetNovelId);
         if (reusableOption) {
@@ -495,7 +612,7 @@ export class NovelDirectorPipelineRuntime {
       callbacks: {
         buildDirectorSeedPayload: (request, takeoverNovelId, extra) => this.deps.buildDirectorSeedPayload(request, takeoverNovelId, extra),
         markDirectorTaskRunning: (runningTaskId, stage, itemKey, itemLabel, progress, options) => (
-          this.deps.runtimeOrchestrator.markTaskRunning(runningTaskId, stage, itemKey, itemLabel, progress, {
+          this.deps.runtimeOrchestrator.markRunning(runningTaskId, stage, itemKey, itemLabel, progress, {
             ...options,
             novelId,
           })
@@ -523,7 +640,7 @@ export class NovelDirectorPipelineRuntime {
       callbacks: {
         buildDirectorSeedPayload: (request, takeoverNovelId, extra) => this.deps.buildDirectorSeedPayload(request, takeoverNovelId, extra),
         markDirectorTaskRunning: (runningTaskId, stage, itemKey, itemLabel, progress, options) => (
-          this.deps.runtimeOrchestrator.markTaskRunning(runningTaskId, stage, itemKey, itemLabel, progress, {
+          this.deps.runtimeOrchestrator.markRunning(runningTaskId, stage, itemKey, itemLabel, progress, {
             ...options,
             novelId,
           })
@@ -553,7 +670,7 @@ export class NovelDirectorPipelineRuntime {
       callbacks: {
         buildDirectorSeedPayload: (request, takeoverNovelId, extra) => this.deps.buildDirectorSeedPayload(request, takeoverNovelId, extra),
         markDirectorTaskRunning: (runningTaskId, stage, itemKey, itemLabel, progress, options) => (
-          this.deps.runtimeOrchestrator.markTaskRunning(runningTaskId, stage, itemKey, itemLabel, progress, {
+          this.deps.runtimeOrchestrator.markRunning(runningTaskId, stage, itemKey, itemLabel, progress, {
             ...options,
             novelId,
           })

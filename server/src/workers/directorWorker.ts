@@ -1,9 +1,13 @@
-import "dotenv/config";
+import "../platform/deployment/demo/environment";
+import {isDemoSandbox} from "../platform/deployment/demo/config";
 import { ensureRuntimeDatabaseReady } from "../db/runtimeMigrations";
+import { TimelineFinalizationStore } from "../modules/timeline";
 import { loadProviderApiKeys } from "../llm/factory";
 import { initializeRagSettingsCompatibility } from "../services/settings/RagCompatibilityBootstrapService";
+import { qualityDebtSettingsService } from "../services/settings/QualityDebtSettingsService";
 import { DirectorCommandExecutor } from "../services/novel/director/commands/DirectorCommandExecutor";
 import { DirectorTaskQueue, type DirectorTaskQueueOptions } from "./DirectorTaskQueue";
+import { DirectorTaskHealingSweep } from "./directorTaskHealingSweep";
 import { taskDispatcher } from "./TaskDispatcher";
 
 // DirectorWorker 通常由 app.ts 的 initializeBackgroundServices() 在同进程内启动。
@@ -12,6 +16,7 @@ import { taskDispatcher } from "./TaskDispatcher";
 export interface DirectorWorkerDeps {
   queue: DirectorTaskQueue;
   commandExecutor: { execute: DirectorCommandExecutor["execute"] };
+  healingSweep?: { run(): Promise<void> };
 }
 
 /**
@@ -26,6 +31,8 @@ export class DirectorWorker {
   private stopped = false;
   private readonly queue: DirectorTaskQueue;
   private readonly commandExecutor: DirectorWorkerDeps["commandExecutor"];
+  private readonly healingSweep: { run(): Promise<void> };
+  private healingTimer: NodeJS.Timeout | null = null;
 
   constructor(options?: DirectorTaskQueueOptions);
   constructor(deps: DirectorWorkerDeps);
@@ -33,14 +40,18 @@ export class DirectorWorker {
     if (arg && "queue" in arg) {
       this.queue = arg.queue;
       this.commandExecutor = arg.commandExecutor;
+      this.healingSweep = arg.healingSweep ?? new DirectorTaskHealingSweep();
     } else {
       this.queue = new DirectorTaskQueue(arg);
       this.commandExecutor = new DirectorCommandExecutor();
+      this.healingSweep = new DirectorTaskHealingSweep();
     }
   }
 
   stop(): void {
     this.stopped = true;
+    if (this.healingTimer) clearInterval(this.healingTimer);
+    this.healingTimer = null;
     taskDispatcher.notify();
   }
 
@@ -48,6 +59,17 @@ export class DirectorWorker {
     console.log(
       `[director.worker] started workerId=${this.queue.workerId} slots=${this.queue.executionSlots} pollMs=${this.queue.pollMs} leaseMs=${this.queue.leaseMs}`,
     );
+
+    await this.healingSweep.run().catch((error) => {
+      console.error("[director.worker] initial healing sweep failed", error);
+    });
+    if (this.stopped) return;
+    this.healingTimer = setInterval(() => {
+      void this.healingSweep.run().catch((error) => {
+        console.error("[director.worker] periodic healing sweep failed", error);
+      });
+    }, 60_000);
+    this.healingTimer.unref();
 
     const runners = Array.from({ length: this.queue.executionSlots }, (_, i) =>
       this.runSlot(`slot-${i + 1}`),
@@ -109,9 +131,14 @@ export class DirectorWorker {
 }
 
 async function bootstrap(): Promise<void> {
+  if (isDemoSandbox()) throw new Error("体验空间使用访客进程内的导演服务。");
   await ensureRuntimeDatabaseReady();
+  await new TimelineFinalizationStore().markPreexistingRunningAsStale();
   await initializeRagSettingsCompatibility().catch((error) => {
     console.warn("[director.worker] failed to initialize RAG compatibility settings.", error);
+  });
+  await qualityDebtSettingsService.warnIfAutoPromotionEnabled().catch((error) => {
+    console.warn("[director.worker] failed to inspect pending review auto-promotion settings.", error);
   });
   await loadProviderApiKeys().catch((error) => {
     console.warn("[director.worker] failed to load provider API keys from database.", error);

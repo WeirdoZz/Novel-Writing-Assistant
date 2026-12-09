@@ -9,11 +9,29 @@ import type {
   NovelStoryMode,
   PlotBeat,
 } from "@ai-novel/shared/types/novel";
+import type { ImageAsset, ImageTaskStatus } from "@ai-novel/shared/types/image";
+
+export interface NovelWorkspaceEntry {
+  directorVersion?: "v1" | "v2";
+  directorEpoch?: number;
+  /** App-owned creation entry; it never grants generation or recovery authority. */
+  workspaceSourceRoute?: string | null;
+}
+
+export function getNovelWorkflowAttention(
+  task?: Pick<NovelAutoDirectorTaskSummary, "status" | "pendingManualRecovery"> | null,
+): "recovery" | "confirmation" | null {
+  if (task?.pendingManualRecovery) {
+    return "recovery";
+  }
+  return task?.status === "waiting_approval" ? "confirmation" : null;
+}
 
 export type NovelListItem = Pick<
   Novel,
   | "id"
   | "title"
+  | "penName"
   | "description"
   | "targetAudience"
   | "bookSellingPoint"
@@ -21,13 +39,21 @@ export type NovelListItem = Pick<
   | "first30ChapterPromise"
   | "commercialTags"
   | "status"
+  | "writingLanguage"
   | "writingMode"
   | "projectMode"
+  | "creationExperience"
+  | "narrativeForm"
+  | "targetWordCount"
+  | "derivedFromNovelId"
+  | "writingPlatform"
+  | "writingPlatformProfileVersion"
   | "narrativePov"
   | "pacePreference"
   | "styleTone"
   | "emotionIntensity"
   | "aiFreedom"
+  | "postGenerationStyleReviewEnabled"
   | "defaultChapterLength"
   | "estimatedChapterCount"
   | "projectStatus"
@@ -38,6 +64,8 @@ export type NovelListItem = Pick<
   | "sourceKnowledgeDocumentId"
   | "continuationBookAnalysisId"
   | "continuationBookAnalysisSections"
+  | "referenceBookAnalysisId"
+  | "referenceBookAnalysisSections"
   | "genreId"
   | "primaryStoryModeId"
   | "secondaryStoryModeId"
@@ -45,7 +73,13 @@ export type NovelListItem = Pick<
   | "tokenUsage"
   | "createdAt"
   | "updatedAt"
-> & {
+> & NovelWorkspaceEntry & {
+  bookProgress?: import("@ai-novel/shared/types/director/bookProgress").NovelBookProgress;
+  primaryCover?: ImageAsset | null;
+  coverGeneration?: {
+    taskId: string;
+    status: ImageTaskStatus;
+  } | null;
   _count: {
     chapters: number;
     characters: number;
@@ -61,6 +95,7 @@ export type NovelListItem = Pick<
     worldType?: string | null;
   } | null;
   latestAutoDirectorTask?: NovelAutoDirectorTaskSummary | null;
+  latestCreationStudioTask?: NovelAutoDirectorTaskSummary | null;
 };
 
 export interface NovelListResponse {
@@ -71,7 +106,7 @@ export interface NovelListResponse {
   totalPages: number;
 }
 
-export interface NovelDetailResponse extends Novel {
+export interface NovelDetailResponse extends Novel, NovelWorkspaceEntry {
   chapters: Chapter[];
   characters: Character[];
   bible?: NovelBible | null;
@@ -153,7 +188,7 @@ export function buildNovelExportFallbackFileName(
   format: NovelExportFormat,
   scope: NovelExportScope = "full",
 ): string {
-  const extension = format === "markdown" ? "md" : format === "json" ? "json" : "txt";
+  const extension = format === "markdown" ? "md" : format === "zip" ? "zip" : format === "json" ? "json" : "txt";
   const scopeSuffix = scope === "full" ? "" : `-${scope}`;
   return `${sanitizeFileNamePart(title)}${scopeSuffix}-${buildExportTimestamp()}.${extension}`;
 }

@@ -1,37 +1,130 @@
+import { getLocale, i18n as uiI18n, useTranslation as useUiTranslation, toUiText as uiTextValue } from "@/i18n";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { deleteGenre, flattenGenreTreeOptions, getGenreTree, type GenreTreeNode } from "@/api/genre";
+import { useSearchParams } from "react-router-dom";
+import {
+  BookOpen,
+  CircleAlert,
+  FileText,
+  Layers3,
+  LoaderCircle,
+  Plus,
+  Sparkles,
+  Tags,
+} from "lucide-react";
+import {
+  deleteGenre,
+  filterGenreTreeForLanguage,
+  flattenGenreTreeOptions,
+  getGenreTree,
+  type GenreTreeNode,
+} from "@/api/genre";
 import { queryKeys } from "@/api/queryKeys";
+import {
+  AssetLibraryEmptyState,
+  AssetLibraryHeader,
+  AssetLibraryRecommendation,
+  AssetLibrarySection,
+  AssetLibraryStatusGrid,
+  type AssetLibraryStatusItem,
+} from "@/components/assetLibrary";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { toast } from "@/components/ui/toast";
 import GenreCreateDialog from "./components/GenreCreateDialog";
 import GenreEditDialog from "./components/GenreEditDialog";
-import GenreTreeItem from "./components/GenreTreeItem";
-import { collectDescendantIds, countGenres, findGenreNode } from "./genreManagement.shared";
+import GenreTreeBrowser from "./components/GenreTreeBrowser";
+import {
+  collectDescendantIds,
+  countGenreNovelBindingsInSubtree,
+  countGenres,
+  findGenreNode,
+} from "./genreManagement.shared";
 
 export default function GenreManagementPage() {
+  useUiTranslation("genres");
+  const [searchParams] = useSearchParams();
   const queryClient = useQueryClient();
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [defaultParentId, setDefaultParentId] = useState("");
   const [editingGenreId, setEditingGenreId] = useState("");
+  const [showAllLanguages, setShowAllLanguages] = useState(false);
 
   const genreTreeQuery = useQuery({
     queryKey: queryKeys.genres.all,
     queryFn: getGenreTree,
   });
 
-  const genreTree = genreTreeQuery.data?.data ?? [];
+  const currentLocale = getLocale();
+  const fullGenreTree = genreTreeQuery.data?.data ?? [];
+  const genreTree = useMemo(
+    () => (showAllLanguages ? fullGenreTree : filterGenreTreeForLanguage(fullGenreTree, currentLocale)),
+    [currentLocale, fullGenreTree, showAllLanguages],
+  );
   const parentOptions = useMemo(() => flattenGenreTreeOptions(genreTree), [genreTree]);
   const totalGenres = useMemo(() => countGenres(genreTree), [genreTree]);
+  const linkedNovelCount = useMemo(
+    () => genreTree.reduce((total, node) => total + countGenreNovelBindingsInSubtree(node), 0),
+    [genreTree],
+  );
+  const describedGenreCount = useMemo(
+    () => parentOptions.filter((option) => Boolean(option.description?.trim())).length,
+    [parentOptions],
+  );
+  const firstGenreWithoutDescription = useMemo(
+    () => parentOptions.find((option) => !option.description?.trim()) ?? null,
+    [parentOptions],
+  );
   const editingGenre = useMemo(
-    () => (editingGenreId ? findGenreNode(genreTree, editingGenreId) : null),
-    [editingGenreId, genreTree],
+    () => (editingGenreId ? findGenreNode(fullGenreTree, editingGenreId) : null),
+    [editingGenreId, fullGenreTree],
   );
   const blockedParentIds = useMemo(
     () => editingGenre ? new Set([editingGenre.id, ...collectDescendantIds(editingGenre)]) : new Set<string>(),
     [editingGenre],
   );
+  const statusUnavailable = genreTreeQuery.isLoading || genreTreeQuery.isError;
+  const statusItems = useMemo<AssetLibraryStatusItem[]>(() => [
+    {
+      key: "genres",
+      label: uiI18n.t("genreBase", {ns: "genres"}),
+      value: statusUnavailable ? "—" : totalGenres,
+      detail: uiI18n.t("statusGenresDetail", {ns: "genres"}),
+      icon: Tags,
+      tone: statusUnavailable ? "neutral" : "info",
+    },
+    {
+      key: "roots",
+      label: uiI18n.t("statusRootCategories", {ns: "genres"}),
+      value: statusUnavailable ? "—" : genreTree.length,
+      detail: uiI18n.t("statusRootCategoriesDetail", {ns: "genres"}),
+      icon: Layers3,
+    },
+    {
+      key: "novels",
+      label: uiI18n.t("statusLinkedNovels", {ns: "genres"}),
+      value: statusUnavailable ? "—" : linkedNovelCount,
+      detail: uiI18n.t("statusLinkedNovelsDetail", {ns: "genres"}),
+      icon: BookOpen,
+      tone: statusUnavailable ? "neutral" : linkedNovelCount > 0 ? "success" : "neutral",
+    },
+    {
+      key: "descriptions",
+      label: uiI18n.t("statusDescriptions", {ns: "genres"}),
+      value: statusUnavailable ? "—" : `${describedGenreCount}/${totalGenres}`,
+      detail: uiI18n.t("statusDescriptionsDetail", {ns: "genres"}),
+      icon: FileText,
+      tone: statusUnavailable
+        ? "neutral"
+        : totalGenres > describedGenreCount ? "warning" : "success",
+    },
+  ], [
+    currentLocale,
+    describedGenreCount,
+    genreTree.length,
+    linkedNovelCount,
+    statusUnavailable,
+    totalGenres,
+  , uiI18n.resolvedLanguage]);
 
   const deleteMutation = useMutation({
     mutationFn: (genreId: string) => deleteGenre(genreId),
@@ -63,8 +156,64 @@ export default function GenreManagementPage() {
     deleteMutation.mutate(genre.id);
   };
 
+  const recommendation = genreTreeQuery.isError ? (
+    <AssetLibraryRecommendation
+      icon={CircleAlert}
+      title={uiI18n.t("reloadGenreBase", {ns: "genres"})}
+      description={uiI18n.t("genreLoadErrorDescription", {ns: "genres"})}
+      tone="danger"
+      action={(
+        <Button type="button" variant="outline" onClick={() => void genreTreeQuery.refetch()}>{uiI18n.t("reload", {ns: "genres"})}</Button>
+      )}
+    />
+  ) : genreTreeQuery.isLoading ? (
+    <AssetLibraryRecommendation
+      icon={LoaderCircle}
+      title={uiI18n.t("checkingGenreBaseStatus", {ns: "genres"})}
+      description={uiI18n.t("checkingGenreBaseStatusDescription", {ns: "genres"})}
+      tone="neutral"
+    />
+  ) : totalGenres === 0 ? (
+    <AssetLibraryRecommendation
+      icon={Sparkles}
+      title={uiI18n.t("createFirstGenreBaseTree", {ns: "genres"})}
+      description={uiI18n.t("createFirstGenreBaseTreeDescription", {ns: "genres"})}
+      action={(
+        <Button type="button" onClick={handleCreateRoot}>
+          <Plus className="h-4 w-4" aria-hidden="true" />
+          {uiI18n.t("createGenreBase", {ns: "genres"})}</Button>
+      )}
+    />
+  ) : firstGenreWithoutDescription ? (
+    <AssetLibraryRecommendation
+      icon={FileText}
+      title={uiI18n.t("addGenreDescriptionForName", {ns: "genres", name: uiTextValue((firstGenreWithoutDescription.name), "template")})}
+      description={uiI18n.t("genreDescriptionHelp", {ns: "genres"})}
+      tone="warning"
+      action={(
+        <Button
+          type="button"
+          variant="outline"
+          onClick={() => setEditingGenreId(firstGenreWithoutDescription.id)}
+        >{uiI18n.t("addDescription", {ns: "genres"})}</Button>
+      )}
+    />
+  ) : (
+    <AssetLibraryRecommendation
+      icon={Sparkles}
+      title={uiI18n.t("genreBaseSupportsBookCreation", {ns: "genres"})}
+      description={uiI18n.t("genreDescriptionsCoverageHint", {ns: "genres"})}
+      tone="success"
+      action={(
+        <Button type="button" variant="outline" onClick={handleCreateRoot}>
+          <Plus className="h-4 w-4" aria-hidden="true" />
+          {uiI18n.t("expandGenres", {ns: "genres"})}</Button>
+      )}
+    />
+  );
+
   return (
-    <div className="space-y-4">
+    <div className="flex min-h-full flex-1 flex-col gap-5">
       <GenreCreateDialog
         open={createDialogOpen}
         onOpenChange={setCreateDialogOpen}
@@ -84,52 +233,80 @@ export default function GenreManagementPage() {
         blockedParentIds={blockedParentIds}
       />
 
-      <Card>
-        <CardHeader className="flex flex-row items-start justify-between gap-4">
-          <div className="space-y-1">
-            <CardTitle>题材基底库</CardTitle>
-            <CardDescription>
-              按树结构维护作品的题材基底，例如修仙、玄幻、都市、历史架空。它回答的是“这是什么书”，会作为小说项目的正式题材资产，而不是临时输入字段。
-            </CardDescription>
-          </div>
-          <div className="flex flex-col items-end gap-2">
-            <div className="text-sm text-muted-foreground">当前题材基底数：{totalGenres}</div>
-            <Button type="button" onClick={handleCreateRoot}>
-              新建题材基底树
+      <AssetLibraryHeader
+        icon={Tags}
+        context={uiI18n.t("headerContext", {ns: "genres"})}
+        title={uiI18n.t("genreBaseLibrary", {ns: "genres"})}
+        description={uiI18n.t("genreBaseLibraryDescription", {ns: "genres"})}
+        actions={(
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" variant="outline" onClick={() => setShowAllLanguages((prev) => !prev)}>
+              {showAllLanguages
+                ? uiI18n.t("currentLanguageOnly", {ns: "common"})
+                : uiI18n.t("showAllLanguages", {ns: "common"})}
             </Button>
+            <Button type="button" onClick={handleCreateRoot}>
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              {uiI18n.t("createGenreBaseTreeTitle", {ns: "genres"})}</Button>
           </div>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          {genreTreeQuery.isLoading ? (
-            <div className="text-sm text-muted-foreground">正在加载题材基底树...</div>
-          ) : null}
+        )}
+      />
 
-          {!genreTreeQuery.isLoading && genreTree.length === 0 ? (
-            <div className="rounded-xl border border-dashed p-6 text-center">
-              <div className="text-sm font-medium text-foreground">还没有任何题材基底</div>
-              <div className="mt-1 text-sm text-muted-foreground">
-                可以先手动建一个根题材基底，也可以直接用 AI 生成一个完整层级。
-              </div>
-              <div className="mt-4">
-                <Button type="button" onClick={handleCreateRoot}>
-                  开始创建
-                </Button>
-              </div>
-            </div>
-          ) : null}
+      <AssetLibraryStatusGrid items={statusItems} />
 
-          {genreTree.map((node) => (
-            <GenreTreeItem
-              key={node.id}
-              node={node}
-              onCreateChild={handleCreateChild}
-              onEdit={setEditingGenreId}
-              onDelete={handleDelete}
-              deletingId={deleteMutation.isPending ? deleteMutation.variables : undefined}
-            />
-          ))}
-        </CardContent>
-      </Card>
+      {recommendation}
+
+      <AssetLibrarySection
+        fill
+        title={uiI18n.t("genreStructure", {ns: "genres"})}
+        description={uiI18n.t("genreStructureDescription", {ns: "genres"})}
+      >
+        {genreTreeQuery.isLoading ? (
+          <div
+            className="flex min-h-40 flex-col items-center justify-center rounded-md border border-dashed border-border px-5 py-8 text-center"
+            role="status"
+          >
+            <LoaderCircle className="h-6 w-6 animate-spin text-muted-foreground" aria-hidden="true" />
+            <div className="mt-3 text-sm font-semibold text-foreground">{uiI18n.t("loadingGenreStructure", {ns: "genres"})}</div>
+            <div className="mt-1 text-sm text-muted-foreground">{uiI18n.t("genreSyncPleaseWait", {ns: "genres"})}</div>
+          </div>
+        ) : null}
+
+        {genreTreeQuery.isError ? (
+          <AssetLibraryEmptyState
+            icon={CircleAlert}
+            title={uiI18n.t("genreBaseLoadFailed", {ns: "genres"})}
+            description={uiI18n.t("genreBaseLoadFailedDescription", {ns: "genres"})}
+            action={(
+              <Button type="button" variant="outline" onClick={() => void genreTreeQuery.refetch()}>{uiI18n.t("reload", {ns: "genres"})}</Button>
+            )}
+          />
+        ) : null}
+
+        {!genreTreeQuery.isLoading && !genreTreeQuery.isError && genreTree.length === 0 ? (
+          <AssetLibraryEmptyState
+            icon={Tags}
+            title={uiI18n.t("noGenreBaseForBooks", {ns: "genres"})}
+            description={uiI18n.t("createFirstGenreHint", {ns: "genres"})}
+            action={(
+              <Button type="button" onClick={handleCreateRoot}>
+                <Plus className="h-4 w-4" aria-hidden="true" />
+                {uiI18n.t("createFirstGenreTree", {ns: "genres"})}</Button>
+            )}
+          />
+        ) : null}
+
+        {!genreTreeQuery.isLoading && !genreTreeQuery.isError && genreTree.length > 0 ? (
+          <GenreTreeBrowser
+            nodes={genreTree}
+            initialSelectedId={searchParams.get("selectedId") ?? ""}
+            onCreateChild={handleCreateChild}
+            onEdit={setEditingGenreId}
+            onDelete={handleDelete}
+            deletingId={deleteMutation.isPending ? deleteMutation.variables : undefined}
+          />
+        ) : null}
+      </AssetLibrarySection>
     </div>
   );
 }

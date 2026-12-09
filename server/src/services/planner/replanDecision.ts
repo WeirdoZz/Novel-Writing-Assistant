@@ -20,7 +20,7 @@ type ReplanSignal =
 
 type WindowMode = "forward" | "surrounding";
 type ReplanAction = "continue_with_warning" | "local_patch_plan" | "stop_for_replan";
-const OVERDUE_PAYOFF_STOP_WINDOW = 3;
+type ReplanScope = "local_window" | "global_book";
 
 export interface ReplanDecisionInput {
   requestedWindowSize?: number | null;
@@ -38,6 +38,7 @@ export interface ReplanDecisionInput {
   chapterStateGoal?: ChapterStateGoal | null;
   protectedSecrets?: string[] | null;
   forceRecommended?: boolean;
+  scope?: ReplanScope;
 }
 
 export interface ReplanDecision extends ReplanRecommendation {
@@ -52,6 +53,7 @@ export interface ReplanDecision extends ReplanRecommendation {
   windowReason: string;
   whyTheseChapters: string;
   action: ReplanAction;
+  scope: ReplanScope;
 }
 
 function uniqueStrings(items: Array<string | null | undefined>): string[] {
@@ -83,7 +85,11 @@ function clampWindowSize(value?: number | null): number {
 function collectBlockingIssues(auditReports?: AuditReport[] | null): AuditIssue[] {
   return (auditReports ?? [])
     .flatMap((report) => report.issues)
-    .filter((issue) => issue.status === "open" && (issue.severity === "high" || issue.severity === "critical"));
+    .filter((issue) => (
+      issue.status === "open"
+      && (issue.severity === "high" || issue.severity === "critical")
+      && !issue.code.startsWith("prose_")
+    ));
 }
 
 function collectBlockingLedgerKeys(
@@ -132,9 +138,8 @@ function resolveAnchorChapterOrder(signal: ReplanSignal, input: ReplanDecisionIn
 }
 
 function pickSignal(input: ReplanDecisionInput, blockingIssues: AuditIssue[], blockingLedgerKeys: string[]): ReplanSignal {
-  const overdueCount = (input.ledgerSummary?.overdueCount ?? 0) + blockingLedgerKeys.length;
-  if (overdueCount > 0) {
-    return "overdue_payoff";
+  if (input.forceRecommended) {
+    return "manual_request";
   }
   if (input.nextAction === "replan") {
     return "next_action_replan";
@@ -142,51 +147,24 @@ function pickSignal(input: ReplanDecisionInput, blockingIssues: AuditIssue[], bl
   if (blockingIssues.length > 0) {
     return "blocking_audit";
   }
-  // Urgent payoff state is a generation obligation; only overdue or audited failure should interrupt with replan.
-  if (input.forceRecommended) {
-    return "manual_request";
+  const overdueCount = (input.ledgerSummary?.overdueCount ?? 0) + blockingLedgerKeys.length;
+  if (overdueCount > 0) {
+    return "overdue_payoff";
   }
   return "stable";
 }
 
-function maxOverdueDistance(input: ReplanDecisionInput): number {
-  const currentOrder = pickFallbackAnchor(input);
-  if (!currentOrder) {
-    return 0;
-  }
-  return Math.max(0, ...(input.snapshot?.narrative.overduePayoffs ?? []).map((item) => {
-    const deadline = item.targetEndChapterOrder ?? item.targetStartChapterOrder ?? null;
-    return typeof deadline === "number" ? currentOrder - deadline : 0;
-  }));
-}
-
-function overduePayoffAffectsCurrentChapter(input: ReplanDecisionInput): boolean {
-  const currentOrder = pickFallbackAnchor(input);
-  if (!currentOrder) {
-    return false;
-  }
-  const goalPayoffs = uniqueStrings(input.chapterStateGoal?.targetPayoffs ?? []);
-  return (input.snapshot?.narrative.overduePayoffs ?? []).some((item) => {
-    const inCurrentWindow = typeof item.targetStartChapterOrder === "number"
-      && typeof item.targetEndChapterOrder === "number"
-      && item.targetStartChapterOrder <= currentOrder
-      && item.targetEndChapterOrder >= currentOrder;
-    const explicitlyTargeted = goalPayoffs.some((goal) => goal.includes(item.title) || item.title.includes(goal));
-    return inCurrentWindow || explicitlyTargeted;
-  });
-}
-
-function resolveReplanAction(signal: ReplanSignal, input: ReplanDecisionInput): ReplanAction {
-  if (input.forceRecommended || signal === "manual_request" || signal === "next_action_replan") {
+function resolveReplanAction(signal: ReplanSignal, input: ReplanDecisionInput, scope: ReplanScope): ReplanAction {
+  if (scope === "global_book") {
     return "stop_for_replan";
+  }
+  if (input.forceRecommended || signal === "manual_request" || signal === "next_action_replan") {
+    return "local_patch_plan";
   }
   if (signal === "blocking_audit") {
     return "local_patch_plan";
   }
   if (signal === "overdue_payoff") {
-    if (overduePayoffAffectsCurrentChapter(input) || maxOverdueDistance(input) >= OVERDUE_PAYOFF_STOP_WINDOW) {
-      return "stop_for_replan";
-    }
     return "continue_with_warning";
   }
   return "continue_with_warning";
@@ -288,8 +266,8 @@ function buildTriggerReason(signal: ReplanSignal, input: ReplanDecisionInput, bl
   if (signal === "overdue_payoff") {
     const titles = uniqueStrings((input.snapshot?.narrative.overduePayoffs ?? []).map((item) => item.title)).slice(0, 2);
     return titles.length > 0
-      ? `canonical 状态显示 payoff 已逾期：${titles.join("；")}。`
-      : `canonical 状态显示存在逾期 payoff，需要重排后续章节。`;
+      ? `canonical 状态显示 payoff 已逾期：${titles.join("；")}，作为章节级质量债继续跟进。`
+      : `canonical 状态显示存在逾期 payoff，作为章节级质量债继续跟进。`;
   }
   if (signal === "next_action_replan") {
     return `状态驱动决策已切到 replan，说明当前章节目标与现有计划窗口失配。`;
@@ -315,6 +293,9 @@ function buildWindowReason(signal: ReplanSignal, anchorChapterOrder: number | nu
     ? ` 同时要守住“${protectedSecrets.slice(0, 2).join("；")}”这类未公开信息。`
     : "";
   if (signal === "overdue_payoff") {
+    if (affectedChapterOrders.length === 0) {
+      return `${chapterLabel}只用于定位逾期承诺；系统不会仅凭逾期距离或当前章引用自动选择重规划窗口。${secretHint}`.trim();
+    }
     return `以${chapterLabel}为锚点，窗口覆盖 ${formatOrders(affectedChapterOrders)}，因为逾期 payoff 往往需要补铺垫、兑现和兑现后的余波连续联动。${secretHint}`.trim();
   }
   if (signal === "blocking_audit") {
@@ -360,7 +341,8 @@ export function buildReplanDecision(input: ReplanDecisionInput): ReplanDecision 
   ]);
   const blockingLedgerKeys = collectBlockingLedgerKeys(input.blockingLedgerKeys, input.snapshot);
   const signal = pickSignal(input, blockingIssues, blockingLedgerKeys);
-  const action = resolveReplanAction(signal, input);
+  const scope = input.scope === "global_book" ? "global_book" : "local_window";
+  const action = resolveReplanAction(signal, input, scope);
   const recommended = action !== "continue_with_warning"
     && (
       input.forceRecommended
@@ -387,7 +369,11 @@ export function buildReplanDecision(input: ReplanDecisionInput): ReplanDecision 
   );
   return {
     recommended,
-    reason: recommended ? triggerReason : "当前没有阻塞性状态信号，无需重规划后续章节。",
+    reason: recommended
+      ? triggerReason
+      : signal === "overdue_payoff"
+        ? "逾期承诺已记录为章节级质量债，后续章节继续执行。"
+        : "当前没有阻塞性状态信号，无需重规划后续章节。",
     blockingIssueIds,
     blockingLedgerKeys,
     affectedChapterOrders,
@@ -396,6 +382,7 @@ export function buildReplanDecision(input: ReplanDecisionInput): ReplanDecision 
     windowReason,
     whyTheseChapters: buildWhyTheseChapters(signal, affectedChapterOrders, input.chapterStateGoal),
     action,
+    scope,
     signal,
     triggerType: input.triggerType?.trim() || "state_driven",
     sourceIssueIds: uniqueStrings(input.sourceIssueIds ?? []),

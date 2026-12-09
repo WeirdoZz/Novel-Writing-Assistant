@@ -1,3 +1,4 @@
+import { DirectorTaskStateWriter } from "../state";
 import {
   DIRECTOR_RUN_MODES,
   isDirectorAutoExecutionRunMode,
@@ -12,9 +13,8 @@ import type { NovelVolumeService } from "../../volume/NovelVolumeService";
 import type { NovelWorkflowService } from "../../workflow/NovelWorkflowService";
 import {
   buildNovelEditResumeTarget,
-  parseResumeTarget,
-  parseSeedPayload,
 } from "../../workflow/novelWorkflow.shared";
+import { DirectorStateReader, toDirectorTaskDataView } from "../state/DirectorStateReader";
 import { normalizeDirectorMemoryScope } from "./autoDirectorMemorySafety";
 import { DirectorRecoveryNotNeededError } from "./novelDirectorErrors";
 import {
@@ -32,10 +32,12 @@ import {
 import { getDirectorExecutionNodeAdapter } from "../phases/novelDirectorExecutionNodeAdapters";
 import type { NovelDirectorCandidateRuntime } from "./novelDirectorCandidateRuntime";
 import type { NovelDirectorAutoExecutionRuntime } from "../automation/novelDirectorAutoExecutionRuntime";
+import type { NovelDirectorAutoExecutionRuntimeDeps } from "../automation/novelDirectorAutoExecutionRuntimePorts";
 import type { DirectorPipelineRunInput, NovelDirectorPipelineRuntime } from "../novelDirectorPipelineRuntime";
 import type { NovelDirectorRuntimeOrchestrator } from "./novelDirectorRuntimeOrchestrator";
 import type { DirectorRuntimeService } from "./DirectorRuntimeService";
 import { buildDefaultDirectorPolicy } from "./directorRuntimeDefaults";
+import { prisma } from "../../../../db/prisma";
 
 export type DirectorAssetFirstRecovery =
   | {
@@ -44,50 +46,22 @@ export type DirectorAssetFirstRecovery =
   }
   | {
     type: "phase";
-    phase: "story_macro" | "book_contract" | "character_setup" | "volume_strategy" | "structured_outline";
+    phase: "story_macro" | "book_contract" | "world_setup" | "character_setup" | "volume_strategy" | "structured_outline";
   }
   | null;
 
-function mergeResumeTargets(
-  primary: ReturnType<typeof parseResumeTarget>,
-  fallback: ReturnType<typeof parseResumeTarget>,
-) {
-  if (!primary) {
-    return fallback;
-  }
-  if (!fallback) {
-    return primary;
-  }
-  return {
-    ...fallback,
-    ...primary,
-    stage: primary.stage === "basic" && fallback.stage !== "basic"
-      ? fallback.stage
-      : primary.stage,
-    chapterId: primary.chapterId ?? fallback.chapterId ?? null,
-    volumeId: primary.volumeId ?? fallback.volumeId ?? null,
-  };
-}
-
-function parseResumeTargetLike(value: unknown) {
-  if (typeof value === "string") {
-    return parseResumeTarget(value);
-  }
-  if (value && typeof value === "object") {
-    return value as NonNullable<ReturnType<typeof parseResumeTarget>>;
-  }
-  return null;
-}
-
 function inferPhaseFromTaskState(input: {
   currentItemKey?: string | null;
-  seedPayload: DirectorWorkflowSeedPayload;
-}): "story_macro" | "book_contract" | "character_setup" | "volume_strategy" | "structured_outline" | null {
+  directorTaskData: DirectorWorkflowSeedPayload;
+}): "story_macro" | "book_contract" | "world_setup" | "character_setup" | "volume_strategy" | "structured_outline" | null {
   const itemKey = input.currentItemKey?.trim() || "";
-  const sessionPhase = input.seedPayload.directorSession?.phase?.trim() || "";
+  const sessionPhase = input.directorTaskData.directorSession?.phase?.trim() || "";
   const normalized = itemKey || sessionPhase;
   if (normalized === "story_macro" || normalized === "book_contract") {
     return normalized;
+  }
+  if (normalized === "world_setup") {
+    return "world_setup";
   }
   if (normalized === "character_setup") {
     return "character_setup";
@@ -136,6 +110,7 @@ export class NovelDirectorContinueRuntime {
     candidateRuntime: NovelDirectorCandidateRuntime;
     autoExecutionRuntime: Pick<NovelDirectorAutoExecutionRuntime, "runFromReady">;
     pipelineRuntime: NovelDirectorPipelineRuntime;
+    replanNovel: NonNullable<NovelDirectorAutoExecutionRuntimeDeps["replanNovel"]>;
     continueCandidateStageTask?: (
       taskId: string,
       input: Parameters<NovelDirectorCandidateRuntime["continueTask"]>[1],
@@ -235,8 +210,8 @@ export class NovelDirectorContinueRuntime {
     continuationMode?: DirectorContinuationMode;
     batchAlreadyStartedCount?: number;
     forceResume?: boolean;
+    acceptManualChanges?: boolean;
   }): Promise<void> {
-    const continuationMode = normalizeDirectorContinuationMode(input?.continuationMode);
     const row = await this.deps.workflowService.getTaskById(taskId);
     if (!row) {
       throw new Error("自动导演任务不存在。");
@@ -245,16 +220,18 @@ export class NovelDirectorContinueRuntime {
       await this.deps.workflowService.continueTask(taskId);
       return;
     }
+    const continuationMode = normalizeDirectorContinuationMode(input?.continuationMode);
     if (row.status === "running" && !row.pendingManualRecovery && input?.forceResume !== true) {
       return;
     }
 
-    const seedPayload = parseSeedPayload<DirectorWorkflowSeedPayload>(row.seedPayloadJson) ?? {};
-    const directorInput = getDirectorInputFromSeedPayload(seedPayload);
-    const novelId = row.novelId ?? seedPayload.novelId ?? null;
-    const fallbackRunMode = typeof seedPayload.runMode === "string"
-      && (DIRECTOR_RUN_MODES as readonly string[]).includes(seedPayload.runMode)
-      ? seedPayload.runMode as (typeof DIRECTOR_RUN_MODES)[number]
+    const storedState = await new DirectorStateReader().readTaskStateById(row.id);
+    const directorTaskData = (storedState ? toDirectorTaskDataView(storedState) : {}) as DirectorWorkflowSeedPayload;
+    const directorInput = getDirectorInputFromSeedPayload(directorTaskData);
+    const novelId = row.novelId ?? directorTaskData.novelId ?? null;
+    const fallbackRunMode = typeof directorTaskData.runMode === "string"
+      && (DIRECTOR_RUN_MODES as readonly string[]).includes(directorTaskData.runMode)
+      ? directorTaskData.runMode as (typeof DIRECTOR_RUN_MODES)[number]
       : undefined;
     const storedRunMode = normalizeDirectorRunMode(directorInput?.runMode ?? fallbackRunMode);
     await this.deps.directorRuntime.initializeRun({
@@ -279,7 +256,7 @@ export class NovelDirectorContinueRuntime {
       status: row.status,
       checkpointType: row.checkpointType,
       currentItemKey: row.currentItemKey,
-      seedPayload,
+      directorTaskData,
     });
     if (resumedCandidateStage) {
       return;
@@ -288,7 +265,9 @@ export class NovelDirectorContinueRuntime {
       throw new Error("自动导演任务缺少恢复所需上下文。");
     }
 
-    const requestedSkipQualityRepair = shouldSkipCurrentQualityRepair({
+    const requestedReplanRecovery = row.checkpointType === "replan_required"
+      && continuationMode !== "skip_quality_repair";
+    const requestedSkipQualityRepair = !requestedReplanRecovery && shouldSkipCurrentQualityRepair({
       continuationMode,
       checkpointType: row.checkpointType,
       currentItemKey: row.currentItemKey,
@@ -303,6 +282,7 @@ export class NovelDirectorContinueRuntime {
     const effectiveDirectorInput = applyDirectorRunModeContract({
       ...directorInput,
       runMode,
+      ...(input?.acceptManualChanges ? { stepCalibrationInstruction: null } : {}),
     });
     const assetFirstRecovery = await this.resolveAssetFirstRecovery({
       novelId,
@@ -319,37 +299,66 @@ export class NovelDirectorContinueRuntime {
     const approveAutoExecutionGate = approveCurrentGate || requestedAutoExecutionContinue;
 
     if (assetFirstRecovery?.type === "auto_execution") {
-      const resumedChapterId = (
-        parseResumeTargetLike(row.resumeTargetJson)?.chapterId
-        ?? parseResumeTargetLike(seedPayload.resumeTarget)?.chapterId
-        ?? seedPayload.autoExecution?.nextChapterId
+      const checkpointChapterId = (
+        storedState?.run.resumeTarget?.chapterId
+        ?? directorTaskData.autoExecution?.nextChapterId
         ?? null
       );
-      await this.deps.workflowService.markTaskRunning(taskId, {
+      const firstUnwrittenChapter = requestedReplanRecovery
+        ? await prisma.chapter.findFirst({
+          where: {
+            novelId,
+            OR: [{ content: null }, { content: "" }],
+          },
+          orderBy: { order: "asc" },
+          select: { id: true },
+        })
+        : null;
+      const resumedChapterId = firstUnwrittenChapter?.id ?? checkpointChapterId;
+      const stateWriter = new DirectorTaskStateWriter(this.deps.workflowService);
+      const nextTaskData = this.deps.buildDirectorSeedPayload(effectiveDirectorInput, novelId, {
+        directorSession: buildDirectorSessionState({
+          runMode: effectiveDirectorInput.runMode,
+          phase: "chapter_execution",
+          isBackgroundRunning: true,
+        }),
+        resumeTarget: buildNovelEditResumeTarget({
+          novelId,
+          taskId,
+          stage: "pipeline",
+          chapterId: resumedChapterId,
+        }),
+        autoExecution: directorTaskData.autoExecution ?? null,
+      });
+      await stateWriter.updateDirectorRunStateFromTaskData(taskId, nextTaskData);
+      await stateWriter.markRunning(taskId, {
         stage: assetFirstRecovery.resumeCheckpointType === "replan_required" ? "quality_repair" : "chapter_execution",
         itemKey: assetFirstRecovery.resumeCheckpointType === "replan_required" ? "quality_repair" : "chapter_execution",
         itemLabel: assetFirstRecovery.resumeCheckpointType === "replan_required"
           ? "正在根据当前内容恢复质量修复"
           : "正在根据当前内容恢复章节执行",
         progress: assetFirstRecovery.resumeCheckpointType === "replan_required" ? 0.975 : 0.93,
-        clearCheckpoint: assetFirstRecovery.resumeCheckpointType === "chapter_batch_ready"
-          || assetFirstRecovery.resumeCheckpointType === "replan_required",
-        seedPayload: this.deps.buildDirectorSeedPayload(effectiveDirectorInput, novelId, {
-          directorSession: buildDirectorSessionState({
-            runMode: effectiveDirectorInput.runMode,
-            phase: "chapter_execution",
-            isBackgroundRunning: true,
-          }),
-          resumeTarget: buildNovelEditResumeTarget({
-            novelId,
-            taskId,
-            stage: "pipeline",
-            chapterId: resumedChapterId,
-          }),
-          autoExecution: seedPayload.autoExecution ?? null,
-        }),
+        clearCheckpoint: assetFirstRecovery.resumeCheckpointType === "chapter_batch_ready",
       });
       this.deps.scheduleBackgroundRun(taskId, async () => {
+        if (requestedReplanRecovery) {
+          const existingRun = await prisma.replanRun.findFirst({
+            where: { novelId, chapterId: checkpointChapterId ?? undefined },
+            orderBy: { createdAt: "desc" },
+            select: { id: true },
+          });
+          if (!existingRun) {
+            await this.deps.replanNovel(novelId, {
+              chapterId: resumedChapterId ?? undefined,
+              triggerType: "director_replan_recovery",
+              windowSize: 3,
+              reason: row.lastError?.trim() || "当前章节与相邻章节的计划需要重新对齐。",
+              provider: effectiveDirectorInput.provider,
+              model: effectiveDirectorInput.model,
+              temperature: effectiveDirectorInput.temperature,
+            });
+          }
+        }
         const shouldResumeApprovedExecutionNode = (
           row.status === "waiting_approval"
           && assetFirstRecovery.resumeCheckpointType === "chapter_batch_ready"
@@ -360,8 +369,8 @@ export class NovelDirectorContinueRuntime {
             taskId,
             novelId,
             request: effectiveDirectorInput,
-            existingPipelineJobId: seedPayload.autoExecution?.pipelineJobId ?? null,
-            existingState: seedPayload.autoExecution ?? null,
+            existingPipelineJobId: directorTaskData.autoExecution?.pipelineJobId ?? null,
+            existingState: directorTaskData.autoExecution ?? null,
             resumeCheckpointType: "chapter_batch_ready",
             previousFailureMessage: row.lastError ?? null,
             allowSkipReviewBlockedChapter: canSkipReviewBlockedChapter,
@@ -373,13 +382,14 @@ export class NovelDirectorContinueRuntime {
           taskId,
           novelId,
           request: effectiveDirectorInput,
-          existingPipelineJobId: seedPayload.autoExecution?.pipelineJobId ?? null,
-          existingState: seedPayload.autoExecution ?? null,
+          existingPipelineJobId: directorTaskData.autoExecution?.pipelineJobId ?? null,
+          existingState: directorTaskData.autoExecution ?? null,
           resumeCheckpointType: assetFirstRecovery.resumeCheckpointType,
           previousFailureMessage: row.lastError ?? null,
           allowSkipReviewBlockedChapter: canSkipReviewBlockedChapter,
           approveAutoExecutionScope: requestedAutoExecutionContinue || isFullBookAutopilot,
-          skipCurrentQualityRepair: requestedSkipQualityRepair,
+          skipCurrentQualityRepair: requestedSkipQualityRepair || requestedReplanRecovery,
+          resumePendingManualRecovery: input?.forceResume === true,
         });
       });
       return;
@@ -387,7 +397,7 @@ export class NovelDirectorContinueRuntime {
 
     const inferredPhase = inferPhaseFromTaskState({
       currentItemKey: row.currentItemKey,
-      seedPayload,
+      directorTaskData,
     });
     const phase = assetFirstRecovery?.type === "phase"
       ? assetFirstRecovery.phase
@@ -398,10 +408,7 @@ export class NovelDirectorContinueRuntime {
       phase: directorSessionPhase,
       isBackgroundRunning: true,
     });
-    const recoveryResumeTarget = mergeResumeTargets(
-      parseResumeTargetLike(row.resumeTargetJson),
-      parseResumeTargetLike(seedPayload.resumeTarget),
-    );
+    const recoveryResumeTarget = storedState?.run.resumeTarget ?? null;
     const resumeTarget = buildNovelEditResumeTarget({
       novelId,
       taskId,
@@ -421,17 +428,17 @@ export class NovelDirectorContinueRuntime {
         batchAlreadyStartedCount: input?.batchAlreadyStartedCount,
       });
     }
-    await this.deps.workflowService.bootstrapTask({
-      workflowTaskId: taskId,
-      novelId,
-      lane: "auto_director",
-      title: effectiveDirectorInput.candidate.workingTitle,
-      seedPayload: this.deps.buildDirectorSeedPayload(effectiveDirectorInput, novelId, {
+    await new DirectorTaskStateWriter(this.deps.workflowService).updateDirectorRunStateFromTaskData(
+      taskId,
+      this.deps.buildDirectorSeedPayload(effectiveDirectorInput, novelId, {
         directorSession,
         resumeTarget,
       }),
-    });
-    await this.deps.workflowService.markTaskRunning(taskId, {
+      {
+        title: effectiveDirectorInput.candidate.workingTitle,
+      },
+    );
+    await new DirectorTaskStateWriter(this.deps.workflowService).markRunning(taskId, {
       ...resolveDirectorRunningStateForPhase(phase === "book_contract" ? "story_macro" : phase),
       volumeId: recoveryResumeTarget?.volumeId,
       chapterId: recoveryResumeTarget?.chapterId,
@@ -455,10 +462,13 @@ export class NovelDirectorContinueRuntime {
   }
 
   private resolveDirectorEditStage(
-    phase: "story_macro" | "book_contract" | "character_setup" | "volume_strategy" | "structured_outline" | "chapter_execution",
-  ): "story_macro" | "character" | "outline" | "structured" | "chapter" {
+    phase: "story_macro" | "book_contract" | "world_setup" | "character_setup" | "volume_strategy" | "structured_outline" | "chapter_execution",
+  ): "story_macro" | "world" | "character" | "outline" | "structured" | "chapter" {
     if (phase === "story_macro" || phase === "book_contract") {
       return "story_macro";
+    }
+    if (phase === "world_setup") {
+      return "world";
     }
     if (phase === "character_setup") {
       return "character";
@@ -507,12 +517,19 @@ export class NovelDirectorContinueRuntime {
       getStoryMacroPlan: (targetNovelId) => this.deps.storyMacroService.getPlan(targetNovelId),
       getDirectorAssetSnapshot: (targetNovelId) => this.deps.getDirectorAssetSnapshot(targetNovelId),
       getVolumeWorkspace: (targetNovelId) => this.deps.volumeService.getVolumes(targetNovelId),
-      findActiveAutoDirectorTask: (targetNovelId) => this.deps.workflowService.findActiveTaskByNovelAndLane(targetNovelId, "auto_director"),
-      findLatestAutoDirectorTask: (targetNovelId) => this.deps.workflowService.findLatestVisibleTaskByNovelId(targetNovelId, "auto_director"),
+      findActiveAutoDirectorTask: (targetNovelId) => this.deps.workflowService.findActiveDirectorTask(targetNovelId),
+      findLatestAutoDirectorTask: (targetNovelId) => this.deps.workflowService.resolveCurrentDirectorTask(targetNovelId),
     });
     const structuredOutlineStep = takeoverState.snapshot.structuredOutlineRecoveryStep;
     const latestCheckpointType = takeoverState.latestCheckpoint?.checkpointType ?? null;
     const generatedChapterCount = takeoverState.snapshot.generatedChapterCount ?? 0;
+    const latestAutoExecutionState = takeoverState.latestAutoExecutionState;
+    if (
+      latestAutoExecutionState?.volumeChapterListComplete === false
+      && (latestAutoExecutionState.remainingChapterCount ?? 0) === 0
+    ) {
+      return { type: "phase", phase: "structured_outline" };
+    }
     const autoExecutionRecovery = resolveAssetFirstRecoveryFromSnapshot({
       runMode: input.directorInput.runMode,
       structuredOutlineRecoveryStep: structuredOutlineStep,
@@ -521,6 +538,7 @@ export class NovelDirectorContinueRuntime {
       hasActivePipelineJob: Boolean(takeoverState.activePipelineJob),
       hasExecutableRange: Boolean(takeoverState.executableRange),
       hasAutoExecutionState: Boolean(takeoverState.latestAutoExecutionState?.enabled) || generatedChapterCount > 0,
+      hasMissingExecutionContractInRange: Boolean(takeoverState.snapshot.hasUnpreparedChaptersInRange),
       latestCheckpointType: (
         latestCheckpointType === "replan_required"
         || latestCheckpointType === "chapter_batch_ready"
@@ -536,14 +554,14 @@ export class NovelDirectorContinueRuntime {
 
   private async resolveResumePhase(input: {
     novelId: string;
-  }): Promise<"story_macro" | "book_contract" | "character_setup" | "volume_strategy" | "structured_outline"> {
+  }): Promise<"story_macro" | "book_contract" | "world_setup" | "character_setup" | "volume_strategy" | "structured_outline"> {
     const takeoverState = await loadDirectorTakeoverState({
       novelId: input.novelId,
       getStoryMacroPlan: (targetNovelId) => this.deps.storyMacroService.getPlan(targetNovelId),
       getDirectorAssetSnapshot: (targetNovelId) => this.deps.getDirectorAssetSnapshot(targetNovelId),
       getVolumeWorkspace: (targetNovelId) => this.deps.volumeService.getVolumes(targetNovelId),
-      findActiveAutoDirectorTask: (targetNovelId) => this.deps.workflowService.findActiveTaskByNovelAndLane(targetNovelId, "auto_director"),
-      findLatestAutoDirectorTask: (targetNovelId) => this.deps.workflowService.findLatestVisibleTaskByNovelId(targetNovelId, "auto_director"),
+      findActiveAutoDirectorTask: (targetNovelId) => this.deps.workflowService.findActiveDirectorTask(targetNovelId),
+      findLatestAutoDirectorTask: (targetNovelId) => this.deps.workflowService.resolveCurrentDirectorTask(targetNovelId),
     });
     const planningRecovery = this.resolvePlanningPhaseFromTakeoverState(takeoverState);
     if (planningRecovery?.type === "phase") {
@@ -560,6 +578,9 @@ export class NovelDirectorContinueRuntime {
     }
     if (!input.snapshot.hasBookContract) {
       return { type: "phase", phase: "book_contract" };
+    }
+    if (!input.snapshot.hasWorldSetupPrepared) {
+      return { type: "phase", phase: "world_setup" };
     }
     if (input.snapshot.characterCount === 0) {
       return { type: "phase", phase: "character_setup" };

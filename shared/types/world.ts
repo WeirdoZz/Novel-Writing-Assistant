@@ -144,12 +144,17 @@ export interface WorldGeographyMapNode {
   x?: number;
   y?: number;
   directionHint?: WorldGeographyDirection;
+  region?: string;
   regionType?: WorldGeographyRegionType;
+  landmarkKind?: string;
   terrain?: string;
   summary?: string;
   parentId?: string | null;
   controllingForceIds?: string[];
   risk?: string;
+  riskLevel?: number;
+  entryConstraint?: string;
+  exitCost?: string;
   storyRelevance?: string;
 }
 
@@ -185,6 +190,7 @@ export interface WorldLocationConnectionRelation {
   sourceLocationId: string;
   targetLocationId: string;
   connectionType: string;
+  routeType?: WorldGeographyRouteType;
   distanceHint: string;
   narrativeUse: string;
 }
@@ -216,6 +222,16 @@ export interface WorldStructureMeta {
   lastBackfilledAt?: string | null;
   lastGeneratedAt?: string | null;
   lastSectionGenerated?: WorldStructureSectionKey | null;
+}
+
+export interface WorldAnswerIntegrationReceipt { version: 1; summary: string; answerHash: string }
+/** Versioned persistence receipt; legacy Q/A text is not proof of structured integration. */
+export function readWorldAnswerIntegration(value?: string | null): WorldAnswerIntegrationReceipt | null {
+  try {
+    const receipt = JSON.parse(value ?? "null");
+    return receipt?.version === 1 && typeof receipt.summary === "string" && receipt.summary.trim()
+      && typeof receipt.answerHash === "string" && receipt.answerHash.length === 64 ? receipt : null;
+  } catch { return null; }
 }
 
 export interface WorldStructuredData {
@@ -316,11 +332,36 @@ export interface WorldSnapshot {
   createdAt: string;
 }
 
+export interface WorldFactionGraphNode {
+  id: string;
+  label: string;
+  type: string;
+  summary?: string;
+  objective?: string;
+  pressure?: string;
+  leader?: string;
+  baseOfPower?: string;
+  position?: string;
+  doctrine?: string;
+  narrativeRole?: string;
+  factionId?: string;
+  controlledLocationIds?: string[];
+}
+
+export interface WorldFactionGraphEdge {
+  source: string;
+  target: string;
+  relation: string;
+  tension?: string;
+  detail?: string;
+  relationKind?: "affiliation" | "alliance" | "hostile" | "tension" | "neutral";
+}
+
 export interface WorldVisualizationPayload {
   worldId: string;
   factionGraph: {
-    nodes: Array<{ id: string; label: string; type: string }>;
-    edges: Array<{ source: string; target: string; relation: string }>;
+    nodes: WorldFactionGraphNode[];
+    edges: WorldFactionGraphEdge[];
   };
   powerTree: Array<{ level: string; description: string }>;
   geographyMap: {
